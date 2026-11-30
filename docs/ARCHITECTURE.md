@@ -51,7 +51,7 @@ vérité : le canvas, l'inspecteur et le code généré en sont des vues.
   Un producteur sans étape *Publier* donne un avertissement. Les projets enregistrés avant (`schemaVersion` 1) sont
   migrés à l'ouverture : tout service qui publiait sur un topic en devient producteur.
 - **Services** : des RPC (gRPC), des routes HTTP, des consumers (Kafka) et des tâches planifiées. Chacun contient une **liste d'étapes**.
-- **Étapes** : `log`, `let`, `publish`, `publishLive`, `liveGrants`, `sessionTrace`, `sessionRevoke`, `callRpc`, `include` (rejoue un fragment du service), `branch` (étapes imbriquées), `forEach` (une boucle, étapes imbriquées), `respond`, `fail`, `requirePermission` (403 si la liste de permissions du jeton ne contient pas la permission), `rateLimit`, `checkQuota`, `verifyChallenge`, `passwordStrength`, `apiKeyVerify`, `apiKeyRevoke`, `refreshRotate`, `refreshRevoke` et `verifyHmac` (routes HTTP), `meter`, `nextNumber`, `audit`, `auditRead`, `flag`, `apiKeyCreate`, `sql`, `httpCall`, `hashPassword`, `verifyPassword`, `randomToken`, `sha256`, `encrypt`, `decrypt`, `signJwt`, `verifyJwt`, `jwks`, `code`.
+- **Étapes** : `log`, `let`, `publish`, `publishLive`, `liveGrants`, `sessionTrace`, `sessionRevoke`, `callRpc`, `include` (rejoue un fragment du service), `branch` (étapes imbriquées), `forEach` (une boucle, étapes imbriquées), `respond`, `fail`, `requirePermission` (403 si la liste de permissions du jeton ne contient pas la permission), `rateLimit`, `checkQuota`, `verifyChallenge`, `passwordStrength`, `apiKeyVerify`, `apiKeyRevoke`, `refreshRotate`, `refreshRevoke` et `verifyHmac` (routes HTTP), `cacheGet`, `cacheSet`, `cacheUpdate`, `cacheDelete`, `meter`, `nextNumber`, `audit`, `auditRead`, `flag`, `apiKeyCreate`, `sql`, `httpCall`, `hashPassword`, `verifyPassword`, `randomToken`, `sha256`, `encrypt`, `decrypt`, `signJwt`, `verifyJwt`, `jwks`, `code`.
   Une liste d'étapes est un arbre (pas un graphe arbitraire) : cela se génère en Rust structuré et s'édite comme
   une pile de blocs, comme dans un page builder.
 
@@ -158,15 +158,32 @@ flowchart LR
   ├── app/                 config.rs (env), ctx.rs (base de données + clients gRPC), bootstrap.rs (topics, base, attente)
   ├── transport/           comment l'extérieur atteint le service
   │   ├── grpc.rs          le serveur tonic : traduit et délègue à flows::rpc
-  │   ├── http.rs          les routes pour le front (axum) : traduit le JSON et délègue à flows::api
+  │   ├── http/            les routes pour le front (axum) : traduit le JSON et délègue à flows::api
+  │   │   ├── mod.rs       le routeur, les erreurs, les vérifications partagées (règles des schémas)
+  │   │   └── auth/login.rs   le handler de `POST /auth/login`, et ce que son corps doit porter
   │   ├── kafka.rs         les abonnements : topic, groupe, type de message → flows::consumers
   │   └── outbox.rs        le relais qui publie les événements mis en file par les flows
-  └── flows/               la logique dessinée : rpc.rs, api.rs, consumers.rs (une fonction par RPC, route ou consumer)
+  ├── flows/               la logique dessinée : rpc.rs, consumers.rs, jobs.rs (une fonction par RPC, consumer, tâche)
+  │   └── api/auth/login.rs    le flow de `POST /auth/login`
+  └── sql/                 le texte des requêtes, un fichier par flow, dans le même arbre
+      ├── api/auth/login.rs    `pub const SELECT_CREDENTIALS_D3: &str = "SELECT ..."`
+      └── consumers/, rpc/, jobs/
   ```
+
+  **Un fichier par route**, dans les dossiers de son chemin : les segments fixes sauf le dernier (les paramètres `{id}` n'en
+  font pas), puis le nom de la route. `POST /auth/login` (`login`) est `auth/login.rs`, `GET /orders/{id}` (`get_order`) est
+  `orders/get_order.rs`, et `GET`, `PATCH`, `DELETE /me` sont trois fichiers (`read_me.rs`, `rename_me.rs`, `forget_me.rs`).
+  Un segment devient un nom de module : `.well-known` → `well_known`, `2fa` → `_2fa`, `type` → `type_` ; une route qui porte le
+  nom d'un dossier voisin prend `_route`. Le même chemin sert sous `flows/api/`, `transport/http/` et `sql/api/` : le flow, son
+  handler et ses requêtes se retrouvent au même endroit des trois arbres. Le flow lit ses requêtes par leur nom
+  (`use crate::sql::api::auth::login as sql;` puis `sqlx::query(sql::SELECT_CREDENTIALS_D3)`), le nom dit ce qu'elle fait, sur
+  quelle table, à quelle étape. Un handler voit ce que `http/mod.rs` partage (`use crate::transport::http::*;` : un module voit
+  les éléments privés des modules qui l'entourent), et il est visible du seul module `http` (`pub(in crate::transport::http)`).
 
   Un transport ne contient aucune logique métier et les flows ne connaissent ni tonic ni rdkafka : ajouter un
   transport (WebSocket, par exemple) ne touche pas aux flows. Les fichiers inutiles ne sont pas générés (pas de
-  `grpc.rs` sans RPC, pas de `http.rs` sans route, pas de `kafka.rs` sans consumer, pas de `outbox.rs` si le service ne publie rien).
+  `grpc.rs` sans RPC, pas de `http/` sans route, pas de `kafka.rs` sans consumer, pas de `outbox.rs` si le service ne publie rien,
+  pas de `sql/` sans requête).
 - Les adresses se règlent par variables d'environnement : `KAFKA_BROKERS`, `<SERVICE>_PORT`, `<SERVICE>_HTTP_PORT`,
   `<SERVICE>_URL`, `<SERVICE>_DATABASE_URL`, `OUTBOX_MAX_ATTEMPTS`, `CORS_ORIGINS`.
 
@@ -300,6 +317,32 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   `DRAGONFLY_URL`. Le générateur ajoute DragonflyDB à la pile (`docker-compose.yml`, onglet Infra) pour tout projet qui a une étape
   partagée, même sans service temps réel.
   Routes seulement (`E_RATE_LIMIT_OUTSIDE_ROUTE`), `E_RATE_LIMIT_MAX`, `E_RATE_LIMIT_WINDOW`.
+- **Cache** : quatre étapes gardent des objets d'un schéma d'API dans le même magasin clé-valeur (`DRAGONFLY_URL`), pour qu'une
+  lecture redemandée sans cesse (`GET /me`) n'interroge pas la base à chaque fois. Dans tous les handlers (routes, RPC, consumers,
+  tâches). Une clé est un texte (`me:{claims.sub}`, jamais vide : `E_CACHE_KEY`), rangée sous `cache:<clé>`.
+  - `cacheGet { key, schema, bind, foundBind }` lit tout de suite : `bind` reçoit l'objet et `foundBind` (un `bool`) s'il y était ;
+    sinon `bind` est le schéma vide et le flux lit la base (une branche sur `foundBind`). Absent, expiré, illisible (le schéma a
+    changé entre deux déploiements) ou serveur qui ne répond pas en 250 ms : non trouvé. Après un échec, les lectures laissent le
+    serveur tranquille 5 s.
+  - `cacheSet { key, schema, value, ttlMs }` garde `value`, **une variable** du schéma (une ligne lue `into` lui ;
+    `E_CACHE_VALUE`), et remplace ce qu'il y avait. **Toute entrée expire** : `ttlMs` est de plus de 0 ms et de moins d'un mois,
+    30 jours (`CACHE_TTL_MAX_MS` = 2 592 000 000 ms exclus ; `E_CACHE_TTL`).
+  - `cacheUpdate { key, schema, fields }` ne change que les champs donnés (après un `PATCH` qui a changé le nom : le nom), garde
+    les autres et l'expiration ; une entrée absente (expirée, purgée) n'est pas recréée à moitié, la lecture suivante la reprend en
+    base (`E_CACHE_FIELDS` sans champ).
+  - `cacheDelete { key }` purge (invalidation) : la lecture suivante reprend la base.
+
+  Un objet est un hash : une entrée par champ du schéma, sa valeur le JSON du champ (celui de la réponse, noms JSON compris).
+  C'est ce qui permet à `cacheUpdate` un `HSET` de quelques champs, dans un script atomique qui n'écrit que si la clé existe, sans
+  bibliothèque JSON côté serveur (qui arrondirait les `int64`). Les écritures **attendent le commit** (comme `publishLive`) et
+  partent en un aller-retour atomique (`MULTI`) : un run qui échoue n'écrit rien, et le cache ne tient jamais une modification que
+  la base n'a pas. Elles sont au mieux : une écriture qui ne part pas est journalisée, la requête réussit. Le schéma est un schéma
+  d'API avec au moins un champ (`E_CACHE_SCHEMA`) ; `bind` et `foundBind` sont deux variables (`E_CACHE_BIND`). Le service ne
+  démarre pas en production sans `DRAGONFLY_URL`, et DragonflyDB entre dans la pile dès qu'un service a une étape de cache.
+  Limites : une lecture qui a manqué et remplit le cache peut croiser une écriture qui le purge (le `GET` lit la ligne, un `PATCH`
+  valide et purge, puis le `GET` garde la ligne lue) ; l'objet périmé vit alors jusqu'à son expiration, comme celui dont la purge
+  n'a pas pu partir : la durée de vie est le plus long qu'un lecteur puisse voir un objet ancien. Un succès du cache répond sans
+  ouvrir de transaction (voir « Persistance et outbox »).
 - **Compter une consommation et poser un quota** : les étapes `meter` et `checkQuota` comptent un usage par locataire et par
   période, dans la base du service. Chaque usage est une ligne de `usage_events` (`meter`, `tenant`, `amount`, `idempotency_key`,
   `occurred_at`), écrite **dans la transaction du handler** : l'usage et ce qu'il paie sont validés ensemble ou pas du tout. Une
@@ -965,8 +1008,9 @@ workspace généré (avec ses propres tests : `cargo test -p eda-runtime`), et v
     `Idempotency-Key`, la même à chaque tentative, si bien que le fournisseur ne fait le travail qu'une fois (Stripe). Utiliser une
     valeur stable du flux (la commande), pas un jeton tiré à chaque passage. Twilio n'a pas d'équivalent : pas de clé, donc pas de
     réessai (un SMS envoyé deux fois est deux SMS).
-  - **Et la transaction ?** Un flux tourne dans une transaction ouverte dès son début (`tx`). Un appel externe y attend donc avec
-    **une connexion du pool** prise, et les **verrous de lignes** de tout ce que le flux a déjà écrit. Choix : l'appel reste dans le
+  - **Et la transaction ?** La transaction du flux (`tx`) s'ouvre au premier bloc qui en a besoin : un appel placé avant tout
+    accès à la base n'en tient aucune. Placé après, il y attend avec **une connexion du pool** prise, et les **verrous de lignes**
+    de tout ce que le flux a déjà écrit. Choix : l'appel reste dans le
     flux (le résultat doit pouvoir décider de ce qui est écrit, et un échec annule tout), mais il est **borné** : `timeoutSecs` de 1 à
     30 s par tentative, et `timeoutSecs × (retries + 1)` au plus 60 s (`E_HTTP_CALL_TIMEOUT`, `E_HTTP_CALL_RETRIES`,
     `E_HTTP_CALL_BUDGET`). Placer l'appel **avant** les écritures : après un `sql` qui écrit, `W_HTTP_CALL_AFTER_WRITE` rappelle que
@@ -1251,7 +1295,12 @@ navigateur relit son état ; sans, ils se ferment (le compte a quitté l'entrepr
 
 Chaque service possède **sa propre base PostgreSQL** (`<SERVICE>_DATABASE_URL`, créée au démarrage si elle
 n'existe pas). Un flow s'exécute dans **une transaction** (`tx`) : ce qu'il écrit et les événements qu'il publie
-sont validés ensemble, ou pas du tout. Un flow ne parle donc jamais à Kafka : l'étape *Publier* écrit une ligne
+sont validés ensemble, ou pas du tout. Elle s'ouvre **au premier bloc qui en a besoin**, sur chaque chemin : les gardes du
+début (vérifier un jeton, `rateLimit`, `requirePermission`, un refus, un hachage, `cacheGet`, un `httpCall`, les objets S3) passent
+sans prendre de connexion au pool, si bien qu'une rafale de requêtes refusées en 401 ou 429 ne l'épuise pas. Une branche dont un
+bras répond toujours peut l'ouvrir dans ce bras seulement (`GET /me` : le succès du cache répond sans transaction, le manque
+l'ouvre pour son `select`) ; une boucle qui en a besoin l'ouvre avant elle. Un chemin qui n'en a jamais besoin n'en ouvre pas, et
+n'a rien à valider. Un bloc qui contient du Rust brut (`code`, expression ou condition `raw`) est supposé s'en servir. Un flow ne parle donc jamais à Kafka : l'étape *Publier* écrit une ligne
 dans la table `outbox`, et un **relais** la transmet au broker.
 
 ```mermaid
@@ -1395,7 +1444,7 @@ lui). `docker compose up -d` fait le reste. Trois couches :
   erreurs, n'écrit pas un fichier dont le contenu n'a pas changé, et tire une fois pour toutes les secrets de Garage.
 
 **La stack.** Kafka (KRaft, joint en `kafka:19092` par les conteneurs), PostgreSQL (une base par service, volume
-`postgres-data`), Mailpit s'il y a un service mail, DragonflyDB s'il y a un service temps réel, Garage s'il y a une étape
+`postgres-data`), Mailpit s'il y a un service mail, DragonflyDB s'il y a un service temps réel, un `rateLimit` partagé ou une étape de cache, Garage s'il y a une étape
 objet, puis les services : `KAFKA_BROKERS`, `<SERVICE>_DATABASE_URL`, `<SERVICE>_URL` des autres services, `DRAGONFLY_URL`,
 `SMTP_HOST`, `JWKS_URL` sont posés pour qu'ils se trouvent par leur nom. Les services s'arrêtent sur `SIGINT`, relayé par un
 processus init (sans lui, le premier processus d'un conteneur ignore le signal et l'arrêt attend dix secondes).

@@ -17,6 +17,8 @@ pub mod flags;
 pub mod jwt;
 pub mod api_key;
 pub mod audit;
+#[cfg(feature = "cache")]
+pub mod cache;
 pub mod challenge;
 pub mod logic;
 #[cfg(feature = "live")]

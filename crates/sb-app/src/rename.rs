@@ -96,7 +96,9 @@ pub fn message(p: &mut Project, from: &str, to: &str) {
         rewrite(steps, |o| {
             match kind(o) {
                 "sql" => set_if(o, "into", from, to),
-                "verifyJwt" => set_if(o, "schema", from, to),
+                "verifyJwt" | "cacheGet" | "cacheSet" | "cacheUpdate" => {
+                    set_if(o, "schema", from, to)
+                }
                 "httpCall" => set_if(o, "response", from, to),
                 _ => {}
             }

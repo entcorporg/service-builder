@@ -1839,6 +1839,54 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subject: Option<Expr>,
     },
+    /// Reads an object of the **cache** (DragonflyDB, Valkey or Redis: `DRAGONFLY_URL`), kept by `cacheSet` under `key`.
+    /// `bind` receives the object (a `schema`, an API schema) and `foundBind` whether it was there: on a miss `bind` is the
+    /// empty schema, and the flow reads the database then keeps the object (`cacheSet`). An object the cache does not have,
+    /// that expired, that no longer reads as the schema (it changed), or a cache that does not answer within 250 ms are all a
+    /// miss: the cache never fails a request.
+    #[serde(rename_all = "camelCase")]
+    CacheGet {
+        id: String,
+        /// The key (a text): `me:{claims.sub}`.
+        key: Expr,
+        /// The API schema of the object.
+        schema: String,
+        /// Receives the object (the empty schema on a miss).
+        bind: String,
+        /// Receives whether the object was in the cache (a `bool`).
+        found_bind: String,
+    },
+    /// Keeps an object (a value of an API schema) in the cache under `key`, for `ttlMs` milliseconds: more than 0, less than a
+    /// month ([`CACHE_TTL_MAX_MS`]); a cache entry always expires. What was under the key is replaced. Written **once the flow has
+    /// committed** (never for a run that fails), best effort: a cache that does not answer is logged, the request succeeds.
+    #[serde(rename_all = "camelCase")]
+    CacheSet {
+        id: String,
+        key: Expr,
+        /// The API schema of the object.
+        schema: String,
+        /// The object: a value of `schema` (a variable, a row read `into` it).
+        value: Expr,
+        /// Milliseconds the object is kept, `1` to `CACHE_TTL_MAX_MS - 1`.
+        ttl_ms: u64,
+    },
+    /// Changes some fields of an object of the cache, the others and its expiry are kept: after a `PATCH` that changed the
+    /// name, only the name. Nothing is written when the cache does not hold the key (it expired, or was purged): the next
+    /// read fills it from the database. Written once the flow has committed, best effort, like `cacheSet`.
+    #[serde(rename_all = "camelCase")]
+    CacheUpdate {
+        id: String,
+        key: Expr,
+        /// The API schema of the object, the one of the `cacheSet` that kept it.
+        schema: String,
+        /// The fields to change and their new values.
+        #[serde(default)]
+        fields: Vec<Assignment>,
+    },
+    /// Purges an object of the cache (invalidation): the next `cacheGet` of the key is a miss, and the flow reads the
+    /// database again. Written once the flow has committed, best effort, like `cacheSet`.
+    #[serde(rename_all = "camelCase")]
+    CacheDelete { id: String, key: Expr },
     /// Judges a password before it is hashed: how easy it is to guess (zxcvbn: dictionaries, keyboard patterns, dates, repeats,
     /// l33t, and the `inputs` of this account: the e-mail, the name) and, with `refuseBreached`, whether it is in a known data
     /// breach (the first five characters of its SHA-1 are sent to the Pwned Passwords range API, never the password). Under
@@ -2735,6 +2783,10 @@ impl Step {
             | Step::ApiKeyRevoke { id, .. }
             | Step::RefreshRotate { id, .. }
             | Step::RefreshRevoke { id, .. }
+            | Step::CacheGet { id, .. }
+            | Step::CacheSet { id, .. }
+            | Step::CacheUpdate { id, .. }
+            | Step::CacheDelete { id, .. }
             | Step::Sha256 { id, .. }
             | Step::ForEach { id, .. }
             | Step::Include { id, .. }
@@ -2782,6 +2834,10 @@ pub struct CircuitConfig {
     #[serde(default = "default_circuit_open")]
     pub open_secs: u32,
 }
+
+/// A cache entry lives less than this (`cacheSet`, `ttlMs`): a month of 30 days, in milliseconds. Beyond, a stale object
+/// would outlive any reasonable change of the data it copies.
+pub const CACHE_TTL_MAX_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 pub const DEFAULT_CIRCUIT_FAILURES: u32 = 5;
 pub const DEFAULT_CIRCUIT_WINDOW_SECS: u32 = 30;
@@ -3142,11 +3198,11 @@ impl Project {
     }
 
     /// Whether the stack holds a key-value server (DragonflyDB): there is a real-time service, or a service counts its rate
-    /// limits in it.
+    /// limits in it or keeps a cache there.
     pub fn uses_store(&self) -> bool {
         self.services
             .iter()
-            .any(|s| s.kind == ServiceKind::Realtime || s.uses_shared_limit())
+            .any(|s| s.kind == ServiceKind::Realtime || s.uses_key_value())
     }
 
     /// Whether the exported stack holds Garage: it is asked for, and a service has an object step.
@@ -3388,6 +3444,43 @@ impl Service {
             });
         }
         used
+    }
+
+    /// Whether a step of the service reads or writes the cache: it then needs `DRAGONFLY_URL` (and the runtime its client).
+    pub fn uses_cache(&self) -> bool {
+        let mut used = false;
+        for step in self.handler_steps() {
+            step.walk(&mut |s| {
+                used |= matches!(
+                    s,
+                    Step::CacheGet { .. }
+                        | Step::CacheSet { .. }
+                        | Step::CacheUpdate { .. }
+                        | Step::CacheDelete { .. }
+                )
+            });
+        }
+        used
+    }
+
+    /// Whether a step of the service writes the cache: a run then keeps those writes until its commit.
+    pub fn writes_cache(&self) -> bool {
+        let mut used = false;
+        for step in self.handler_steps() {
+            step.walk(&mut |s| {
+                used |= matches!(
+                    s,
+                    Step::CacheSet { .. } | Step::CacheUpdate { .. } | Step::CacheDelete { .. }
+                )
+            });
+        }
+        used
+    }
+
+    /// Whether the service talks to the key-value server of the project (DragonflyDB) for itself: a shared rate limit, or
+    /// the cache. It then needs `DRAGONFLY_URL`.
+    pub fn uses_key_value(&self) -> bool {
+        self.uses_shared_limit() || self.uses_cache()
     }
 
     /// Whether a step of the service issues or rotates a refresh token: its database then holds `refresh_tokens`.

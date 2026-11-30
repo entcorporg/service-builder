@@ -161,12 +161,190 @@ mod tests {
     use super::*;
     use sb_model::sample;
 
-    fn file<'a>(files: &'a [GeneratedFile], path: &str) -> &'a str {
+    /// A generated file as a reader of the flow sees it: for a module that is a folder (`flows/api.rs` is `flows/api/`), all
+    /// its files one after the other, in the order they were generated (its `mod.rs` first), and every query a flow reads from
+    /// its `sql/` file written in place (`sqlx::query("SELECT ...")`), as it runs. The files as they are: [`raw`].
+    fn file(files: &[GeneratedFile], path: &str) -> String {
+        if let Some(f) = files.iter().find(|f| f.path == path) {
+            return inline_sql(files, &f.path, &f.content);
+        }
+        let folder = format!("{}/", path.strip_suffix(".rs").unwrap_or(path));
+        let parts: Vec<String> = files
+            .iter()
+            .filter(|f| f.path.starts_with(&folder))
+            .map(|f| inline_sql(files, &f.path, &f.content))
+            .collect();
+        assert!(!parts.is_empty(), "missing {path}");
+        parts.join("\n")
+    }
+
+    /// A generated file as it is written.
+    fn raw<'a>(files: &'a [GeneratedFile], path: &str) -> &'a str {
         &files
             .iter()
             .find(|f| f.path == path)
             .unwrap_or_else(|| panic!("missing {path}"))
             .content
+    }
+
+    /// `content` (the file `path`) with each `sql::NAME` (`use crate::sql::<module> as sql;`) or `crate::sql::<module>::NAME`
+    /// replaced by the text of that constant, as a literal.
+    fn inline_sql(files: &[GeneratedFile], path: &str, content: &str) -> String {
+        let Some(src) = path.find("/src/").map(|i| &path[..i + 5]) else {
+            return content.to_string();
+        };
+        let consts = |module: &str| -> Vec<(String, String)> {
+            let file = format!("{src}sql/{}.rs", module.replace("::", "/"));
+            files
+                .iter()
+                .find(|f| f.path == file)
+                .map(|f| {
+                    f.content
+                        .lines()
+                        .filter_map(|l| l.strip_prefix("pub const "))
+                        .filter_map(|l| {
+                            let (name, rest) = l.split_once(": &str = ")?;
+                            Some((name.to_string(), rest.strip_suffix(';')?.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut out = content.to_string();
+        // The module of the flow, imported as `sql`.
+        if let Some(line) = content
+            .lines()
+            .find(|l| l.starts_with("use crate::sql::") && l.ends_with(" as sql;"))
+        {
+            let module = &line["use crate::sql::".len()..line.len() - " as sql;".len()];
+            for (name, literal) in consts(module) {
+                out = out.replace(&format!("sql::{name})"), &format!("{literal})"));
+            }
+        }
+        // The flows of a file of several name the module in full.
+        while let Some(at) = out.find("crate::sql::") {
+            let rest = &out[at + "crate::sql::".len()..];
+            let end = rest
+                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                .unwrap_or(rest.len());
+            let full = &rest[..end];
+            let Some((module, name)) = full.rsplit_once("::") else {
+                break;
+            };
+            let Some((_, literal)) = consts(module).into_iter().find(|(n, _)| n == name) else {
+                break;
+            };
+            out = format!("{}{literal}{}", &out[..at], &rest[end..]);
+        }
+        out
+    }
+
+    #[test]
+    fn a_route_lives_in_the_folders_of_its_path_in_a_file_of_its_name() {
+        let mut p = sample::orders();
+        let template = p.services[0].routes[0].clone();
+        let route = |name: &str, path: &str| sb_model::Route {
+            name: name.into(),
+            path: path.into(),
+            ..template.clone()
+        };
+        p.services[0].routes = vec![
+            route("login", "/auth/login"),
+            route("start_refresh", "/auth/refresh/start"),
+            route("get_order", "/orders/{order_id}"),
+            route("order_lines", "/orders/{order_id}/lines"),
+            route("jwks", "/.well-known/jwks.json"),
+            route("verify_totp", "/2fa/verify"),
+            route("types", "/type/list"),
+            route("root", "/"),
+            // A route named like a folder beside it.
+            route("auth", "/auth"),
+        ];
+        let modules: Vec<String> = crate::service::route_modules(&p.services[0])
+            .iter()
+            .map(|m| m.join("/"))
+            .collect();
+        assert_eq!(
+            modules,
+            [
+                "auth/login",
+                "auth/refresh/start_refresh",
+                "orders/get_order",
+                "orders/order_lines",
+                "well_known/jwks",
+                "_2fa/verify_totp",
+                "type_/types",
+                "root",
+                "auth_route",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_flow_its_handler_and_its_queries_are_three_files_of_the_same_place() {
+        let files = generate(&sample::showcase()).unwrap();
+        let src = "services/orders/src";
+        // The flow reads its queries from its own file of `sql/`, by name.
+        let flow = raw(&files, &format!("{src}/flows/api/read_me.rs"));
+        assert!(
+            flow.contains("use crate::sql::api::read_me as sql;"),
+            "{flow}"
+        );
+        assert!(
+            flow.contains("sqlx::query(sql::SELECT_PROFILES_M5)"),
+            "{flow}"
+        );
+        assert!(!flow.contains("SELECT \\\""), "no SQL in the flow: {flow}");
+        let sql = raw(&files, &format!("{src}/sql/api/read_me.rs"));
+        assert!(
+            sql.contains("pub const SELECT_PROFILES_M5: &str = \"SELECT \\\"account_id\\\""),
+            "{sql}"
+        );
+        // The handler of the route, beside it in the tree of the transport, sees what `http/mod.rs` shares.
+        let handler = raw(&files, &format!("{src}/transport/http/read_me.rs"));
+        assert!(
+            handler.contains("use crate::transport::http::*;"),
+            "{handler}"
+        );
+        assert!(handler.contains("pub(in crate::transport::http) async fn handle_read_me("));
+        assert!(handler.contains("flows::api::read_me::read_me(&ctx, input)"));
+        // A folder declares what is in it; the router names each handler by its place.
+        let auth = raw(&files, &format!("{src}/flows/api/auth/mod.rs"));
+        assert!(
+            auth.contains("pub mod refresh;") && auth.contains("pub mod logout;"),
+            "{auth}"
+        );
+        let router = raw(&files, &format!("{src}/transport/http/mod.rs"));
+        assert!(
+            router.contains("pub(in crate::transport::http) mod auth;"),
+            "{router}"
+        );
+        assert!(
+            router.contains("auth::refresh::start_refresh::handle_start_refresh"),
+            "{router}"
+        );
+        // What a body has to carry is checked in the file of its route, with its test.
+        let signup = raw(&files, &format!("{src}/transport/http/signup.rs"));
+        assert!(
+            signup.contains("fn require_signup(")
+                && signup.contains("fn require_signup_names_the_field_left_out()")
+        );
+        assert!(!router.contains("fn require_signup("));
+        // A flow of a file of several (a job) names its module in full.
+        let jobs = raw(&files, &format!("{src}/flows/jobs.rs"));
+        assert!(
+            jobs.contains("sqlx::query(crate::sql::jobs::cleaner::DELETE_AUTH_TOKENS_"),
+            "{jobs}"
+        );
+        assert!(raw(&files, &format!("{src}/main.rs")).contains("mod sql;"));
+        // A service without a query has no `sql/` tree.
+        let payments = "services/payments/src";
+        assert!(
+            !files
+                .iter()
+                .any(|f| f.path.starts_with(&format!("{payments}/sql/")))
+        );
+        assert!(!raw(&files, &format!("{payments}/main.rs")).contains("mod sql;"));
     }
 
     #[test]
@@ -189,6 +367,7 @@ mod tests {
                 "runtime/Cargo.toml",
                 "runtime/src/api_key.rs",
                 "runtime/src/audit.rs",
+                "runtime/src/cache.rs",
                 "runtime/src/challenge.rs",
                 "runtime/src/crypto.rs",
                 "runtime/src/csv.rs",
@@ -233,13 +412,24 @@ mod tests {
                 "services/orders/src/app/ctx.rs",
                 "services/orders/src/app/mod.rs",
                 "services/orders/src/app/schema.rs",
-                "services/orders/src/flows/api.rs",
+                "services/orders/src/flows/api/mod.rs",
+                "services/orders/src/flows/api/orders/get_order.rs",
+                "services/orders/src/flows/api/orders/mod.rs",
+                "services/orders/src/flows/api/place_order.rs",
                 "services/orders/src/flows/jobs.rs",
                 "services/orders/src/flows/mod.rs",
                 "services/orders/src/flows/rpc.rs",
                 "services/orders/src/main.rs",
+                "services/orders/src/sql/api/mod.rs",
+                "services/orders/src/sql/api/orders/get_order.rs",
+                "services/orders/src/sql/api/orders/mod.rs",
+                "services/orders/src/sql/api/place_order.rs",
+                "services/orders/src/sql/mod.rs",
                 "services/orders/src/transport/grpc.rs",
-                "services/orders/src/transport/http.rs",
+                "services/orders/src/transport/http/mod.rs",
+                "services/orders/src/transport/http/orders/get_order.rs",
+                "services/orders/src/transport/http/orders/mod.rs",
+                "services/orders/src/transport/http/place_order.rs",
                 "services/orders/src/transport/mod.rs",
                 "services/orders/src/transport/outbox.rs",
                 "services/orders/src/transport/scheduler.rs",
@@ -272,12 +462,7 @@ mod tests {
     #[test]
     fn a_loop_runs_its_steps_in_the_transaction_of_the_handler() {
         let files = generate(&sb_model::sample::showcase()).unwrap();
-        let api = files
-            .iter()
-            .find(|f| f.path == "services/orders/src/flows/api.rs")
-            .unwrap()
-            .content
-            .clone();
+        let api = file(&files, "services/orders/src/flows/api.rs");
         let start = api
             .find("for line in input.lines.clone() {")
             .expect("a loop");
@@ -311,7 +496,8 @@ mod tests {
         assert!(flows.contains("let mut tx = ctx.db.begin().await?;"));
         // The transaction (state + queued events) is committed before the RPC answers.
         let commit = flows.find("tx.commit().await?;").unwrap();
-        assert!(commit < flows.find("return Ok(reply);").unwrap());
+        // The answer is the value of the function: nothing after it.
+        assert!(commit < flows.find("    Ok(reply)\n}").unwrap());
         assert!(flows.contains("// publish to orders.created"));
     }
 
@@ -319,7 +505,7 @@ mod tests {
     fn consumer_flow_uses_branch_and_rpc_client() {
         let files = generate(&sample::orders()).unwrap();
         let payments = file(&files, "services/payments/src/flows/consumers.rs");
-        assert!(payments.contains("if (approved.clone()) == (true) {"));
+        assert!(payments.contains("if approved == true {"));
         assert!(payments.contains("} else {"));
         let notifications = file(&files, "services/notifications/src/flows/consumers.rs");
         assert!(notifications.contains("ctx.orders.clone().cancel_order("));
@@ -392,8 +578,12 @@ mod tests {
     fn routes_become_axum_handlers_that_delegate_to_flows() {
         let files = generate(&sample::orders()).unwrap();
         let http = file(&files, "services/orders/src/transport/http.rs");
-        assert!(http.contains(".route(\"/orders\", post(handle_place_order))"));
-        assert!(http.contains(".route(\"/orders/{order_id}\", get(handle_get_order))"));
+        assert!(http.contains(".route(\"/orders\", post(place_order::handle_place_order))"));
+        assert!(
+            http.contains(
+                ".route(\"/orders/{order_id}\", get(orders::get_order::handle_get_order))"
+            )
+        );
         // A body for POST (+ the status of the route), a query string for GET, path parameters read by name.
         // (its fields are required: the body is looked at as JSON first, then read as the schema)
         assert!(http.contains("Json(body): Json<serde_json::Value>"));
@@ -407,7 +597,7 @@ mod tests {
         assert!(http.contains("(StatusCode::OK, Json(body))"));
         assert!(http.contains("Query(mut input): Query<pb::GetOrderRequest>"));
         assert!(http.contains("input.order_id = param(&path, \"order_id\")?;"));
-        assert!(http.contains("flows::api::get_order(&ctx, input)"));
+        assert!(http.contains("flows::api::orders::get_order::get_order(&ctx, input)"));
         // Errors: the flow's `HttpError` picks the status, anything else stays out of the answer.
         assert!(http.contains("eda_runtime::http::HttpError"));
         assert!(http.contains("\"internal error\""));
@@ -416,14 +606,14 @@ mod tests {
         assert!(api.contains("pub async fn place_order(ctx: &Ctx, input: pb::PlaceOrderBody)"));
         assert!(api.contains("let mut tx = ctx.db.begin().await?;"));
         assert!(api.contains("eda_runtime::outbox::enqueue(&mut tx, topics::ORDERS_CREATED"));
-        assert!(api.contains("return Ok(reply);"));
+        assert!(api.contains("Ok(eda_runtime::http::Reply::new(reply).status(201)"));
         assert!(api.contains("-> anyhow::Result<eda_runtime::http::Reply<pb::OrderView>>"));
         assert!(api.contains("pub async fn get_order(ctx: &Ctx, input: pb::GetOrderRequest) -> anyhow::Result<pb::OrderView>"));
         assert!(api.contains(
-            "return Ok(eda_runtime::http::Reply::new(reply).status(201).cookie(eda_runtime::http::Cookie::new(\"last_order\", order_id.clone()).max_age(3600)));"
+            "Ok(eda_runtime::http::Reply::new(reply).status(201).cookie(eda_runtime::http::Cookie::new(\"last_order\", order_id.clone()).max_age(3600)))"
         ));
         assert!(api.contains(
-            "eda_runtime::rate_limit::check(\"h8\", &(\"place_order\".to_string()), 100, 60)?;"
+            "eda_runtime::rate_limit::check(\"h8\", &\"place_order\".to_string(), 100, 60)?;"
         ));
 
         let config = file(&files, "services/orders/src/app/config.rs");
@@ -1068,9 +1258,7 @@ mod tests {
         let files = generate(&p).unwrap();
         let api = file(&files, "services/orders/src/flows/api.rs");
         assert!(api.contains("let token: String = eda_runtime::crypto::random_token();"));
-        assert!(
-            api.contains("let digest: String = eda_runtime::crypto::sha256_hex(&token.clone());")
-        );
+        assert!(api.contains("let digest: String = eda_runtime::crypto::sha256_hex(&token);"));
         assert!(api.contains(
             "let hash: String = eda_runtime::crypto::hash_password(digest.clone()).await?;"
         ));
@@ -1081,10 +1269,10 @@ mod tests {
         assert!(api.contains("eda_runtime::crypto::verify_password(token.clone(), None).await;"));
         // A weak password is told, not refused: the hash one is judged as it goes by, the login one only when it was right.
         assert!(api.contains(
-            "let weak_new: bool = eda_runtime::password::is_weak(&(digest.clone()), &[], 3).await?;"
+            "let weak_new: bool = eda_runtime::password::is_weak(&digest, &[], 3).await?;"
         ));
         assert!(api.contains(
-            "let weak_login: bool = ok && eda_runtime::password::is_weak(&(token.clone()), &[(token.clone()).as_str()], 4).await?;"
+            "let weak_login: bool = ok && eda_runtime::password::is_weak(&token, &[token.as_str()], 4).await?;"
         ));
         // The runtime ships the module and what it needs.
         assert!(file(&files, "runtime/src/crypto.rs").contains("spawn_blocking"));
@@ -1219,9 +1407,9 @@ mod tests {
         // The showcase has the two routes, and the service its table.
         let files = generate(&p).unwrap();
         let api = file(&files, "services/orders/src/flows/api.rs");
-        assert!(api.contains(
-            "eda_runtime::refresh::start(&mut tx, &(input.account.clone()), 2592000).await?;"
-        ));
+        assert!(
+            api.contains("eda_runtime::refresh::start(&mut tx, &input.account, 2592000).await?;")
+        );
         assert!(api.contains(
             "eda_runtime::refresh::Rotation::Rotated(rotated) => (rotated.token, rotated.subject),"
         ));
@@ -1234,9 +1422,12 @@ mod tests {
         assert!(schema.contains("eda_runtime::refresh::CREATE_TABLE,"));
         assert!(file(&files, "runtime/src/lib.rs").contains("pub mod refresh;"));
         // The logout revokes the family of the presented token, with no subject filter.
-        assert!(api.contains(
-            "eda_runtime::refresh::revoke(&mut tx, &(input.refresh_token.clone()), None).await?;"
-        ), "{api}");
+        assert!(
+            api.contains(
+                "eda_runtime::refresh::revoke(&mut tx, &input.refresh_token, None).await?;"
+            ),
+            "{api}"
+        );
         // The audit event of a replay reads the subject, and is queued before the commit.
         if let Some(Step::RefreshRotate { on_replay, .. }) = p.services[0]
             .routes
@@ -1420,7 +1611,7 @@ mod tests {
 
         // Import: the body is text, typed by the columns of the item, every refused line reported, then read as the schema.
         let handler = &http[http.find("async fn handle_import_lines(").unwrap()..];
-        let handler = &handler[..handler.find("flows::api::import_lines").unwrap()];
+        let handler = &handler[..handler.find("::import_lines(&ctx").unwrap()];
         assert!(handler.contains("body: String,"), "{handler}");
         assert!(!handler.contains("Json("), "{handler}");
         assert!(handler.contains("eda_runtime::csv::items(&body, &[eda_runtime::csv::Column { key: \"sku\", kind: eda_runtime::csv::Kind::Text, required: true }, eda_runtime::csv::Column { key: \"qty\", kind: eda_runtime::csv::Kind::Int32, required: true }, eda_runtime::csv::Column { key: \"note\", kind: eda_runtime::csv::Kind::Text, required: false }])"), "{handler}");
@@ -1455,7 +1646,7 @@ mod tests {
         // The runtime carries the module, and the OpenAPI document says what the routes take and give.
         assert!(file(&files, "runtime/src/lib.rs").contains("pub mod csv;"));
         let doc: serde_json::Value =
-            serde_json::from_str(file(&files, "services/orders/openapi.json")).unwrap();
+            serde_json::from_str(&file(&files, "services/orders/openapi.json")).unwrap();
         let import = &doc["paths"]["/orders/{order_id}/lines/import"]["post"];
         assert!(
             import["requestBody"]["content"]["text/csv"]["schema"]["description"]
@@ -1498,7 +1689,9 @@ mod tests {
         assert!(!handler.contains("Json(reply.body)"), "{handler}");
         // The all-or-nothing import next to it is as it was.
         let strict = &http[http.find("async fn handle_import_lines(").unwrap()..];
-        let strict = &strict[..strict.find("\nasync fn ").unwrap_or(strict.len())];
+        let strict = &strict[..strict[1..]
+            .find("async fn ")
+            .map_or(strict.len(), |e| e + 1)];
         assert!(
             strict.contains("eda_runtime::csv::items(&body,"),
             "{strict}"
@@ -1528,9 +1721,7 @@ mod tests {
         // The extractors give the bytes, not a parsed body...
         assert!(handler.contains("headers: HeaderMap,"));
         assert!(handler.contains("body: Bytes,"));
-        assert!(
-            !handler[..handler.find("flows::api::stripe_webhook").unwrap()].contains("Json(input)")
-        );
+        assert!(!handler[..handler.find("::stripe_webhook(&ctx").unwrap()].contains("Json(input)"));
         // ...checked against the header, the secret of the environment and the tolerance, and only then read.
         let check = handler.find("eda_runtime::webhook::check(\"STRIPE_WEBHOOK_SECRET\", headers.get(\"Stripe-Signature\")").unwrap();
         let parse = handler.find("serde_json::from_slice(&body)").unwrap();
@@ -1627,9 +1818,11 @@ mod tests {
         );
         let files = generate(&p).unwrap();
         let api = file(&files, "services/orders/src/flows/api.rs");
-        assert!(api.contains("let sealed: String = eda_runtime::crypto::encrypt(\"NOTES_KEY\", &input.text.clone())?;"));
         assert!(api.contains(
-            "let opened: String = eda_runtime::crypto::decrypt(\"NOTES_KEY\", &sealed.clone())?;"
+            "let sealed: String = eda_runtime::crypto::encrypt(\"NOTES_KEY\", &input.text)?;"
+        ));
+        assert!(api.contains(
+            "let opened: String = eda_runtime::crypto::decrypt(\"NOTES_KEY\", &sealed)?;"
         ));
         // Missing or malformed, the key stops the service at start-up, once however many steps use it.
         let config = file(&files, "services/orders/src/app/config.rs");
@@ -1725,14 +1918,14 @@ mod tests {
         let files = generate(&p).unwrap();
         let api = file(&files, "services/orders/src/flows/api.rs");
         let flat = api.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("let setup: pb::TotpSetup = { let setup = eda_runtime::totp::generate(\"TOTP_ENCRYPTION_KEY\", \"Orders\", &input.account.clone())?;"), "{flat}");
+        assert!(flat.contains("let setup: pb::TotpSetup = { let setup = eda_runtime::totp::generate(\"TOTP_ENCRYPTION_KEY\", \"Orders\", &input.account)?;"), "{flat}");
         // The check runs on the transaction of the handler: it rolls back with the rest.
         assert!(
-            flat.contains("eda_runtime::totp::verify( &mut tx, \"TOTP_ENCRYPTION_KEY\", &factor.secret_sealed.clone(), &input.code.clone(), &input.account.clone(), ) .await?;")
+            flat.contains("eda_runtime::totp::verify( &mut tx, \"TOTP_ENCRYPTION_KEY\", &factor.secret_sealed, &input.code, &input.account, ) .await?;")
                 || flat.contains("eda_runtime::totp::verify(&mut tx, \"TOTP_ENCRYPTION_KEY\""),
             "{flat}"
         );
-        assert!(flat.contains("let codes: Vec<String> = eda_runtime::totp::issue_recovery_codes(&mut tx, &input.account.clone(), 8).await?;"), "{flat}");
+        assert!(flat.contains("let codes: Vec<String> = eda_runtime::totp::issue_recovery_codes(&mut tx, &input.account, 8).await?;"), "{flat}");
         assert!(
             flat.contains("eda_runtime::totp::use_recovery_code(&mut tx"),
             "{flat}"
@@ -1795,7 +1988,7 @@ mod tests {
         // And reaches the runtime as an `Option<&str>` in the four steps (five calls: the login starts twice).
         let api = file(&generate(&p).unwrap(), "services/orders/src/flows/api.rs").to_string();
         let flat = api.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.matches("Some((").count() >= 5, "{flat}");
+        assert!(flat.matches(".as_str())").count() >= 5, "{flat}");
         assert!(!flat.contains(", None).await?"), "{flat}");
         assert!(
             !flat.contains("login_discoverable_start(&mut tx, None)"),
@@ -1816,12 +2009,10 @@ mod tests {
         let files = generate(&p).unwrap();
         let api = file(&files, "services/orders/src/flows/api.rs");
         let flat = api.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("let challenge: pb::PasskeyChallenge = { let challenge = eda_runtime::webauthn::register_start(&mut tx, &claims.sub.clone(), &input.name.clone(), None).await?;"), "{flat}");
-        assert!(flat.contains("eda_runtime::webauthn::register_finish(&mut tx, &input.state_id.clone(), &input.credential.clone(), &claims.sub.clone(), None).await?;"), "{flat}");
+        assert!(flat.contains("let challenge: pb::PasskeyChallenge = { let challenge = eda_runtime::webauthn::register_start(&mut tx, &claims.sub, &input.name, None).await?;"), "{flat}");
+        assert!(flat.contains("eda_runtime::webauthn::register_finish(&mut tx, &input.state_id, &input.credential, &claims.sub, None).await?;"), "{flat}");
         assert!(
-            flat.contains(
-                "eda_runtime::webauthn::login_start(&mut tx, &input.account.clone(), None)"
-            ),
+            flat.contains("eda_runtime::webauthn::login_start(&mut tx, &input.account, None)"),
             "{flat}"
         );
         // A login that names nobody starts a challenge that names nobody; its second request is the same step.
@@ -1829,7 +2020,7 @@ mod tests {
             flat.contains("eda_runtime::webauthn::login_discoverable_start(&mut tx, None).await?"),
             "{flat}"
         );
-        assert!(flat.contains("let account: String = eda_runtime::webauthn::login_finish(&mut tx, &input.state_id.clone(), &input.credential.clone(), None).await?;"), "{flat}");
+        assert!(flat.contains("let account: String = eda_runtime::webauthn::login_finish(&mut tx, &input.state_id, &input.credential, None).await?;"), "{flat}");
         // The runtime module is built with its feature, which only this service turns on.
         assert!(
             file(&files, "services/orders/Cargo.toml")
@@ -1881,7 +2072,7 @@ mod tests {
             "{flat}"
         );
         assert!(
-            flat.contains("live.push(\"live-events\", eda_runtime::live::Event { kind: \"orders.created\", account_id: None, tenant_id: None, permission: Some(\"orders.view\"), account_ids: Vec::new(), origin: None, grants: None, data: vec![(\"id\", (order_id.clone()).to_string())], });"),
+            flat.contains("live.push(\"live-events\", eda_runtime::live::Event { kind: \"orders.created\", account_id: None, tenant_id: None, permission: Some(\"orders.view\"), account_ids: Vec::new(), origin: None, grants: None, data: vec![(\"id\", order_id.to_string())], });"),
             "{flat}"
         );
         let commit = flat.find("tx.commit().await?; live.flush().await;");
@@ -1926,7 +2117,7 @@ mod tests {
         let flat = file(&files, "services/orders/src/flows/api.rs");
         assert!(
             flat.contains(
-                "eda_runtime::rate_limit::check_shared(\"h8\", &(\"place_order\".to_string()), 100, 60).await?;"
+                "eda_runtime::rate_limit::check_shared(\"h8\", &\"place_order\".to_string(), 100, 60).await?;"
             ),
             "{flat}"
         );
@@ -1955,6 +2146,111 @@ mod tests {
     }
 
     #[test]
+    fn the_transaction_opens_at_the_first_step_that_needs_it_and_nothing_follows_an_answer() {
+        let files = generate(&sample::showcase()).unwrap();
+        let api = file(&files, "services/orders/src/flows/api.rs");
+        let flow = |name: &str| {
+            let at = api.find(&format!("pub async fn {name}(")).unwrap();
+            let end = api[at + 1..]
+                .find("\npub async fn ")
+                .map_or(api.len(), |e| at + 1 + e);
+            api[at..end].to_string()
+        };
+        let begin = "let mut tx = ctx.db.begin().await?;";
+        // The token is checked, the rate limit counted, before a connection is taken from the pool.
+        let posts = flow("list_posts");
+        let token = posts.find("eda_runtime::jwt::verify(").unwrap();
+        let opened = posts.find(begin).unwrap();
+        let select = posts.find("sqlx::query").unwrap();
+        assert!(token < opened && opened < select, "{posts}");
+        // A route that never reads the database has no transaction at all.
+        let whoami = flow("whoami");
+        assert!(
+            !whoami.contains(begin) && !whoami.contains("tx.commit()"),
+            "{whoami}"
+        );
+        // `GET /me`: the hit answers without one, the miss opens it in its own arm, before its select.
+        let read = flow("read_me");
+        let hit = read.find("if hit {").unwrap();
+        let other = read.find("} else {").unwrap();
+        assert_eq!(read.matches(begin).count(), 1, "{read}");
+        assert!(read.find(begin).unwrap() > other, "{read}");
+        assert!(!read[hit..other].contains("tx.commit()"), "{read}");
+        // Every path answers: no commit or default answer after the steps, that no path reaches.
+        for f in [&read, &whoami, &flow("rename_me")] {
+            assert!(!f.contains("::default())\n}"), "{f}");
+        }
+        // An outbound call does not hold a connection of the pool while the other service answers.
+        let intent = flow("create_payment_intent");
+        assert!(
+            intent.contains("eda_runtime::http_client::send(") && !intent.contains(begin),
+            "{intent}"
+        );
+        // The answer that comes last is the value of the function, in each arm: no `return`.
+        assert_eq!(read.matches("        Ok(reply)\n").count(), 2, "{read}");
+        assert!(!read.contains("return "), "{read}");
+        // A loop that writes opens it before the loop, once.
+        let consumers = file(&files, "services/payments/src/flows/consumers.rs");
+        assert!(consumers.contains(begin));
+    }
+
+    #[test]
+    fn the_cache_reads_at_once_and_writes_after_the_commit() {
+        let files = generate(&sample::showcase()).unwrap();
+        let api = file(&files, "services/orders/src/flows/api.rs");
+        let flow = |name: &str| {
+            let at = api.find(&format!("pub async fn {name}(")).unwrap();
+            let end = api[at + 1..]
+                .find("\npub async fn ")
+                .map_or(api.len(), |e| at + 1 + e);
+            api[at..end].to_string()
+        };
+        // GET: read at once, a miss is the empty schema and `hit` says which.
+        let read = flow("read_me");
+        assert!(read.contains(
+            "let (cached, hit): (pb::MeView, bool) = match eda_runtime::cache::get::<pb::MeView>(&format!(\"me:{}\", claims.sub)).await {"
+        ), "{read}");
+        assert!(read.contains("None => (pb::MeView::default(), false),"));
+        // The row read on a miss is kept, from the commit on.
+        let kept = read
+            .find("__cache.set(format!(\"me:{}\", claims.sub), &me, 300000);")
+            .unwrap();
+        let commit = read[kept..].find("tx.commit().await?;").unwrap();
+        let flush = read[kept..].find("__cache.flush().await;").unwrap();
+        assert!(commit < flush, "{read}");
+        // PATCH: only the field that changed, under its JSON name; DELETE: a purge.
+        let rename = flow("rename_me");
+        assert!(
+            rename.contains(
+                "__cache.patch(format!(\"me:{}\", claims.sub), &__changed, &[\"display_name\"]);"
+            ),
+            "{rename}"
+        );
+        assert!(flow("forget_me").contains("__cache.delete(format!(\"me:{}\", claims.sub));"));
+        // The service brings the client in, checks the server at start, and the stack holds it.
+        assert!(file(&files, "services/orders/Cargo.toml").contains("\"cache\""));
+        assert!(
+            file(&files, "services/orders/src/app/config.rs")
+                .contains("eda_runtime::cache::check_config()?;")
+        );
+        assert!(file(&files, "runtime/Cargo.toml").contains("cache = [\"dep:redis\"]"));
+        assert!(
+            file(&files, "runtime/src/lib.rs")
+                .contains("#[cfg(feature = \"cache\")]\npub mod cache;")
+        );
+        // The cache alone brings the server into the local stack, without a real-time service.
+        let mut alone = sample::orders();
+        sample::add_jwt(&mut alone);
+        sample::add_cached_account(&mut alone);
+        assert!(file(&generate(&alone).unwrap(), "docker-compose.yml").contains("dragonfly:"));
+        // Without a cache step: none of it.
+        let plain = generate(&sample::orders()).unwrap();
+        assert!(!file(&plain, "services/orders/Cargo.toml").contains("\"cache\""));
+        assert!(!file(&plain, "services/orders/src/flows/api.rs").contains("__cache"));
+        assert!(!file(&plain, "docker-compose.yml").contains("dragonfly"));
+    }
+
+    #[test]
     fn meters_and_quotas_keep_their_uses_in_the_database_of_the_service() {
         let mut p = sample::orders();
         sample::add_jwt(&mut p);
@@ -1964,10 +2260,10 @@ mod tests {
         let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
         // The check holds a lock until the transaction ends, so it is in the run of the use that follows it.
         let check = flat.find(
-            "let calls_left: i64 = eda_runtime::usage::check(&mut tx, \"api_calls\", &(claims.tid.clone()), 1000, 1_i64, eda_runtime::usage::Period::Month).await?;",
+            "let calls_left: i64 = eda_runtime::usage::check(&mut tx, \"api_calls\", &claims.tid, 1000, 1_i64, eda_runtime::usage::Period::Month).await?;",
         );
         let meter = flat.find(
-            "eda_runtime::usage::meter(&mut tx, \"api_calls\", &(claims.tid.clone()), 1, None).await?;",
+            "eda_runtime::usage::meter(&mut tx, \"api_calls\", &claims.tid, 1, None).await?;",
         );
         assert!(check.is_some() && meter.is_some(), "{flat}");
         assert!(check < meter);
@@ -2031,7 +2327,7 @@ mod tests {
         // The route checks it before anything else.
         let api = file(&files, "services/orders/src/flows/api.rs");
         let check = api
-            .find("eda_runtime::challenge::verify(&mut tx, \"CHALLENGE_HMAC_KEY\", 1000000, &(input.challenge.clone())).await?;")
+            .find("eda_runtime::challenge::verify(&mut tx, \"CHALLENGE_HMAC_KEY\", 1000000, &input.challenge).await?;")
             .unwrap_or_else(|| panic!("{api}"));
         let fn_start = api.find("pub async fn contact(").unwrap();
         let first_step = api[fn_start..].find("eda_runtime::").unwrap() + fn_start;
@@ -2067,7 +2363,7 @@ mod tests {
         let api = file(&files, "services/orders/src/flows/api.rs").replace('\n', " ");
         let api = api.split_whitespace().collect::<Vec<_>>().join(" ");
         let judge = api
-            .find("eda_runtime::password::check(&(input.password.clone()), &[(input.email.clone()).as_str()], 3, true, (None, None), None).await?;")
+            .find("eda_runtime::password::check(&input.password, &[input.email.as_str()], 3, true, (None, None), None).await?;")
             .unwrap_or_else(|| panic!("{api}"));
         let hash = api.find("eda_runtime::crypto::hash_password").unwrap();
         assert!(judge < hash, "the password is judged before it is hashed");
@@ -2099,9 +2395,9 @@ mod tests {
         let api = file(&files, "services/orders/src/flows/api.rs").replace('\n', " ");
         let api = api.split_whitespace().collect::<Vec<_>>().join(" ");
         for expected in [
-            "let (api_key, api_key_id): (String, String) = { let created = eda_runtime::api_key::create(&mut tx, &(claims.tid.clone()), &(input.name.clone()), &[\"orders:read\"], None).await?; (created.key, created.key_id) };",
-            "eda_runtime::api_key::revoke(&mut tx, &(input.key_id.clone()), Some((claims.tid.clone()).as_str())).await?;",
-            "let owner: String = eda_runtime::api_key::verify(&mut tx, &(input.api_key.clone()), Some(\"orders:read\")).await?.owner;",
+            "let (api_key, api_key_id): (String, String) = { let created = eda_runtime::api_key::create(&mut tx, &claims.tid, &input.name, &[\"orders:read\"], None).await?; (created.key, created.key_id) };",
+            "eda_runtime::api_key::revoke(&mut tx, &input.key_id, Some(claims.tid.as_str())).await?;",
+            "let owner: String = eda_runtime::api_key::verify(&mut tx, &input.api_key, Some(\"orders:read\")).await?.owner;",
         ] {
             assert!(api.contains(expected), "{expected}\n{api}");
         }
@@ -2164,7 +2460,7 @@ mod tests {
         let files = generate(&p).unwrap();
         let api = file(&files, "services/orders/src/flows/api.rs");
         assert!(
-            api.contains("eda_runtime::html::sanitize(&(input.body.clone()))"),
+            api.contains("eda_runtime::html::sanitize(&input.body)"),
             "{api}"
         );
         assert!(file(&files, "services/orders/Cargo.toml").contains("\"html\""));
@@ -2247,8 +2543,8 @@ mod tests {
         let api = api.split_whitespace().collect::<Vec<_>>().join(" ");
         for expected in [
             "let invoice_id: String = eda_runtime::logic::new_uuid_v7();",
-            "let number: i64 = eda_runtime::sequence::next(&mut tx, \"invoices\", &(format!(\"{}-2026\", claims.tid.clone())), 1_i64).await?;",
-            "let reference: String = eda_runtime::short_id::encode(number.clone())?;",
+            "let number: i64 = eda_runtime::sequence::next(&mut tx, \"invoices\", &format!(\"{}-2026\", claims.tid), 1_i64).await?;",
+            "let reference: String = eda_runtime::short_id::encode(number)?;",
         ] {
             assert!(api.contains(expected), "{expected}\n{api}");
         }
@@ -2288,11 +2584,11 @@ mod tests {
         let api = api.split_whitespace().collect::<Vec<_>>().join(" ");
         for expected in [
             "let instant: i64 = eda_runtime::time_zone::now_seconds();",
-            "today: eda_runtime::time_zone::local_date(instant.clone(), &(input.zone.clone()))?",
-            "day_start: eda_runtime::time_zone::start_of_day(instant.clone(), &(input.zone.clone()))?",
-            "next_week: eda_runtime::time_zone::add_days(instant.clone(), 7, &(input.zone.clone()))?",
-            "next_month: eda_runtime::time_zone::add_months(instant.clone(), 1, &(input.zone.clone()))?",
-            "paris_now: eda_runtime::time_zone::local_time(instant.clone(), &(\"Europe/Paris\".to_string()))?",
+            "today: eda_runtime::time_zone::local_date(instant, &input.zone)?",
+            "day_start: eda_runtime::time_zone::start_of_day(instant, &input.zone)?",
+            "next_week: eda_runtime::time_zone::add_days(instant, 7, &input.zone)?",
+            "next_month: eda_runtime::time_zone::add_months(instant, 1, &input.zone)?",
+            "paris_now: eda_runtime::time_zone::local_time(instant, &\"Europe/Paris\".to_string())?",
         ] {
             assert!(api.contains(expected), "{expected}\n{api}");
         }
@@ -2317,8 +2613,8 @@ mod tests {
         let api = file(&files, "services/orders/src/flows/api.rs").replace('\n', " ");
         let api = api.split_whitespace().collect::<Vec<_>>().join(" ");
         for expected in [
-            "eda_runtime::audit::record(&mut tx, eda_runtime::audit::Event { action: \"invoice.sent\", target_type: \"invoice\", target: &(input.invoice_id.clone()), actor: &(claims.sub.clone()), tenant: Some(&(claims.tid.clone())), before: Some(eda_runtime::audit::Values::new().set(\"status\", \"draft\".to_string())), after: Some(eda_runtime::audit::Values::new().set(\"status\", \"sent\".to_string())) }).await?;",
-            "let __page = eda_runtime::audit::read(&mut tx, eda_runtime::audit::Filter { tenant: &(claims.tid.clone()), target_type: None, target: None, action: None, cursor: Some(",
+            "eda_runtime::audit::record(&mut tx, eda_runtime::audit::Event { action: \"invoice.sent\", target_type: \"invoice\", target: &input.invoice_id, actor: &claims.sub, tenant: Some(&claims.tid), before: Some(eda_runtime::audit::Values::new().set(\"status\", \"draft\".to_string())), after: Some(eda_runtime::audit::Values::new().set(\"status\", \"sent\".to_string())) }).await?;",
+            "let __page = eda_runtime::audit::read(&mut tx, eda_runtime::audit::Filter { tenant: &claims.tid, target_type: None, target: None, action: None, cursor: Some(",
             "limit: 50 }).await?;",
             "let next_cursor: Option<i64> = __page.next;",
             "let entries: Vec<pb::AuditEntry> = __page.entries.into_iter().map(|e| pb::AuditEntry {",
@@ -2358,7 +2654,7 @@ mod tests {
         let api = file(&files, "services/orders/src/flows/api.rs").replace('\n', " ");
         let api = api.split_whitespace().collect::<Vec<_>>().join(" ");
         for expected in [
-            "let __decision = eda_runtime::flags::evaluate(&mut tx, \"new_checkout\", &(claims.sub.clone()), &eda_runtime::flags::Properties::new().set(\"tenant\", claims.tid.clone()), eda_runtime::flags::Start { enabled: true, rollout: 25 }).await?;",
+            "let __decision = eda_runtime::flags::evaluate(&mut tx, \"new_checkout\", &claims.sub, &eda_runtime::flags::Properties::new().set(\"tenant\", claims.tid.clone()), eda_runtime::flags::Start { enabled: true, rollout: 25 }).await?;",
             "let new_checkout: bool = __decision.on;",
             "let variant: String = __decision.variant;",
         ] {
@@ -2429,15 +2725,17 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(
-            flat.contains("kind: \"grants.updated\", account_id: Some((order_id.clone()).to_string()), tenant_id: Some((order_id.clone()).to_string()), grants: None, ..Default::default() });"),
+            flat.contains("kind: \"grants.updated\", account_id: Some(order_id.to_string()), tenant_id: Some(order_id.to_string()), grants: None, ..Default::default() });"),
             "{flat}"
         );
         assert!(
-            flat.contains("live.trace(\"sess\", (order_id.clone()).to_string(), (order_id.clone()).to_string(), None, 900"),
+            flat.contains(
+                "live.trace(\"sess\", order_id.to_string(), order_id.to_string(), None, 900"
+            ),
             "{flat}"
         );
         assert!(
-            flat.contains("live.revoke(\"sess\", (order_id.clone()).to_string());"),
+            flat.contains("live.revoke(\"sess\", order_id.to_string());"),
             "{flat}"
         );
         let commit = flat
@@ -2459,18 +2757,21 @@ mod tests {
         let files = generate(&p).unwrap();
         let api = file(&files, "services/orders/src/flows/api.rs");
         let flat = api.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("let content_type: String = eda_runtime::s3::sniff_image(&input.image.clone(), &[\"png\", \"jpeg\"], 2097152)?.to_string();"), "{flat}");
-        assert!(flat.contains("eda_runtime::s3::put(\"AVATAR_BUCKET\", &claims.sub.clone(), &input.image.clone(), &content_type.clone()"), "{flat}");
-        assert!(flat.contains("let avatar: Option<String> = eda_runtime::s3::get(\"AVATAR_BUCKET\", &claims.sub.clone()).await?;"), "{flat}");
+        assert!(flat.contains("let content_type: String = eda_runtime::s3::sniff_image(&input.image, &[\"png\", \"jpeg\"], 2097152)?.to_string();"), "{flat}");
         assert!(
             flat.contains(
-                "eda_runtime::s3::delete(\"AVATAR_BUCKET\", &claims.sub.clone()).await?;"
+                "eda_runtime::s3::put(\"AVATAR_BUCKET\", &claims.sub, &input.image, &content_type"
             ),
             "{flat}"
         );
+        assert!(flat.contains("let avatar: Option<String> = eda_runtime::s3::get(\"AVATAR_BUCKET\", &claims.sub).await?;"), "{flat}");
+        assert!(
+            flat.contains("eda_runtime::s3::delete(\"AVATAR_BUCKET\", &claims.sub).await?;"),
+            "{flat}"
+        );
         // The direct way: the service signs, the client talks to the store.
-        assert!(flat.contains("let url: String = eda_runtime::s3::presign_put(\"AVATAR_BUCKET\", &claims.sub.clone(), &input.content_type.clone(), input.size.clone(), 2097152, 300).await?;"), "{flat}");
-        assert!(flat.contains("let url: String = eda_runtime::s3::presign_get(\"AVATAR_BUCKET\", &claims.sub.clone(), 300).await?;"), "{flat}");
+        assert!(flat.contains("let url: String = eda_runtime::s3::presign_put(\"AVATAR_BUCKET\", &claims.sub, &input.content_type, input.size, 2097152, 300).await?;"), "{flat}");
+        assert!(flat.contains("let url: String = eda_runtime::s3::presign_get(\"AVATAR_BUCKET\", &claims.sub, 300).await?;"), "{flat}");
         // The SDK is built only for the service that stores objects, and a missing bucket stops it at start-up.
         assert!(file(&files, "services/orders/Cargo.toml").contains("features = [\"s3\"]"));
         assert!(
@@ -2579,7 +2880,7 @@ mod tests {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(flat.contains("__path.push_str(\"/v1/customers/\"); __path.push_str(&eda_runtime::http_client::segment(&input.order_id.clone().to_string())?); __path.push_str(\"/charges\");"), "{flat}");
+        assert!(flat.contains("__path.push_str(\"/v1/customers/\"); __path.push_str(&eda_runtime::http_client::segment(&input.order_id.to_string())?); __path.push_str(\"/charges\");"), "{flat}");
         assert!(
             flat.contains("__headers.set(\"X-Region\", \"eu\");"),
             "{flat}"
@@ -2602,7 +2903,7 @@ mod tests {
         // Insert: the tenant is written with the row, from the variable the handler bound. Nothing in the steps says so.
         assert!(
             flat.contains("INSERT INTO \\\"notes\\\" (\\\"note_id\\\", \\\"body\\\", \\\"tenant_id\\\") VALUES ($1, $2, $3)")
-                && flat.contains(".bind(note_id.clone()).bind(eda_runtime::html::sanitize(&(input.body.clone()))).bind(tenant_id.clone())"),
+                && flat.contains(".bind(&note_id).bind(eda_runtime::html::sanitize(&input.body)).bind(&tenant_id)"),
             "{flat}"
         );
         // Select: the tenant, and only the rows that were not deleted.
@@ -2806,7 +3107,7 @@ mod tests {
         assert!(
             files
                 .iter()
-                .any(|f| f.path == "services/orders/src/flows/api.rs")
+                .any(|f| f.path == "services/orders/src/flows/api/mod.rs")
         );
     }
 
@@ -2856,7 +3157,7 @@ mod tests {
                 && compose.contains("1025:1025")
                 && compose.contains("8025:8025")
         );
-        serde_yaml_check(compose);
+        serde_yaml_check(&compose);
         let readme = file(&files, "README.md");
         assert!(readme.contains("### Mailer (mail service, HTTP port 8084)"));
         assert!(
@@ -3178,7 +3479,7 @@ mod tests {
         let files = generate(&p).unwrap();
         let http = file(&files, "services/orders/src/transport/http.rs");
         assert!(http.contains(
-            ".route(\"/orders/{order_id}\", get(handle_get_order).delete(handle_delete_order))"
+            ".route(\"/orders/{order_id}\", get(orders::get_order::handle_get_order).delete(orders::delete_order::handle_delete_order))"
         ));
         // Only the free functions that are used are imported.
         assert!(http.contains("routing::{get, post}"));
@@ -3345,7 +3646,7 @@ mod tests {
         p.openapi.serve = false;
         let files = generate(&p).unwrap();
         let doc: serde_json::Value =
-            serde_json::from_str(file(&files, "services/orders/openapi.json")).unwrap();
+            serde_json::from_str(&file(&files, "services/orders/openapi.json")).unwrap();
         assert_eq!(doc["openapi"], "3.1.0");
         // A service without routes has none.
         assert!(
@@ -3360,7 +3661,8 @@ mod tests {
         let files = generate(&p).unwrap();
         let http = file(&files, "services/orders/src/transport/http.rs");
         assert!(http.contains(".route(\"/docs/api.json\", get(openapi_document))"));
-        assert!(http.contains("include_str!(\"../../openapi.json\")"));
+        // `transport/http/mod.rs`: three folders up to the crate.
+        assert!(http.contains("include_str!(\"../../../openapi.json\")"));
         let routing = http
             .lines()
             .find(|l| l.contains("routing::{"))

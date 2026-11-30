@@ -68,6 +68,10 @@ pub fn title(kind: &str) -> &'static str {
         "apiKeyRevoke" => "Révoquer une clé d’API",
         "refreshRotate" => "Jeton de rafraîchissement (rotation)",
         "refreshRevoke" => "Déconnexion (révoquer la famille d’un jeton)",
+        "cacheGet" => "Lire le cache",
+        "cacheSet" => "Écrire en cache",
+        "cacheUpdate" => "Modifier un objet en cache",
+        "cacheDelete" => "Purger du cache",
         "hashPassword" => "Hacher un mot de passe",
         "verifyPassword" => "Vérifier un mot de passe",
         "randomToken" => "Jeton aléatoire",
@@ -97,6 +101,7 @@ fn tone(kind: &str) -> (Color32, u8, Color32) {
         "fail" | "requirePermission" => (0xff6678, 38, 0xff6678),
         "rateLimit" | "meter" | "checkQuota" | "verifyChallenge" => (0xff8c5a, 41, 0xff9c6e),
         "nextNumber" | "audit" | "auditRead" | "flag" => (0x3ecf8e, 43, 0x3ecf8e),
+        "cacheGet" | "cacheSet" | "cacheUpdate" | "cacheDelete" => (0x56b6ff, 41, 0x7cc8ff),
         "code" => (0x78dcff, 38, 0x7fdcff),
         "imageSniff" | "objectPut" | "objectGet" | "objectDelete" | "objectPresignGet"
         | "objectPresignPut" => (0x4ecdc4, 38, 0x4ecdc4),
@@ -129,6 +134,28 @@ fn summary(step: &Step, kind: &str) -> String {
         ),
         "apiKeyRevoke" => get("keyId"),
         "refreshRevoke" => get("token"),
+        "cacheGet" => format!(
+            "{} dans {}, trouvé dans {}",
+            get("key"),
+            get("bind"),
+            get("foundBind")
+        ),
+        "cacheSet" => format!(
+            "{} sous {}, {}",
+            get("value"),
+            get("key"),
+            ttl_words(&get("ttlMs"))
+        ),
+        "cacheUpdate" => {
+            let names: Vec<String> = get("fields")
+                .lines()
+                .filter_map(|l| l.split('=').next())
+                .map(|f| f.trim().to_string())
+                .filter(|f| !f.is_empty())
+                .collect();
+            format!("{} de {}", names.join(", "), get("key"))
+        }
+        "cacheDelete" => get("key"),
         "refreshRotate" => {
             if get("token").is_empty() {
                 format!(
@@ -249,6 +276,9 @@ fn field_name(key: &str) -> String {
         "token" => "Jeton présenté (vide : ouvre une famille)",
         "ttlSecs" => "Validité (s)",
         "subjectBind" => "Sujet de la famille dans",
+        "foundBind" => "Trouvé (oui/non) dans",
+        "ttlMs" => "Durée de vie (ms, plus de 0 et moins d’un mois)",
+        "schema" => "Schéma",
         "onReplay" => "Si le jeton est rejoué (JSON : publish, fail)",
         "keyId" => "Identifiant de la clé",
         "weakness" => "Signaler un mot de passe faible",
@@ -316,6 +346,25 @@ fn field_name(key: &str) -> String {
         }
     }
     out
+}
+
+/// A lifetime in milliseconds, in the unit a person reads it in.
+fn ttl_words(ms: &str) -> String {
+    let Ok(ms) = ms.trim().parse::<u64>() else {
+        return format!("{ms} ms");
+    };
+    let units = [
+        (86_400_000, "j"),
+        (3_600_000, "h"),
+        (60_000, "min"),
+        (1_000, "s"),
+    ];
+    for (size, unit) in units {
+        if ms >= size && ms % size == 0 {
+            return format!("{} {unit}", ms / size);
+        }
+    }
+    format!("{ms} ms")
 }
 
 const FAIL_STATUSES: [(u16, &str); 9] = [
@@ -394,6 +443,10 @@ fn assignment_target(p: &Project, step: &Step, key: &str, loc: &Loc) -> Option<S
             .iter()
             .find(|r| Some(r.name.as_str()) == v["method"].as_str())
             .map(|r| r.request.clone()),
+        ("cacheUpdate", "fields") => v["schema"]
+            .as_str()
+            .filter(|s| p.message(s).is_some())
+            .map(String::from),
         ("respond", "fields") => {
             let svc = p.services.get(loc.service)?;
             match loc.flow {
@@ -649,7 +702,7 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
 }
 
 /// The blocks that can be added, in the order of the web version.
-const ORDER: [&str; 56] = [
+const ORDER: [&str; 60] = [
     "publish",
     "publishLive",
     "liveGrants",
@@ -700,6 +753,10 @@ const ORDER: [&str; 56] = [
     "apiKeyRevoke",
     "refreshRotate",
     "refreshRevoke",
+    "cacheGet",
+    "cacheSet",
+    "cacheUpdate",
+    "cacheDelete",
     "hashPassword",
     "verifyPassword",
     "randomToken",
@@ -817,6 +874,18 @@ fn hint(kind: &str) -> &'static str {
         }
         "refreshRotate" => {
             "Jeton à usage unique, par famille : sans jeton, ouvre une famille (connexion) ; avec le jeton présenté, le tourne. Un jeton déjà tourné révoque la famille (401)"
+        }
+        "cacheGet" => {
+            "Lit un objet gardé par « Écrire en cache » ; absent, expiré ou cache injoignable : non trouvé, et le flux lit la base"
+        }
+        "cacheSet" => {
+            "Garde un objet (une variable d’un schéma d’API) sous une clé, pour une durée de plus de 0 ms et de moins d’un mois. Écrit après le commit"
+        }
+        "cacheUpdate" => {
+            "Change seulement les champs donnés d’un objet en cache, garde les autres et son expiration ; rien si l’objet n’y est plus. Après le commit"
+        }
+        "cacheDelete" => {
+            "Purge un objet du cache (invalidation) : la lecture suivante le reprend en base. Après le commit"
         }
         "refreshRevoke" => {
             "Déconnexion : révoque toute la famille du jeton présenté. Sans erreur si le jeton est inconnu, expiré ou déjà révoqué ; avec un sujet, seulement ses propres familles"

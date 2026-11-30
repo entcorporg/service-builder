@@ -1505,6 +1505,10 @@ mod tests {
             "passkeyLoginFinish",
             "imageSniff",
             "objectPut",
+            "cacheGet",
+            "cacheSet",
+            "cacheUpdate",
+            "cacheDelete",
         ] {
             assert!(text.contains(&format!("\"type\": \"{kind}\"")), "{kind}");
         }

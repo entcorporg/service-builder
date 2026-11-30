@@ -170,6 +170,17 @@ fn steps(base: &str, list: &[Step], out: &mut Vec<Diagnostic>) {
                     expr(subject, &format!("{path}/subject"), out);
                 }
             }
+            Step::CacheGet { key, .. } | Step::CacheDelete { key, .. } => {
+                expr(key, &format!("{path}/key"), out)
+            }
+            Step::CacheSet { key, value, .. } => {
+                expr(key, &format!("{path}/key"), out);
+                expr(value, &format!("{path}/value"), out);
+            }
+            Step::CacheUpdate { key, fields, .. } => {
+                expr(key, &format!("{path}/key"), out);
+                assignments(fields, &format!("{path}/fields"), out);
+            }
             Step::ApiKeyRevoke { key_id, owner, .. } => {
                 expr(key_id, &format!("{path}/keyId"), out);
                 if let Some(owner) = owner {

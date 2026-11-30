@@ -4,11 +4,45 @@
 pub struct Code {
     buf: String,
     level: usize,
+    /// Whether the handler being written has opened its transaction at this point of its code (see `service::steps`).
+    pub tx_open: bool,
+    /// Whether the step being written is the last thing its handler runs, on its path: an answer is then the value of the
+    /// function (`Ok(reply)`), not a `return`.
+    pub tail: bool,
+    /// The module the queries of the flow being written are kept in (`sql`, `crate::sql::consumers::order_paid`); without
+    /// one, a query is written where it runs.
+    pub sql_module: Option<String>,
+    /// The queries of the flow, in order: the name of each constant and its text.
+    pub sql: Vec<(String, String)>,
 }
 
 impl Code {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The expression a query is read under: its constant in the module of the flow (`sql::SELECT_ORDERS_S2`), kept with its
+    /// text for the `sql/` file of the flow. The same text under the same name is kept once; another text gets `_2`, `_3`.
+    pub fn sql_ref(&mut self, name: &str, text: &str) -> String {
+        let Some(module) = self.sql_module.clone() else {
+            return format!("{text:?}");
+        };
+        let mut unique = name.to_string();
+        let mut n = 2;
+        loop {
+            match self.sql.iter().find(|(k, _)| *k == unique) {
+                Some((_, kept)) if kept == text => break,
+                Some(_) => {
+                    unique = format!("{name}_{n}");
+                    n += 1;
+                }
+                None => {
+                    self.sql.push((unique.clone(), text.to_string()));
+                    break;
+                }
+            }
+        }
+        format!("{module}::{unique}")
     }
 
     /// Writes one or several lines at the current indentation. Empty lines stay empty.

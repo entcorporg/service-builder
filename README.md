@@ -53,7 +53,7 @@ Un projet d'exemple (Orders → Payments → Notifications) est chargé au déma
 ```
 contracts/      messages + stubs gRPC (générés depuis le .proto, sans protoc grâce à protox) et noms de topics
 runtime/        producer / consumer Kafka, création des topics, DLQ (identique pour tous les projets)
-services/<nom>/ un binaire par service : main.rs (démarrage), app/ (config, contexte), transport/ (gRPC, HTTP, Kafka), flows/ (la logique dessinée)
+services/<nom>/ un binaire par service : main.rs (démarrage), app/ (config, contexte), transport/ (gRPC, HTTP, Kafka), flows/ (la logique dessinée), sql/ (les requêtes) ; une route = un fichier dans les dossiers de son chemin (flows/api/auth/login.rs)
 docker-compose.yml   un Kafka local (KRaft) sur localhost:9092 et un PostgreSQL sur localhost:5432 (une base par service)
 ```
 

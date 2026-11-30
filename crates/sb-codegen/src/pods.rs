@@ -706,7 +706,7 @@ fn compose(project: &Project, mounts: &[String]) -> String {
         }
         let mut needs: Vec<&str> = match service.kind {
             ServiceKind::Realtime => vec!["dragonfly"],
-            ServiceKind::Standard if service.uses_shared_limit() || realtime => {
+            ServiceKind::Standard if service.uses_key_value() || realtime => {
                 vec!["kafka", "postgres", "dragonfly"]
             }
             _ => vec!["kafka", "postgres"],
@@ -798,7 +798,7 @@ fn environment(project: &Project, service: &Service) -> Vec<(String, String)> {
                     ));
                 }
             }
-            if has(project, ServiceKind::Realtime) || service.uses_shared_limit() {
+            if has(project, ServiceKind::Realtime) || service.uses_key_value() {
                 env.push(dragonfly);
             }
             // The object store: where the service reaches it, where a browser does, and the bucket of each variable

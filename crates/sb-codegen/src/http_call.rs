@@ -143,7 +143,7 @@ pub fn http_call_step(
                 let rp = resolve_path(project, scope, &p).map_err(CodegenError::Internal)?;
                 c.line(format!(
                     "__path.push_str(&eda_runtime::http_client::segment(&{}.to_string())?);",
-                    path_code(&rp)
+                    crate::expr::receiver(&path_code(&rp))
                 ));
             }
         }

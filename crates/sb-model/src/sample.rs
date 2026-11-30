@@ -1083,6 +1083,7 @@ pub fn showcase() -> Project {
     add_usage(&mut p);
     add_api_keys(&mut p);
     add_refresh_tokens(&mut p);
+    add_cached_account(&mut p);
     add_invoices(&mut p);
     add_calendar(&mut p);
     add_audit(&mut p);
@@ -2085,6 +2086,185 @@ pub fn add_refresh_tokens(p: &mut Project) {
             },
         ],
     });
+}
+
+/// The account of the caller, kept in the cache so that `GET /me` does not query the database each time: a hit answers from
+/// the cache, a miss reads the row and keeps it for five minutes. `PATCH /me` changes the name in the database, then only that
+/// field of the cached object; `DELETE /me` purges it, and the next read fills it again. Needs [`add_jwt`].
+pub fn add_cached_account(p: &mut Project) {
+    let string = || FieldType::String;
+    let bearer = || {
+        let mut token = field("token", string());
+        token.lenient = true; // the flow answers 401 itself
+        token.source = Some(RequestSource::Header {
+            name: "Authorization".into(),
+        });
+        token
+    };
+    p.messages.push(api("MeRequest", vec![bearer()]));
+    p.messages.push(api(
+        "MePatch",
+        vec![bearer(), field("display_name", string())],
+    ));
+    p.messages.push(api(
+        "MeView",
+        vec![
+            field("account_id", string()),
+            field("display_name", string()),
+            field("locale", string()),
+        ],
+    ));
+    let mut account_id = Column::new("account_id", ColumnType::String);
+    account_id.primary_key = true;
+    p.services[0].tables.push(Table::new(
+        "profiles",
+        vec![
+            account_id,
+            Column::new("display_name", ColumnType::String),
+            Column::new("locale", ColumnType::String),
+        ],
+    ));
+    let verify = |id: &str| Step::VerifyJwt {
+        id: id.into(),
+        token: path("input.token"),
+        bearer: true,
+        source: JwksSource::Keys {
+            key_envs: vec!["JWT_SIGNING_KEY".into()],
+        },
+        issuer: "orders".into(),
+        schema: "AccessClaims".into(),
+        bind: "claims".into(),
+        other_issuer: None,
+    };
+    let key = || template("me:{claims.sub}");
+    let mine = || SqlCondition {
+        or: Vec::new(),
+        column: "account_id".into(),
+        op: CmpOp::Eq,
+        value: path("claims.sub"),
+        test: Default::default(),
+    };
+    let sql = |id: &str, op: SqlOp, bind: Option<&str>, values: Vec<Assignment>| Step::Sql {
+        id: id.into(),
+        op,
+        table: "profiles".into(),
+        bind: bind.map(Into::into),
+        columns: if op == SqlOp::Select {
+            vec!["account_id".into(), "display_name".into(), "locale".into()]
+        } else {
+            vec![]
+        },
+        many: false,
+        into: (op == SqlOp::Select).then(|| "MeView".into()),
+        conditions: vec![mine()],
+        values,
+        order_by: None,
+        descending: false,
+        limit: None,
+        missing: None,
+        joins: vec![],
+        column_as: Default::default(),
+        then_by: vec![],
+        limit_from: None,
+        offset: None,
+        cursor: vec![],
+        total_bind: None,
+        more_bind: None,
+        last_bind: None,
+        conflict: vec![],
+    };
+    let answer = |id: &str, from: &str| Step::Respond {
+        id: id.into(),
+        fields: ["account_id", "display_name", "locale"]
+            .into_iter()
+            .map(|f| set(f, path(&format!("{from}.{f}"))))
+            .collect(),
+        status: None,
+        cookies: vec![],
+        headers: vec![],
+    };
+    let route = |name: &str, method: HttpMethod, request: &str, steps: Vec<Step>| Route {
+        response_format: Default::default(),
+        body_format: Default::default(),
+        csv_mode: Default::default(),
+        name: name.into(),
+        method,
+        path: "/me".into(),
+        request: request.into(),
+        response: "MeView".into(),
+        status: 200,
+        steps,
+    };
+    let routes = &mut p.services[0].routes;
+    routes.push(route(
+        "read_me",
+        HttpMethod::Get,
+        "MeRequest",
+        vec![
+            verify("m1"),
+            Step::CacheGet {
+                id: "m2".into(),
+                key: key(),
+                schema: "MeView".into(),
+                bind: "cached".into(),
+                found_bind: "hit".into(),
+            },
+            Step::Branch {
+                id: "m3".into(),
+                condition: Condition::Test { value: path("hit") },
+                then: vec![answer("m4", "cached")],
+                otherwise: vec![
+                    sql("m5", SqlOp::Select, Some("me"), vec![]),
+                    Step::CacheSet {
+                        id: "m6".into(),
+                        key: key(),
+                        schema: "MeView".into(),
+                        value: path("me"),
+                        ttl_ms: 300_000,
+                    },
+                    answer("m7", "me"),
+                ],
+            },
+        ],
+    ));
+    routes.push(route(
+        "rename_me",
+        HttpMethod::Patch,
+        "MePatch",
+        vec![
+            verify("m8"),
+            sql(
+                "m9",
+                SqlOp::Update,
+                None,
+                vec![set("display_name", path("input.display_name"))],
+            ),
+            // Only the name changed: the cached object keeps the rest, and its expiry.
+            Step::CacheUpdate {
+                id: "m10".into(),
+                key: key(),
+                schema: "MeView".into(),
+                fields: vec![set("display_name", path("input.display_name"))],
+            },
+            sql("m11", SqlOp::Select, Some("me"), vec![]),
+            answer("m12", "me"),
+        ],
+    ));
+    routes.push(route(
+        "forget_me",
+        HttpMethod::Delete,
+        "MeRequest",
+        vec![
+            verify("m13"),
+            sql("m14", SqlOp::Select, Some("me"), vec![]),
+            sql("m15", SqlOp::Delete, None, vec![]),
+            Step::CacheDelete {
+                id: "m16".into(),
+                key: key(),
+            },
+            answer("m17", "me"),
+        ],
+    ));
 }
 
 /// API keys for a client that is a machine. A company, signed in with a token (the `tid` claim), issues keys scoped to what a

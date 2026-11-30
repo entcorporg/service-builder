@@ -78,6 +78,7 @@ pub fn structured(
         | ("sql", "missing")
         | ("verifyJwt", "source")
         | ("verifyJwt", "schema")
+        | ("cacheGet" | "cacheSet" | "cacheUpdate", "schema")
         | ("sql", "into") => true,
         ("hashPassword" | "verifyPassword", "weakness") => true,
         ("httpCall", "auth" | "response" | "onError" | "bodyFormat") => true,
@@ -109,6 +110,9 @@ pub fn structured(
         ("sql", "values") => column_values(app, ui, id, &table?, text, vars),
         ("verifyJwt", "source") => jwks_source(ui, id, text),
         ("verifyJwt", "schema") => schema_pick(app, ui, id, text, false),
+        ("cacheGet" | "cacheSet" | "cacheUpdate", "schema") => {
+            schema_pick(app, ui, id, text, false)
+        }
         ("sql", "into") => schema_pick(app, ui, id, text, true),
         ("hashPassword" | "verifyPassword", "weakness") => weakness(app, ui, id, text, vars),
         ("httpCall", "auth") => labelled(ui, id, text, &HTTP_AUTH),

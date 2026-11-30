@@ -11,7 +11,7 @@
 //!
 //! Transports only translate and delegate to `flows`; `main` only wires.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sb_model::names::route_params;
 use sb_model::names::{shouty, snake, topic_const};
@@ -48,9 +48,43 @@ pub fn generate(project: &Project, service: &Service) -> Result<Vec<GeneratedFil
     let publishes = publishes(service);
     let file = |path: &str, content: String| GeneratedFile::new(format!("{src}/{path}"), content);
 
+    // The flows first: their queries make the `sql/` tree, which `main.rs` declares.
+    let mut queries: SqlLeaves = vec![];
+    let rpc = if has_rpcs {
+        let (code, sql) = rpc_flows_rs(project, service)?;
+        queries.extend(sql);
+        Some(code)
+    } else {
+        None
+    };
+    let api = if has_routes {
+        let (files, sql) = api_flows(project, service)?;
+        queries.extend(sql);
+        Some(files)
+    } else {
+        None
+    };
+    let consumers = if has_consumers {
+        let (code, sql) = consumer_flows_rs(project, service)?;
+        queries.extend(sql);
+        Some(code)
+    } else {
+        None
+    };
+    let jobs = if has_jobs {
+        let (code, sql) = job_flows_rs(project, service)?;
+        queries.extend(sql);
+        Some(code)
+    } else {
+        None
+    };
+
     let mut files = vec![
         GeneratedFile::new(format!("{}/Cargo.toml", dir(service)), cargo_toml(service)),
-        file("main.rs", main_rs(service, has_topics, publishes)),
+        file(
+            "main.rs",
+            main_rs(service, has_topics, publishes, !queries.is_empty()),
+        ),
     ];
 
     let mut app = vec!["bootstrap", "config", "ctx"];
@@ -104,7 +138,26 @@ pub fn generate(project: &Project, service: &Service) -> Result<Vec<GeneratedFil
         files.push(file("transport/grpc.rs", grpc_rs(service)));
     }
     if has_routes {
-        files.push(file("transport/http.rs", http_rs(project, service)));
+        let (http, handlers) = http_rs(project, service);
+        files.push(file("transport/http/mod.rs", http));
+        let leaves: Vec<Vec<String>> = handlers.iter().map(|(m, _)| m.clone()).collect();
+        for (folder, children) in module_folders(&leaves) {
+            // The root is the module above, with the router.
+            if folder.is_empty() {
+                continue;
+            }
+            files.push(file(
+                &module_file("transport/http", &folder, true),
+                format!(
+                    "{HEADER}\n//! The handlers of the routes under `/{}`.\n\n{}",
+                    folder.join("/"),
+                    module_decls("pub(in crate::transport::http)", &children)
+                ),
+            ));
+        }
+        for (module, code) in handlers {
+            files.push(file(&module_file("transport/http", &module, false), code));
+        }
         if let Some(code) = crate::graphql::transport_rs(service) {
             files.push(file("transport/graphql.rs", code));
         }
@@ -146,20 +199,20 @@ pub fn generate(project: &Project, service: &Service) -> Result<Vec<GeneratedFil
             &flows,
         ),
     ));
-    if has_rpcs {
-        files.push(file("flows/rpc.rs", rpc_flows_rs(project, service)?));
+    if let Some(code) = rpc {
+        files.push(file("flows/rpc.rs", code));
     }
-    if has_routes {
-        files.push(file("flows/api.rs", api_flows_rs(project, service)?));
+    for (path, code) in api.into_iter().flatten() {
+        files.push(file(&path, code));
     }
-    if has_consumers {
-        files.push(file(
-            "flows/consumers.rs",
-            consumer_flows_rs(project, service)?,
-        ));
+    if let Some(code) = consumers {
+        files.push(file("flows/consumers.rs", code));
     }
-    if has_jobs {
-        files.push(file("flows/jobs.rs", job_flows_rs(project, service)?));
+    if let Some(code) = jobs {
+        files.push(file("flows/jobs.rs", code));
+    }
+    for (path, code) in sql_files(&queries) {
+        files.push(file(&path, code));
     }
     Ok(files)
 }
@@ -219,6 +272,9 @@ fn cargo_toml(service: &Service) -> String {
     }
     if service.uses_shared_limit() {
         features.push("\"shared-limit\"");
+    }
+    if service.uses_cache() {
+        features.push("\"cache\"");
     }
     if service.uses_password_strength() {
         features.push("\"password-strength\"");
@@ -330,11 +386,14 @@ fn has_schema(service: &Service) -> bool {
         || service.has_idempotent_consumers()
 }
 
-fn main_rs(service: &Service, has_topics: bool, publishes: bool) -> String {
+fn main_rs(service: &Service, has_topics: bool, publishes: bool, has_sql: bool) -> String {
     let mut c = Code::new();
     c.line(HEADER);
     c.line("mod app;");
     c.line("mod flows;");
+    if has_sql {
+        c.line("mod sql;");
+    }
     c.line("mod transport;");
     c.blank();
     c.line("#[tokio::main]");
@@ -450,6 +509,12 @@ fn config_rs(project: &Project, service: &Service, publishes: bool) -> String {
     if service.uses_shared_limit() {
         c.line("// The rate limits counted for all the replicas go through DragonflyDB: in production the service must know where it is.");
         c.line("eda_runtime::rate_limit::check_config()?;");
+    }
+    if service.uses_cache() {
+        c.line(
+            "// The cache lives in DragonflyDB: in production the service must know where it is.",
+        );
+        c.line("eda_runtime::cache::check_config()?;");
     }
     let buckets = bucket_envs(service);
     if !buckets.is_empty() {
@@ -1090,7 +1155,19 @@ fn outbox_rs() -> String {
 
 /// The HTTP API for the front: one handler per route, translating the request into the
 /// schema of the route and the answer (or the error) into JSON, then delegating to `flows::api`.
-fn http_rs(project: &Project, service: &Service) -> String {
+/// The HTTP transport: `transport/http/mod.rs` (the router, the errors, what the handlers share) and one file per route for its
+/// handler, in the folders of its path (see [`route_modules`]). Each handler file reads what the module shares (`use
+/// crate::transport::http::*`: a module sees the private items of the modules around it).
+fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, String)>) {
+    let modules = route_modules(service);
+    let module_of = |r: &sb_model::Route| -> String {
+        service
+            .routes
+            .iter()
+            .position(|x| x.name == r.name)
+            .map(|i| modules[i].join("::"))
+            .unwrap_or_default()
+    };
     // Routes sharing a path are served by one `MethodRouter`, in order of appearance.
     let mut paths: Vec<(&str, Vec<&sb_model::Route>)> = vec![];
     for r in &service.routes {
@@ -1115,7 +1192,8 @@ fn http_rs(project: &Project, service: &Service) -> String {
 
     let mut c = Code::new();
     c.line(HEADER);
-    c.line("//! HTTP API of the service, for the front (JSON). Each handler translates and delegates to `flows::api`.");
+    c.line("//! HTTP API of the service, for the front (JSON): the router, and what the handlers share. Each handler, in the file of");
+    c.line("//! its route (the folders of its path), translates and delegates to the flow of the same place under `flows::api`.");
     c.blank();
     c.line("use std::collections::HashMap;");
     c.blank();
@@ -1189,6 +1267,9 @@ fn http_rs(project: &Project, service: &Service) -> String {
     c.line("    flows,");
     c.line("};");
     c.blank();
+    let roots = module_folders(&modules);
+    c.line(module_decls("pub(in crate::transport::http)", &roots[&Vec::new()]).trim_end());
+    c.blank();
 
     c.line("/// Serves the HTTP API until the process stops.");
     c.open("pub async fn serve(config: &Config, ctx: Ctx) -> anyhow::Result<()>");
@@ -1197,9 +1278,19 @@ fn http_rs(project: &Project, service: &Service) -> String {
         let mut chain = String::new();
         for (i, r) in routes.iter().enumerate() {
             if i == 0 {
-                chain.push_str(&format!("{}(handle_{})", verb(r.method), r.name));
+                chain.push_str(&format!(
+                    "{}({}::handle_{})",
+                    verb(r.method),
+                    module_of(r),
+                    r.name
+                ));
             } else {
-                chain.push_str(&format!(".{}(handle_{})", verb(r.method), r.name));
+                chain.push_str(&format!(
+                    ".{}({}::handle_{})",
+                    verb(r.method),
+                    module_of(r),
+                    r.name
+                ));
             }
         }
         // An image travels in base64 inside the JSON: the default limit of the body (2 MB) would refuse a 2 MB image.
@@ -1270,7 +1361,7 @@ fn http_rs(project: &Project, service: &Service) -> String {
     if serves_openapi {
         c.blank();
         c.line("/// The OpenAPI 3.1 document of these routes, written next to the crate when the code is generated.");
-        c.line("const OPENAPI: &str = include_str!(\"../../openapi.json\");");
+        c.line("const OPENAPI: &str = include_str!(\"../../../openapi.json\");");
         c.blank();
         c.open("async fn openapi_document() -> impl IntoResponse");
         c.line("([(axum::http::header::CONTENT_TYPE, \"application/json\")], OPENAPI)");
@@ -1295,7 +1386,10 @@ fn http_rs(project: &Project, service: &Service) -> String {
         c.close();
     }
 
-    for r in &service.routes {
+    let mut handlers = vec![];
+    for (r, module) in service.routes.iter().zip(&modules) {
+        let mut handler = Code::new();
+        let c = &mut handler;
         let params = route_params(&r.path).unwrap_or_default();
         let status = match r.status {
             201 => "StatusCode::CREATED",
@@ -1322,7 +1416,10 @@ fn http_rs(project: &Project, service: &Service) -> String {
         };
         c.blank();
         c.line(format!("/// `{} {}`", r.method.as_str(), r.path));
-        c.line(format!("async fn handle_{}(", r.name));
+        c.line(format!(
+            "pub(in crate::transport::http) async fn handle_{}(",
+            r.name
+        ));
         c.indent();
         c.line("State(ctx): State<Ctx>,");
         if !params.is_empty() {
@@ -1490,7 +1587,11 @@ fn http_rs(project: &Project, service: &Service) -> String {
                 rules_fn(&r.request)
             ));
         }
-        c.line(format!("flows::api::{}(&ctx, input)", r.name));
+        c.line(format!(
+            "flows::api::{}::{}(&ctx, input)",
+            module.join("::"),
+            r.name
+        ));
         c.line("    .await");
         if reply {
             c.line("    .map_err(ApiError::from)");
@@ -1552,6 +1653,17 @@ fn http_rs(project: &Project, service: &Service) -> String {
             c.line("    .map_err(ApiError::from)");
         }
         c.close();
+        required_route(c, project, r);
+        let head = format!(
+            "{HEADER}\n//! `{} {}`: reads the request, hands it to its flow (`flows::api::{}`), writes the answer.\n\nuse crate::transport::http::*;\n\n",
+            r.method.as_str(),
+            r.path,
+            module.join("::")
+        );
+        handlers.push((
+            module.clone(),
+            format!("{head}{}", handler.finish().trim_start_matches('\n')),
+        ));
     }
 
     if any_params {
@@ -1657,7 +1769,7 @@ fn http_rs(project: &Project, service: &Service) -> String {
     c.line("response");
     c.close();
     c.close();
-    c.finish()
+    (c.finish(), handlers)
 }
 
 // ---- flows/ ----------------------------------------------------------------------------
@@ -1678,20 +1790,35 @@ fn flows_header(doc: &str) -> Code {
 /// Every run is one transaction: what a flow writes through `tx` and the events it publishes
 /// (queued in the outbox) commit together, or not at all.
 fn begin(c: &mut Code, service: &Service) {
-    c.line("// One transaction per run: state written through `tx` and the events published below commit together.");
+    c.tx_open = true;
+    c.line("// One transaction per run, opened by the first step that needs it: state written through `tx` and the events");
+    c.line("// published below commit together.");
     c.line("let mut tx = ctx.db.begin().await?;");
     if uses_live(service) {
         c.line("// Events for the browsers wait here, and are sent once the transaction has committed (never before, never on failure).");
         c.line("let mut live = eda_runtime::live::Live::default();");
+    }
+    if service.writes_cache() {
+        c.line(
+            "// The cache writes wait here too, and are sent once the transaction has committed.",
+        );
+        c.line("let mut __cache = eda_runtime::cache::Pending::default();");
     }
 }
 
 /// The commit of a run. The events for the browsers are sent right after it, so that a run that fails sends none, and the
 /// browser never hears of a change the database does not have.
 fn commit(c: &mut Code, service: &Service) {
+    // A path that never needed the database has no transaction to commit, and nothing waiting for it.
+    if !c.tx_open {
+        return;
+    }
     c.line("tx.commit().await?;");
     if uses_live(service) {
         c.line("live.flush().await;");
+    }
+    if service.writes_cache() {
+        c.line("__cache.flush().await;");
     }
 }
 
@@ -1713,17 +1840,27 @@ fn uses_live(service: &Service) -> bool {
     used
 }
 
-fn rpc_flows_rs(project: &Project, service: &Service) -> Result<String, CodegenError> {
+/// The flows of a file of several (RPCs, consumers, jobs) keep their queries under `sql/<kind>/<flow>.rs`.
+type SqlLeaves = Vec<SqlLeaf>;
+
+/// The queries of one flow: its place under `sql/` (`["api", "auth", "login"]`), what it is (for the doc of its file), and
+/// the name and the text of each query.
+type SqlLeaf = (Vec<String>, String, Vec<(String, String)>);
+
+fn rpc_flows_rs(project: &Project, service: &Service) -> Result<(String, SqlLeaves), CodegenError> {
     let mut c = flows_header("One function per RPC, built from the steps drawn in the editor.");
+    let mut queries = vec![];
     for r in &service.rpcs {
         c.blank();
+        c.sql_module = Some(format!("crate::sql::rpc::{}", snake(&r.name)));
         c.open(format!(
             "pub async fn {}(ctx: &Ctx, input: pb::{}) -> anyhow::Result<pb::{}>",
             snake(&r.name),
             r.request,
             r.response
         ));
-        begin(&mut c, service);
+        c.tx_open = false;
+        c.tail = always_returns(&r.steps);
         let mut scope = Scope::with_input(&r.request);
         steps(
             &mut c,
@@ -1734,11 +1871,21 @@ fn rpc_flows_rs(project: &Project, service: &Service) -> Result<String, CodegenE
             Some(&r.response),
             false,
         )?;
-        commit(&mut c, service);
-        c.line(format!("Ok(pb::{}::default())", r.response));
+        if !always_returns(&r.steps) {
+            commit(&mut c, service);
+            c.line(format!("Ok(pb::{}::default())", r.response));
+        }
         c.close();
+        let sql = std::mem::take(&mut c.sql);
+        if !sql.is_empty() {
+            queries.push((
+                vec!["rpc".to_string(), snake(&r.name)],
+                format!("the RPC `{}`", r.name),
+                sql,
+            ));
+        }
     }
-    Ok(c.finish())
+    Ok((c.finish(), queries))
 }
 
 fn rules_fn(message: &str) -> String {
@@ -1941,53 +2088,14 @@ fn require_field(c: &mut Code, project: &Project, f: &sb_model::Field) {
 }
 
 /// The presence checks of the routes: one function for the fields of a request, one for each schema nested in it.
+/// The schemas nested in the bodies of the routes that check presence, and the ones nested in them: one `_nested` function
+/// each, in `transport/http/mod.rs`, which the routes share.
 fn required_rs(c: &mut Code, project: &Project, service: &Service) {
     let mut nested: Vec<String> = vec![];
-    // (function, a body that carries everything, the fields a client has to send), for the tests of the checks.
-    let mut tested: Vec<(String, String, Vec<&str>)> = vec![];
     for r in &service.routes {
         let params = route_params(&r.path).unwrap_or_default();
         if r.method.has_body() && needs_presence_check(project, r, &params) {
             let m = project.message(&r.request).expect("validated");
-            c.blank();
-            c.line(format!(
-                "/// What the body of `{}` has to carry, by name: a field left out is a 400, not a default value.",
-                r.name
-            ));
-            c.open(format!(
-                "fn {}(v: &serde_json::Value) -> Result<(), String>",
-                required_fn(&r.name)
-            ));
-            for f in m
-                .fields
-                .iter()
-                .filter(|f| f.source.is_none() && !params.contains(&f.name))
-            {
-                require_field(c, project, f);
-            }
-            c.line("Ok(())");
-            c.close();
-            let mut full = serde_json::Map::new();
-            for f in m
-                .fields
-                .iter()
-                .filter(|f| f.source.is_none() && !params.contains(&f.name))
-                .filter(|f| !f.optional && !f.lenient)
-            {
-                full.insert(
-                    f.json_key().to_string(),
-                    presence_sample(project, f, &mut vec![]),
-                );
-            }
-            tested.push((
-                required_fn(&r.name),
-                serde_json::Value::Object(full).to_string(),
-                required_fields(project, r, &params)
-                    .into_iter()
-                    .map(|(n, _)| n)
-                    .collect(),
-            ));
-            // The schemas nested in the request, and the ones nested in them.
             let mut todo: Vec<&str> = m
                 .fields
                 .iter()
@@ -2026,38 +2134,77 @@ fn required_rs(c: &mut Code, project: &Project, service: &Service) {
         c.line("Ok(())");
         c.close();
     }
-    let tests: Vec<_> = tested
-        .iter()
-        .filter(|(_, _, fields)| !fields.is_empty())
-        .collect();
-    if !tests.is_empty() {
-        c.blank();
-        c.line("#[cfg(test)]");
-        c.open("mod tests");
-        c.line("use super::*;");
-        for (function, full, fields) in tests {
-            c.blank();
-            c.line("#[test]");
-            c.open(format!("fn {function}_names_the_field_left_out()"));
-            c.line(format!(
-                "let full: serde_json::Value = serde_json::from_str({full:?}).unwrap();"
-            ));
-            c.line(format!("assert!({function}(&full).is_ok());"));
-            c.open(format!("for field in {fields:?}"));
-            c.line("let mut left_out = full.clone();");
-            c.line("left_out.as_object_mut().unwrap().remove(field);");
-            c.line(format!(
-                "assert_eq!({function}(&left_out), Err(format!(\"{{field}} : is required\")));"
-            ));
-            c.line("// `null` is as good as absent; an empty text is a value.");
-            c.line("let mut nulled = full.clone();");
-            c.line("nulled[field] = serde_json::Value::Null;");
-            c.line(format!("assert!({function}(&nulled).is_err());"));
-            c.close();
-            c.close();
-        }
-        c.close();
+}
+
+/// What the body of one route has to carry, in the file of its handler: the check, and its test.
+fn required_route(c: &mut Code, project: &Project, r: &sb_model::Route) {
+    let params = route_params(&r.path).unwrap_or_default();
+    if !(r.method.has_body() && needs_presence_check(project, r, &params)) {
+        return;
     }
+    let m = project.message(&r.request).expect("validated");
+    let function = required_fn(&r.name);
+    c.blank();
+    c.line(format!(
+        "/// What the body of `{}` has to carry, by name: a field left out is a 400, not a default value.",
+        r.name
+    ));
+    c.open(format!(
+        "fn {function}(v: &serde_json::Value) -> Result<(), String>"
+    ));
+    for f in m
+        .fields
+        .iter()
+        .filter(|f| f.source.is_none() && !params.contains(&f.name))
+    {
+        require_field(c, project, f);
+    }
+    c.line("Ok(())");
+    c.close();
+    let mut full = serde_json::Map::new();
+    for f in m
+        .fields
+        .iter()
+        .filter(|f| f.source.is_none() && !params.contains(&f.name))
+        .filter(|f| !f.optional && !f.lenient)
+    {
+        full.insert(
+            f.json_key().to_string(),
+            presence_sample(project, f, &mut vec![]),
+        );
+    }
+    let full = serde_json::Value::Object(full).to_string();
+    let fields: Vec<&str> = required_fields(project, r, &params)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    if fields.is_empty() {
+        return;
+    }
+    c.blank();
+    c.line("#[cfg(test)]");
+    c.open("mod tests");
+    c.line("use super::*;");
+    c.blank();
+    c.line("#[test]");
+    c.open(format!("fn {function}_names_the_field_left_out()"));
+    c.line(format!(
+        "let full: serde_json::Value = serde_json::from_str({full:?}).unwrap();"
+    ));
+    c.line(format!("assert!({function}(&full).is_ok());"));
+    c.open(format!("for field in {fields:?}"));
+    c.line("let mut left_out = full.clone();");
+    c.line("left_out.as_object_mut().unwrap().remove(field);");
+    c.line(format!(
+        "assert_eq!({function}(&left_out), Err(format!(\"{{field}} : is required\")));"
+    ));
+    c.line("// `null` is as good as absent; an empty text is a value.");
+    c.line("let mut nulled = full.clone();");
+    c.line("nulled[field] = serde_json::Value::Null;");
+    c.line(format!("assert!({function}(&nulled).is_err());"));
+    c.close();
+    c.close();
+    c.close();
 }
 
 /// A JSON value that carries what a client has to send for this field, nested fields included.
@@ -2167,8 +2314,13 @@ fn lower_app_url(
 ) -> Result<String, CodegenError> {
     Ok(match app_url {
         Some(app_url) => format!(
-            "Some(({}).as_str())",
-            lower(project, scope, app_url, &TypeRef::scalar(FieldType::String))?
+            "Some({}.as_str())",
+            crate::expr::receiver(&lower(
+                project,
+                scope,
+                app_url,
+                &TypeRef::scalar(FieldType::String)
+            )?)
         ),
         None => "None".to_string(),
     })
@@ -2254,11 +2406,157 @@ fn needs_reply(route: &sb_model::Route) -> bool {
     extras
 }
 
-fn api_flows_rs(project: &Project, service: &Service) -> Result<String, CodegenError> {
-    let mut c =
-        flows_header("One function per HTTP route, built from the steps drawn in the editor.");
-    for r in &service.routes {
-        c.blank();
+/// Where the code of each route lives, under `flows/api/` (its flow), `transport/http/` (its handler) and `sql/api/` (its
+/// queries): a folder per fixed segment of its path but the last, then a file named after the route, so that a service of
+/// many routes is not one file of thousands of lines. `POST /auth/login` (`login`) is `auth/login`, `GET /orders/{id}`
+/// (`get_order`) is `orders/get_order`. A route whose name is also a folder beside it gets `_route` (`auth_route`).
+pub(crate) fn route_modules(service: &Service) -> Vec<Vec<String>> {
+    let folders: Vec<Vec<String>> = service
+        .routes
+        .iter()
+        .map(|r| {
+            let segments: Vec<&str> = r.path.split('/').filter(|s| !s.is_empty()).collect();
+            let fixed = segments.len().saturating_sub(1);
+            segments[..fixed]
+                .iter()
+                .filter(|s| !s.starts_with('{'))
+                .filter_map(|s| module_ident(s))
+                .collect()
+        })
+        .collect();
+    service
+        .routes
+        .iter()
+        .zip(&folders)
+        .map(|(r, dir)| {
+            let mut file = dir.clone();
+            file.push(r.name.clone());
+            // A folder of the same name beside the file: two modules cannot share it.
+            if folders.iter().any(|other| other.starts_with(&file)) {
+                file.last_mut().unwrap().push_str("_route");
+            }
+            file
+        })
+        .collect()
+}
+
+/// A segment of a path as the name of a module: `.well-known` is `well_known`, `2fa` is `_2fa`, `type` is `type_`.
+fn module_ident(segment: &str) -> Option<String> {
+    let name = snake(segment);
+    let name = name.trim_matches('_');
+    if name.is_empty() {
+        return None;
+    }
+    let name = if name.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("_{name}")
+    } else {
+        name.to_string()
+    };
+    Some(if sb_model::names::is_rust_keyword(&name) {
+        format!("{name}_")
+    } else {
+        name
+    })
+}
+
+/// The `mod.rs` of each folder of a tree of modules whose files are `leaves` (`["auth", "login"]`), the root first: the
+/// children each declares, with `vis` (`pub`, `pub(crate)`).
+fn module_folders(leaves: &[Vec<String>]) -> BTreeMap<Vec<String>, BTreeSet<String>> {
+    let mut folders: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
+    folders.entry(vec![]).or_default();
+    for leaf in leaves {
+        for depth in 0..leaf.len() {
+            folders
+                .entry(leaf[..depth].to_vec())
+                .or_default()
+                .insert(leaf[depth].clone());
+        }
+    }
+    folders
+}
+
+/// The declarations of the children of a folder.
+fn module_decls(vis: &str, children: &BTreeSet<String>) -> String {
+    children
+        .iter()
+        .map(|child| format!("{vis} mod {child};\n"))
+        .collect()
+}
+
+/// A file of the tree `root` (`flows/api`): `["auth", "login"]` is `flows/api/auth/login.rs`, a folder `.../mod.rs`.
+fn module_file(root: &str, path: &[String], folder: bool) -> String {
+    let mut out = root.to_string();
+    for part in path {
+        out.push('/');
+        out.push_str(part);
+    }
+    if folder {
+        out.push_str("/mod.rs");
+    } else {
+        out.push_str(".rs");
+    }
+    out
+}
+
+/// The queries of the flows, one file per flow under `sql/` (`sql/api/auth/login.rs`), as the flows read them: what a person
+/// who reviews the database access of the service reads, in one place.
+fn sql_files(leaves: &[SqlLeaf]) -> Vec<(String, String)> {
+    let mut files = vec![];
+    // No query, no tree (`main.rs` does not declare it).
+    if leaves.is_empty() {
+        return files;
+    }
+    let paths: Vec<Vec<String>> = leaves.iter().map(|(p, _, _)| p.clone()).collect();
+    for (folder, children) in module_folders(&paths) {
+        let doc = if folder.is_empty() {
+            "The SQL of the service, one file per flow, in the tree of the flows: what each one sends to the database."
+                .to_string()
+        } else {
+            format!("The SQL of the flows under `{}`.", folder.join("/"))
+        };
+        files.push((
+            module_file("sql", &folder, true),
+            format!("{HEADER}\n//! {doc}\n\n{}", module_decls("pub", &children)),
+        ));
+    }
+    for (path, what, queries) in leaves {
+        let mut c = Code::new();
+        c.line(HEADER);
+        c.line(format!(
+            "//! The queries of {what}, in the order the flow runs them."
+        ));
+        for (name, text) in queries {
+            c.blank();
+            c.line(format!("pub const {name}: &str = {text:?};"));
+        }
+        files.push((module_file("sql", path, false), c.finish()));
+    }
+    files
+}
+
+/// The flow of each route, one file per route (see [`route_modules`]), and the `mod.rs` of their folders. With the queries of
+/// each flow, for its file under `sql/api/`.
+fn api_flows(
+    project: &Project,
+    service: &Service,
+) -> Result<(Vec<(String, String)>, SqlLeaves), CodegenError> {
+    let modules = route_modules(service);
+    let mut files = vec![];
+    let mut queries = vec![];
+    for (folder, children) in module_folders(&modules) {
+        let doc = if folder.is_empty() {
+            "One file per HTTP route, in the folders of its path, built from the steps drawn in the editor.".to_string()
+        } else {
+            format!("The routes under `/{}`.", folder.join("/"))
+        };
+        files.push((
+            module_file("flows/api", &folder, true),
+            format!("{HEADER}\n//! {doc}\n\n{}", module_decls("pub", &children)),
+        ));
+    }
+    for (r, module) in service.routes.iter().zip(&modules) {
+        let mut c = Code::new();
+        c.sql_module = Some("sql".into());
         c.line(format!("/// `{} {}`", r.method.as_str(), r.path));
         let reply = needs_reply(r);
         let returns = if reply {
@@ -2270,7 +2568,8 @@ fn api_flows_rs(project: &Project, service: &Service) -> Result<String, CodegenE
             "pub async fn {}(ctx: &Ctx, input: pb::{}) -> anyhow::Result<{returns}>",
             r.name, r.request
         ));
-        begin(&mut c, service);
+        c.tx_open = false;
+        c.tail = always_returns(&r.steps);
         let mut scope = Scope::with_input(&r.request);
         steps(
             &mut c,
@@ -2281,28 +2580,58 @@ fn api_flows_rs(project: &Project, service: &Service) -> Result<String, CodegenE
             Some(&r.response),
             reply,
         )?;
-        commit(&mut c, service);
-        c.line(if reply {
-            format!(
-                "Ok(eda_runtime::http::Reply::new(pb::{}::default()))",
-                r.response
-            )
-        } else {
-            format!("Ok(pb::{}::default())", r.response)
-        });
+        // Every path answers: nothing to write after the steps.
+        if !always_returns(&r.steps) {
+            commit(&mut c, service);
+            c.line(if reply {
+                format!(
+                    "Ok(eda_runtime::http::Reply::new(pb::{}::default()))",
+                    r.response
+                )
+            } else {
+                format!("Ok(pb::{}::default())", r.response)
+            });
+        }
         c.close();
+        let sql = std::mem::take(&mut c.sql);
+        let mut head = flows_header(&format!(
+            "The flow of `{} {}`, built from the steps drawn in the editor.",
+            r.method.as_str(),
+            r.path
+        ));
+        if !sql.is_empty() {
+            head.line(format!(
+                "use crate::sql::api::{} as sql;",
+                module.join("::")
+            ));
+        }
+        head.blank();
+        files.push((
+            module_file("flows/api", module, false),
+            format!("{}{}", head.finish(), c.finish()),
+        ));
+        if !sql.is_empty() {
+            let mut path = vec!["api".to_string()];
+            path.extend(module.iter().cloned());
+            queries.push((path, format!("`{} {}`", r.method.as_str(), r.path), sql));
+        }
     }
-    Ok(c.finish())
+    Ok((files, queries))
 }
 
-fn consumer_flows_rs(project: &Project, service: &Service) -> Result<String, CodegenError> {
+fn consumer_flows_rs(
+    project: &Project,
+    service: &Service,
+) -> Result<(String, SqlLeaves), CodegenError> {
     let mut c =
         flows_header("One function per consumer, built from the steps drawn in the editor.");
+    let mut queries = vec![];
     for cons in &service.consumers {
         let topic = project
             .topic(&cons.topic)
             .ok_or_else(|| CodegenError::Internal(format!("unknown topic `{}`", cons.topic)))?;
         c.blank();
+        c.sql_module = Some(format!("crate::sql::consumers::{}", cons.name));
         c.line(format!(
             "/// Consumes `{}` ({}).",
             topic.name, topic.message
@@ -2311,8 +2640,10 @@ fn consumer_flows_rs(project: &Project, service: &Service) -> Result<String, Cod
             "pub async fn {}(ctx: &Ctx, input: pb::{}) -> anyhow::Result<()>",
             cons.name, topic.message
         ));
-        begin(&mut c, service);
+        c.tx_open = false;
+        c.tail = false;
         if let Some(field) = &cons.idempotent_on {
+            begin(&mut c, service);
             // Recorded in this transaction: a handling that fails leaves no trace, and the retry does the work.
             c.open(format!(
                 "if !eda_runtime::dedup::first_time(&mut tx, {:?}, &input.{field}.to_string()).await?",
@@ -2339,20 +2670,31 @@ fn consumer_flows_rs(project: &Project, service: &Service) -> Result<String, Cod
         commit(&mut c, service);
         c.line("Ok(())");
         c.close();
+        let sql = std::mem::take(&mut c.sql);
+        if !sql.is_empty() {
+            queries.push((
+                vec!["consumers".to_string(), cons.name.clone()],
+                format!("the consumer `{}`", cons.name),
+                sql,
+            ));
+        }
     }
-    Ok(c.finish())
+    Ok((c.finish(), queries))
 }
 
-fn job_flows_rs(project: &Project, service: &Service) -> Result<String, CodegenError> {
+fn job_flows_rs(project: &Project, service: &Service) -> Result<(String, SqlLeaves), CodegenError> {
     let mut c = flows_header("One function per job, built from the steps drawn in the editor.");
+    let mut queries = vec![];
     for job in &service.jobs {
         c.blank();
+        c.sql_module = Some(format!("crate::sql::jobs::{}", job.name));
         c.line(format!("/// Every {} s.", job.every_secs));
         c.open(format!(
             "pub async fn {}(ctx: &Ctx) -> anyhow::Result<()>",
             job.name
         ));
-        begin(&mut c, service);
+        c.tx_open = false;
+        c.tail = false;
         // No request, no event: there is no `input`.
         let mut scope = Scope::default();
         steps(
@@ -2361,8 +2703,16 @@ fn job_flows_rs(project: &Project, service: &Service) -> Result<String, CodegenE
         commit(&mut c, service);
         c.line("Ok(())");
         c.close();
+        let sql = std::mem::take(&mut c.sql);
+        if !sql.is_empty() {
+            queries.push((
+                vec!["jobs".to_string(), job.name.clone()],
+                format!("the job `{}`", job.name),
+                sql,
+            ));
+        }
     }
-    Ok(c.finish())
+    Ok((c.finish(), queries))
 }
 
 /// Starts every job of the service on its schedule, and stops them when the service ends.
@@ -2429,7 +2779,12 @@ fn steps(
     response: Option<&str>,
     reply: bool,
 ) -> Result<(), CodegenError> {
-    for step in list {
+    let outer_tail = c.tail;
+    for (i, step) in list.iter().enumerate() {
+        c.tail = outer_tail && i + 1 == list.len();
+        if !c.tx_open && opens_here(step) {
+            begin(c, service);
+        }
         c.line(format!("// {}", describe(step)));
         match step {
             Step::Log { level, message, .. } => {
@@ -2491,7 +2846,10 @@ fn steps(
                 let id = TypeRef::scalar(FieldType::Uuid);
                 // A path or a literal of any text type: the message carries them as text.
                 let text = |e: &Expr| -> Result<String, CodegenError> {
-                    Ok(format!("({}).to_string()", lower(project, scope, e, &id)?))
+                    Ok(format!(
+                        "{}.to_string()",
+                        crate::expr::receiver(&lower(project, scope, e, &id)?)
+                    ))
                 };
                 let some = |e: &Option<Expr>| -> Result<String, CodegenError> {
                     Ok(match e {
@@ -2506,8 +2864,8 @@ fn steps(
                             ..id.clone()
                         };
                         format!(
-                            "({}).iter().map(|id| id.to_string()).collect()",
-                            lower(project, scope, e, &list)?
+                            "{}.iter().map(|id| id.to_string()).collect()",
+                            crate::expr::receiver(&lower(project, scope, e, &list)?)
                         )
                     }
                     None => "Vec::new()".to_string(),
@@ -2520,9 +2878,9 @@ fn steps(
                 let mut entries = Vec::new();
                 for a in data {
                     entries.push(format!(
-                        "({:?}, ({}).to_string())",
+                        "({:?}, {}.to_string())",
                         a.field,
-                        lower(project, scope, &a.value, &string)?
+                        crate::expr::receiver(&lower(project, scope, &a.value, &string)?)
                     ));
                 }
                 c.line(format!(
@@ -2553,9 +2911,15 @@ fn steps(
                         CodegenError::Internal(format!("`{realtime}` is not a real-time service"))
                     })?;
                 let id = TypeRef::scalar(FieldType::Uuid);
-                let account = format!("({}).to_string()", lower(project, scope, account_id, &id)?);
+                let account = format!(
+                    "{}.to_string()",
+                    crate::expr::receiver(&lower(project, scope, account_id, &id)?)
+                );
                 let tenant = match tenant_id {
-                    Some(e) => format!("Some(({}).to_string())", lower(project, scope, e, &id)?),
+                    Some(e) => format!(
+                        "Some({}.to_string())",
+                        crate::expr::receiver(&lower(project, scope, e, &id)?)
+                    ),
                     None => "None".to_string(),
                 };
                 let permissions = match permissions {
@@ -2565,8 +2929,8 @@ fn steps(
                             ..TypeRef::scalar(FieldType::String)
                         };
                         format!(
-                            "Some(({}).iter().map(|p| p.to_string()).collect())",
-                            lower(project, scope, e, &list)?
+                            "Some({}.iter().map(|p| p.to_string()).collect())",
+                            crate::expr::receiver(&lower(project, scope, e, &list)?)
                         )
                     }
                     None => "None".to_string(),
@@ -2598,7 +2962,10 @@ fn steps(
                     })?;
                 let id = TypeRef::scalar(FieldType::Uuid);
                 let text = |e: &Expr| -> Result<String, CodegenError> {
-                    Ok(format!("({}).to_string()", lower(project, scope, e, &id)?))
+                    Ok(format!(
+                        "{}.to_string()",
+                        crate::expr::receiver(&lower(project, scope, e, &id)?)
+                    ))
                 };
                 let tenant = match tenant_id {
                     Some(e) => format!("Some({})", text(e)?),
@@ -2630,9 +2997,9 @@ fn steps(
                     })?;
                 let id = TypeRef::scalar(FieldType::Uuid);
                 c.line(format!(
-                    "live.revoke({:?}, ({}).to_string());",
+                    "live.revoke({:?}, {}.to_string());",
                     target.session_key_prefix,
-                    lower(project, scope, session_id, &id)?
+                    crate::expr::receiver(&lower(project, scope, session_id, &id)?)
                 ));
             }
             Step::CallRpc {
@@ -2689,6 +3056,15 @@ fn steps(
                 ..
             } => {
                 c.open(format!("if {}", condition_code(project, scope, condition)?));
+                // An arm may open the transaction for itself (it then always answers): the other arm, and what follows the
+                // branch, start from what was open before it.
+                let open = c.tx_open;
+                // An `if` with an `else` whose arms both answer is the value of the function when it comes last.
+                let here = c.tail;
+                c.tail = here
+                    && !otherwise.is_empty()
+                    && always_returns(then)
+                    && always_returns(otherwise);
                 steps(
                     c,
                     project,
@@ -2698,6 +3074,7 @@ fn steps(
                     response,
                     reply,
                 )?;
+                c.tx_open = open;
                 if !otherwise.is_empty() {
                     c.close_open("else");
                     steps(
@@ -2709,7 +3086,9 @@ fn steps(
                         response,
                         reply,
                     )?;
+                    c.tx_open = open;
                 }
+                c.tail = here;
                 c.close();
             }
             Step::ForEach {
@@ -2734,7 +3113,9 @@ fn steps(
                         ..ty
                     },
                 );
+                let here = std::mem::replace(&mut c.tail, false);
                 steps(c, project, service, &mut inner, body, response, reply)?;
+                c.tail = here;
                 c.close();
             }
             Step::Respond {
@@ -2770,9 +3151,17 @@ fn steps(
                         )?;
                         out.push_str(&format!(".header({:?}, {value})", header.name));
                     }
-                    c.line(format!("return Ok({out});"));
+                    c.line(if c.tail {
+                        format!("Ok({out})")
+                    } else {
+                        format!("return Ok({out});")
+                    });
                 } else {
-                    c.line("return Ok(reply);");
+                    c.line(if c.tail {
+                        "Ok(reply)"
+                    } else {
+                        "return Ok(reply);"
+                    });
                 }
             }
             // Checked by the HTTP handler on the raw body, before it is read as JSON (`transport/http.rs`).
@@ -2790,11 +3179,12 @@ fn steps(
                 if *shared {
                     // Counted in the key-value server, so that every replica sees the same attempts; in memory if it is down.
                     c.line(format!(
-                        "eda_runtime::rate_limit::check_shared({id:?}, &({key}), {max}, {window_secs}).await?;"
+                        "eda_runtime::rate_limit::check_shared({id:?}, {key_ref}, {max}, {window_secs}).await?;", key_ref = crate::expr::by_ref(&key)
                     ));
                 } else {
                     c.line(format!(
-                        "eda_runtime::rate_limit::check({id:?}, &({key}), {max}, {window_secs})?;"
+                        "eda_runtime::rate_limit::check({id:?}, {key_ref}, {max}, {window_secs})?;",
+                        key_ref = crate::expr::by_ref(&key)
                     ));
                 }
             }
@@ -2819,8 +3209,10 @@ fn steps(
                     None => "None".to_string(),
                 };
                 let call = format!(
-                    "eda_runtime::api_key::create(&mut tx, &({owner}), &({name}), &[{}], {expires}).await?",
-                    scopes.join(", ")
+                    "eda_runtime::api_key::create(&mut tx, {owner_ref}, {name_ref}, &[{}], {expires}).await?",
+                    scopes.join(", "),
+                    owner_ref = crate::expr::by_ref(&owner),
+                    name_ref = crate::expr::by_ref(&name)
                 );
                 match key_id_bind {
                     // The key is shown once: it is only what `bind` holds, and what the client is answered.
@@ -2847,8 +3239,10 @@ fn steps(
                     Some(needed) => format!("Some({needed:?})"),
                     None => "None".to_string(),
                 };
-                let call =
-                    format!("eda_runtime::api_key::verify(&mut tx, &({key}), {needed}).await?");
+                let call = format!(
+                    "eda_runtime::api_key::verify(&mut tx, {key_ref}, {needed}).await?",
+                    key_ref = crate::expr::by_ref(&key)
+                );
                 match key_id_bind {
                     Some(kid) => c.line(format!(
                         "let ({bind}, {kid}): (String, String) = {{ let verified = {call}; (verified.owner, verified.key_id) }};"
@@ -2865,12 +3259,16 @@ fn steps(
                 let key_id = lower(project, scope, key_id, &text)?;
                 let owner = match owner {
                     Some(owner) => {
-                        format!("Some(({}).as_str())", lower(project, scope, owner, &text)?)
+                        format!(
+                            "Some({}.as_str())",
+                            crate::expr::receiver(&lower(project, scope, owner, &text)?)
+                        )
                     }
                     None => "None".to_string(),
                 };
                 c.line(format!(
-                    "eda_runtime::api_key::revoke(&mut tx, &({key_id}), {owner}).await?;"
+                    "eda_runtime::api_key::revoke(&mut tx, {key_id_ref}, {owner}).await?;",
+                    key_id_ref = crate::expr::by_ref(&key_id)
                 ));
             }
             Step::RefreshRotate {
@@ -2894,7 +3292,7 @@ fn steps(
                             }
                         };
                         c.line(format!(
-                            "let {bind}: String = eda_runtime::refresh::start(&mut tx, &({subject}), {ttl_secs}).await?;"
+                            "let {bind}: String = eda_runtime::refresh::start(&mut tx, {subject_ref}, {ttl_secs}).await?;", subject_ref = crate::expr::by_ref(&subject)
                         ));
                         scope.bind(bind.clone(), text);
                     }
@@ -2906,7 +3304,7 @@ fn steps(
                         let mut inner = scope.clone();
                         inner.bind(subject_var.clone(), text.clone());
                         c.line(format!(
-                            "let ({bind}, {subject_var}): (String, String) = match eda_runtime::refresh::rotate(&mut tx, &({token}), {ttl_secs}).await? {{"
+                            "let ({bind}, {subject_var}): (String, String) = match eda_runtime::refresh::rotate(&mut tx, {token_ref}, {ttl_secs}).await? {{", token_ref = crate::expr::by_ref(&token)
                         ));
                         c.line("eda_runtime::refresh::Rotation::Rotated(rotated) => (rotated.token, rotated.subject),");
                         c.open("eda_runtime::refresh::Rotation::Replayed(replayed) =>");
@@ -2945,15 +3343,74 @@ fn steps(
                 let subject = match subject {
                     Some(subject) => {
                         format!(
-                            "Some(({}).as_str())",
-                            lower(project, scope, subject, &text)?
+                            "Some({}.as_str())",
+                            crate::expr::receiver(&lower(project, scope, subject, &text)?)
                         )
                     }
                     None => "None".to_string(),
                 };
                 c.line(format!(
-                    "eda_runtime::refresh::revoke(&mut tx, &({token}), {subject}).await?;"
+                    "eda_runtime::refresh::revoke(&mut tx, {token_ref}, {subject}).await?;",
+                    token_ref = crate::expr::by_ref(&token)
                 ));
+            }
+            Step::CacheGet {
+                key,
+                schema,
+                bind,
+                found_bind,
+                ..
+            } => {
+                let key = lower(project, scope, key, &TypeRef::scalar(FieldType::String))?;
+                // A miss is the empty schema: the flow tells it by `found_bind` and reads the database.
+                c.line(format!(
+                    "let ({bind}, {found_bind}): (pb::{schema}, bool) = match eda_runtime::cache::get::<pb::{schema}>({key_ref}).await {{", key_ref = crate::expr::by_ref(&key)
+                ));
+                c.line("    Some(cached) => (cached, true),");
+                c.line(format!("    None => (pb::{schema}::default(), false),"));
+                c.line("};");
+                scope.bind(bind.clone(), TypeRef::message(schema.as_str()));
+                scope.bind(found_bind.clone(), TypeRef::scalar(FieldType::Bool));
+            }
+            Step::CacheSet {
+                key, value, ttl_ms, ..
+            } => {
+                let key = lower(project, scope, key, &TypeRef::scalar(FieldType::String))?;
+                // A variable that holds the schema (checked by the editor): borrowed as it is.
+                let Expr::Path { path } = value else {
+                    return Err(CodegenError::Internal("cacheSet keeps a variable".into()));
+                };
+                c.line(format!(
+                    "__cache.set({key}, {path_ref}, {ttl_ms});",
+                    path_ref = crate::expr::by_ref(path)
+                ));
+            }
+            Step::CacheUpdate {
+                key,
+                schema,
+                fields,
+                ..
+            } => {
+                let key = lower(project, scope, key, &TypeRef::scalar(FieldType::String))?;
+                let message = project
+                    .message(schema)
+                    .ok_or_else(|| CodegenError::Internal(format!("unknown schema `{schema}`")))?;
+                // The fields by their JSON names: the ones the cache keeps them under.
+                let names: Vec<String> = fields
+                    .iter()
+                    .filter_map(|a| message.field(&a.field))
+                    .map(|f| format!("{:?}", f.json_name.as_deref().unwrap_or(&f.name)))
+                    .collect();
+                let literal = struct_literal(project, scope, schema, fields)?;
+                c.line(format!("let __changed = {literal};"));
+                c.line(format!(
+                    "__cache.patch({key}, &__changed, &[{}]);",
+                    names.join(", ")
+                ));
+            }
+            Step::CacheDelete { key, .. } => {
+                let key = lower(project, scope, key, &TypeRef::scalar(FieldType::String))?;
+                c.line(format!("__cache.delete({key});"));
             }
             Step::Flag {
                 key,
@@ -2981,7 +3438,7 @@ fn steps(
                     ));
                 }
                 c.line(format!(
-                    "let __decision = eda_runtime::flags::evaluate(&mut tx, {key:?}, &({subject}), &{props}, eda_runtime::flags::Start {{ enabled: {enabled}, rollout: {rollout} }}).await?;"
+                    "let __decision = eda_runtime::flags::evaluate(&mut tx, {key:?}, {subject_ref}, &{props}, eda_runtime::flags::Start {{ enabled: {enabled}, rollout: {rollout} }}).await?;", subject_ref = crate::expr::by_ref(&subject)
                 ));
                 c.line(format!("let {bind}: bool = __decision.on;"));
                 scope.bind(bind.clone(), TypeRef::scalar(FieldType::Bool));
@@ -3004,7 +3461,10 @@ fn steps(
                 let target = lower(project, scope, target, &text)?;
                 let actor = lower(project, scope, actor, &text)?;
                 let tenant = match tenant {
-                    Some(t) => format!("Some(&({}))", lower(project, scope, t, &text)?),
+                    Some(t) => format!(
+                        "Some({})",
+                        crate::expr::by_ref(&lower(project, scope, t, &text)?)
+                    ),
                     None => "None".to_string(),
                 };
                 // The values, named: each one is written as JSON, whatever plain type it has.
@@ -3033,7 +3493,7 @@ fn steps(
                 };
                 let (before, after) = (values(before)?, values(after)?);
                 c.line(format!(
-                    "eda_runtime::audit::record(&mut tx, eda_runtime::audit::Event {{ action: {action:?}, target_type: {target_type:?}, target: &({target}), actor: &({actor}), tenant: {tenant}, before: {before}, after: {after} }}).await?;"
+                    "eda_runtime::audit::record(&mut tx, eda_runtime::audit::Event {{ action: {action:?}, target_type: {target_type:?}, target: {target_ref}, actor: {actor_ref}, tenant: {tenant}, before: {before}, after: {after} }}).await?;", target_ref = crate::expr::by_ref(&target), actor_ref = crate::expr::by_ref(&actor)
                 ));
             }
             Step::AuditRead {
@@ -3051,7 +3511,10 @@ fn steps(
                 let tenant = lower(project, scope, tenant, &text)?;
                 let optional_text = |value: &Option<Expr>| -> Result<String, CodegenError> {
                     Ok(match value {
-                        Some(v) => format!("Some(&({}))", lower(project, scope, v, &text)?),
+                        Some(v) => format!(
+                            "Some({})",
+                            crate::expr::by_ref(&lower(project, scope, v, &text)?)
+                        ),
                         None => "None".to_string(),
                     })
                 };
@@ -3068,8 +3531,8 @@ fn steps(
                     None => "None".to_string(),
                 };
                 c.line(format!(
-                    "let __page = eda_runtime::audit::read(&mut tx, eda_runtime::audit::Filter {{ tenant: &({tenant}), target_type: {}, target: {}, action: {}, cursor: {cursor}, limit: {limit} }}).await?;",
-                    target_type, target, action
+                    "let __page = eda_runtime::audit::read(&mut tx, eda_runtime::audit::Filter {{ tenant: {tenant_ref}, target_type: {}, target: {}, action: {}, cursor: {cursor}, limit: {limit} }}).await?;",
+                    target_type, target, action, tenant_ref = crate::expr::by_ref(&tenant)
                 ));
                 if let Some(next) = next_cursor_bind {
                     c.line(format!("let {next}: Option<i64> = __page.next;"));
@@ -3108,7 +3571,7 @@ fn steps(
                     None => "String::new()".to_string(),
                 };
                 c.line(format!(
-                    "let {bind}: i64 = eda_runtime::sequence::next(&mut tx, {sequence:?}, &({kept_apart}), {start}_i64).await?;"
+                    "let {bind}: i64 = eda_runtime::sequence::next(&mut tx, {sequence:?}, {kept_apart_ref}, {start}_i64).await?;", kept_apart_ref = crate::expr::by_ref(&kept_apart)
                 ));
                 scope.bind(bind.clone(), TypeRef::scalar(FieldType::Int64));
             }
@@ -3128,8 +3591,8 @@ fn steps(
                 let mut words = vec![];
                 for input in inputs {
                     words.push(format!(
-                        "({}).as_str()",
-                        lower(project, scope, input, &text)?
+                        "{}.as_str()",
+                        crate::expr::receiver(&lower(project, scope, input, &text)?)
                     ));
                 }
                 let code = match code {
@@ -3137,8 +3600,9 @@ fn steps(
                     None => "None".to_string(),
                 };
                 let call = format!(
-                    "eda_runtime::password::check(&({password}), &[{}], {min_score}, {refuse_breached}, ({min_length:?}, {max_length:?}), {code}).await?",
-                    words.join(", ")
+                    "eda_runtime::password::check({password_ref}, &[{}], {min_score}, {refuse_breached}, ({min_length:?}, {max_length:?}), {code}).await?",
+                    words.join(", "),
+                    password_ref = crate::expr::by_ref(&password)
                 );
                 match bind {
                     Some(bind) => {
@@ -3158,8 +3622,10 @@ fn steps(
                 })?;
                 let payload = lower(project, scope, payload, &TypeRef::scalar(FieldType::String))?;
                 c.line(format!(
-                    "eda_runtime::challenge::verify(&mut tx, {:?}, {}, &({payload})).await?;",
-                    cfg.key_env, cfg.max_number
+                    "eda_runtime::challenge::verify(&mut tx, {:?}, {}, {payload_ref}).await?;",
+                    cfg.key_env,
+                    cfg.max_number,
+                    payload_ref = crate::expr::by_ref(&payload)
                 ));
             }
             Step::Meter {
@@ -3174,12 +3640,15 @@ fn steps(
                 let amount = lower(project, scope, amount, &TypeRef::scalar(FieldType::Int64))?;
                 let once = match idempotency_key {
                     Some(once) => {
-                        format!("Some(({}).as_str())", lower(project, scope, once, &text)?)
+                        format!(
+                            "Some({}.as_str())",
+                            crate::expr::receiver(&lower(project, scope, once, &text)?)
+                        )
                     }
                     None => "None".to_string(),
                 };
                 c.line(format!(
-                    "eda_runtime::usage::meter(&mut tx, {key:?}, &({tenant}), {amount}, {once}).await?;"
+                    "eda_runtime::usage::meter(&mut tx, {key:?}, {tenant_ref}, {amount}, {once}).await?;", tenant_ref = crate::expr::by_ref(&tenant)
                 ));
             }
             Step::CheckQuota {
@@ -3201,7 +3670,8 @@ fn steps(
                 };
                 let period = format!("eda_runtime::usage::Period::{}", period_variant(*period));
                 let call = format!(
-                    "eda_runtime::usage::check(&mut tx, {key:?}, &({tenant}), {limit}, {wanted}, {period}).await?"
+                    "eda_runtime::usage::check(&mut tx, {key:?}, {tenant_ref}, {limit}, {wanted}, {period}).await?",
+                    tenant_ref = crate::expr::by_ref(&tenant)
                 );
                 match bind {
                     Some(bind) => {
@@ -3286,7 +3756,7 @@ fn steps(
                 let text = TypeRef::scalar(FieldType::String);
                 let input = lower(project, scope, input, &text)?;
                 c.line(format!(
-                    "let {bind}: String = eda_runtime::crypto::{function}({key_env:?}, &{input})?;"
+                    "let {bind}: String = eda_runtime::crypto::{function}({key_env:?}, {input_ref})?;", input_ref = crate::expr::by_ref(&input)
                 ));
                 scope.bind(bind.clone(), text);
             }
@@ -3387,7 +3857,7 @@ fn steps(
                 let text = TypeRef::scalar(FieldType::String);
                 let account = lower(project, scope, account, &text)?;
                 c.line(format!(
-                    "let {bind}: pb::TotpSetup = {{ let setup = eda_runtime::totp::generate({key_env:?}, {issuer:?}, &{account})?; pb::TotpSetup {{ sealed: setup.sealed, otpauth_url: setup.otpauth_url, secret: setup.secret, ..Default::default() }} }};"
+                    "let {bind}: pb::TotpSetup = {{ let setup = eda_runtime::totp::generate({key_env:?}, {issuer:?}, {account_ref})?; pb::TotpSetup {{ sealed: setup.sealed, otpauth_url: setup.otpauth_url, secret: setup.secret, ..Default::default() }} }};", account_ref = crate::expr::by_ref(&account)
                 ));
                 scope.bind(bind.clone(), TypeRef::message("TotpSetup"));
             }
@@ -3404,7 +3874,10 @@ fn steps(
                 let code = lower(project, scope, code, &text)?;
                 let account = lower(project, scope, account, &text)?;
                 let call = format!(
-                    "eda_runtime::totp::verify(&mut tx, {key_env:?}, &{sealed}, &{code}, &{account}).await"
+                    "eda_runtime::totp::verify(&mut tx, {key_env:?}, {sealed_ref}, {code_ref}, {account_ref}).await",
+                    sealed_ref = crate::expr::by_ref(&sealed),
+                    code_ref = crate::expr::by_ref(&code),
+                    account_ref = crate::expr::by_ref(&account)
                 );
                 refusing_call(c, project, scope, &call, on_fail.as_ref())?;
             }
@@ -3417,7 +3890,7 @@ fn steps(
                 let text = TypeRef::scalar(FieldType::String);
                 let account = lower(project, scope, account, &text)?;
                 c.line(format!(
-                    "let {bind}: Vec<String> = eda_runtime::totp::issue_recovery_codes(&mut tx, &{account}, {count}).await?;"
+                    "let {bind}: Vec<String> = eda_runtime::totp::issue_recovery_codes(&mut tx, {account_ref}, {count}).await?;", account_ref = crate::expr::by_ref(&account)
                 ));
                 scope.bind(
                     bind.clone(),
@@ -3437,7 +3910,9 @@ fn steps(
                 let account = lower(project, scope, account, &text)?;
                 let code = lower(project, scope, code, &text)?;
                 let call = format!(
-                    "eda_runtime::totp::use_recovery_code(&mut tx, &{account}, &{code}).await"
+                    "eda_runtime::totp::use_recovery_code(&mut tx, {account_ref}, {code_ref}).await",
+                    account_ref = crate::expr::by_ref(&account),
+                    code_ref = crate::expr::by_ref(&code)
                 );
                 refusing_call(c, project, scope, &call, on_fail.as_ref())?;
             }
@@ -3453,7 +3928,7 @@ fn steps(
                 let name = lower(project, scope, name, &text)?;
                 let app_url = lower_app_url(project, scope, app_url)?;
                 c.line(format!(
-                    "let {bind}: pb::PasskeyChallenge = {{ let challenge = eda_runtime::webauthn::register_start(&mut tx, &{account}, &{name}, {app_url}).await?; pb::PasskeyChallenge {{ state_id: challenge.state_id, options: challenge.options, ..Default::default() }} }};"
+                    "let {bind}: pb::PasskeyChallenge = {{ let challenge = eda_runtime::webauthn::register_start(&mut tx, {account_ref}, {name_ref}, {app_url}).await?; pb::PasskeyChallenge {{ state_id: challenge.state_id, options: challenge.options, ..Default::default() }} }};", account_ref = crate::expr::by_ref(&account), name_ref = crate::expr::by_ref(&name)
                 ));
                 scope.bind(bind.clone(), TypeRef::message("PasskeyChallenge"));
             }
@@ -3470,7 +3945,7 @@ fn steps(
                 let account = lower(project, scope, account, &text)?;
                 let app_url = lower_app_url(project, scope, app_url)?;
                 c.line(format!(
-                    "eda_runtime::webauthn::register_finish(&mut tx, &{state_id}, &{credential}, &{account}, {app_url}).await?;"
+                    "eda_runtime::webauthn::register_finish(&mut tx, {state_id_ref}, {credential_ref}, {account_ref}, {app_url}).await?;", state_id_ref = crate::expr::by_ref(&state_id), credential_ref = crate::expr::by_ref(&credential), account_ref = crate::expr::by_ref(&account)
                 ));
             }
             Step::PasskeyLoginStart {
@@ -3484,8 +3959,8 @@ fn steps(
                 // Without an account the challenge names nobody (a discoverable login).
                 let start = match account {
                     Some(account) => format!(
-                        "login_start(&mut tx, &{}, {app_url})",
-                        lower(project, scope, account, &text)?
+                        "login_start(&mut tx, {}, {app_url})",
+                        crate::expr::by_ref(&lower(project, scope, account, &text)?)
                     ),
                     None => format!("login_discoverable_start(&mut tx, {app_url})"),
                 };
@@ -3506,7 +3981,7 @@ fn steps(
                 let credential = lower(project, scope, credential, &text)?;
                 let app_url = lower_app_url(project, scope, app_url)?;
                 c.line(format!(
-                    "let {bind}: String = eda_runtime::webauthn::login_finish(&mut tx, &{state_id}, &{credential}, {app_url}).await?;"
+                    "let {bind}: String = eda_runtime::webauthn::login_finish(&mut tx, {state_id_ref}, {credential_ref}, {app_url}).await?;", state_id_ref = crate::expr::by_ref(&state_id), credential_ref = crate::expr::by_ref(&credential)
                 ));
                 scope.bind(bind.clone(), text);
             }
@@ -3522,8 +3997,8 @@ fn steps(
                 let allow: Vec<String> =
                     allow.iter().map(|k| format!("{:?}", k.as_str())).collect();
                 c.line(format!(
-                    "let {bind}: String = eda_runtime::s3::sniff_image(&{input}, &[{}], {max_bytes})?.to_string();",
-                    allow.join(", ")
+                    "let {bind}: String = eda_runtime::s3::sniff_image({input_ref}, &[{}], {max_bytes})?.to_string();",
+                    allow.join(", "), input_ref = crate::expr::by_ref(&input)
                 ));
                 scope.bind(bind.clone(), text);
             }
@@ -3539,7 +4014,7 @@ fn steps(
                 let body = lower(project, scope, body, &text)?;
                 let content_type = lower(project, scope, content_type, &text)?;
                 c.line(format!(
-                    "eda_runtime::s3::put({bucket_env:?}, &{key}, &{body}, &{content_type}).await?;"
+                    "eda_runtime::s3::put({bucket_env:?}, {key_ref}, {body_ref}, {content_type_ref}).await?;", key_ref = crate::expr::by_ref(&key), body_ref = crate::expr::by_ref(&body), content_type_ref = crate::expr::by_ref(&content_type)
                 ));
             }
             Step::ObjectGet {
@@ -3551,7 +4026,7 @@ fn steps(
                 let text = TypeRef::scalar(FieldType::String);
                 let key = lower(project, scope, key, &text)?;
                 c.line(format!(
-                    "let {bind}: Option<String> = eda_runtime::s3::get({bucket_env:?}, &{key}).await?;"
+                    "let {bind}: Option<String> = eda_runtime::s3::get({bucket_env:?}, {key_ref}).await?;", key_ref = crate::expr::by_ref(&key)
                 ));
                 scope.bind(
                     bind.clone(),
@@ -3571,7 +4046,7 @@ fn steps(
                 let text = TypeRef::scalar(FieldType::String);
                 let key = lower(project, scope, key, &text)?;
                 c.line(format!(
-                    "let {bind}: String = eda_runtime::s3::presign_get({bucket_env:?}, &{key}, {expires_secs}).await?;"
+                    "let {bind}: String = eda_runtime::s3::presign_get({bucket_env:?}, {key_ref}, {expires_secs}).await?;", key_ref = crate::expr::by_ref(&key)
                 ));
                 scope.bind(bind.clone(), text);
             }
@@ -3591,7 +4066,7 @@ fn steps(
                 let content_type = lower(project, scope, content_type, &text)?;
                 let size = lower(project, scope, size, &int)?;
                 c.line(format!(
-                    "let {bind}: String = eda_runtime::s3::presign_put({bucket_env:?}, &{key}, &{content_type}, {size}, {max_bytes}, {expires_secs}).await?;"
+                    "let {bind}: String = eda_runtime::s3::presign_put({bucket_env:?}, {key_ref}, {content_type_ref}, {size}, {max_bytes}, {expires_secs}).await?;", key_ref = crate::expr::by_ref(&key), content_type_ref = crate::expr::by_ref(&content_type)
                 ));
                 scope.bind(bind.clone(), text);
             }
@@ -3601,7 +4076,8 @@ fn steps(
                 let text = TypeRef::scalar(FieldType::String);
                 let key = lower(project, scope, key, &text)?;
                 c.line(format!(
-                    "eda_runtime::s3::delete({bucket_env:?}, &{key}).await?;"
+                    "eda_runtime::s3::delete({bucket_env:?}, {key_ref}).await?;",
+                    key_ref = crate::expr::by_ref(&key)
                 ));
             }
             Step::RandomToken { bind, .. } => {
@@ -3614,7 +4090,8 @@ fn steps(
                 let text = TypeRef::scalar(FieldType::String);
                 let input = lower(project, scope, input, &text)?;
                 c.line(format!(
-                    "let {bind}: String = eda_runtime::crypto::sha256_hex(&{input});"
+                    "let {bind}: String = eda_runtime::crypto::sha256_hex({input_ref});",
+                    input_ref = crate::expr::by_ref(&input)
                 ));
                 scope.bind(bind.clone(), text);
             }
@@ -3638,7 +4115,11 @@ fn steps(
                         "let error = error.with_retry_after(u64::try_from({seconds}).unwrap_or(0));"
                     ));
                 }
-                c.line("return Err(error.into());");
+                c.line(if c.tail {
+                    "Err(error.into())"
+                } else {
+                    "return Err(error.into());"
+                });
             }
             Step::RequirePermission {
                 claims,
@@ -3667,6 +4148,7 @@ fn steps(
             }
         }
     }
+    c.tail = outer_tail;
     Ok(())
 }
 
@@ -3787,7 +4269,8 @@ fn where_condition<'a>(
             )?;
             // `%` and `_` of the value are text, not wildcards: the escape character is the backslash.
             let escaped = format!(
-                r#"({text}).replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")"#
+                r#"{}.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")"#,
+                crate::expr::receiver(&text)
             );
             binds.push(if cond.test == sb_model::SqlTest::Contains {
                 format!(r#"format!("%{{}}%", {escaped})"#)
@@ -4091,10 +4574,20 @@ fn sql_step(
     }
     let where_clause = where_of(&where_sql);
 
-    let query = |sql: &str, binds: &[String]| -> String {
-        let mut q = format!("sqlx::query({sql:?})");
+    // The name the query is kept under in the `sql/` file of the flow: `SELECT_ORDERS_S2`.
+    let const_name = |verb: &str| sql_const_name(verb, table, id);
+    let main_name = const_name(match op {
+        SqlOp::Select => "select",
+        SqlOp::Insert => "insert",
+        SqlOp::Upsert => "upsert",
+        SqlOp::Update => "update",
+        SqlOp::Delete => "delete",
+        SqlOp::Count => "count",
+    });
+    let query = |reference: &str, binds: &[String]| -> String {
+        let mut q = format!("sqlx::query({reference})");
         for b in binds {
-            q.push_str(&format!(".bind({b})"));
+            q.push_str(&format!(".bind({})", sql_bind(b)));
         }
         q
     };
@@ -4144,12 +4637,13 @@ fn sql_step(
     // A count: one number, no row read.
     if *op == SqlOp::Count {
         let var = var.ok_or_else(|| CodegenError::Internal("a count needs a variable".into()))?;
-        let mut q = format!(
-            "sqlx::query_scalar::<_, i64>({:?})",
-            format!("SELECT count(*) FROM {from}{where_clause}")
+        let reference = c.sql_ref(
+            &main_name,
+            &format!("SELECT count(*) FROM {from}{where_clause}"),
         );
+        let mut q = format!("sqlx::query_scalar::<_, i64>({reference})");
         for b in &binds {
-            q.push_str(&format!(".bind({b})"));
+            q.push_str(&format!(".bind({})", sql_bind(b)));
         }
         c.line(format!("let {var}: i64 = {q}.fetch_one(&mut *tx).await?;"));
         scope.bind(var, TypeRef::scalar(sb_model::FieldType::Int64));
@@ -4244,7 +4738,8 @@ fn sql_step(
 
     // Nothing to read back: run it.
     if *op != SqlOp::Select && columns.is_empty() {
-        c.line(format!("{}.execute(&mut *tx).await?;", query(&sql, &binds)));
+        let q = query(&c.sql_ref(&main_name, &sql), &binds);
+        c.line(format!("{q}.execute(&mut *tx).await?;"));
         return Ok(());
     }
     if *op != SqlOp::Select {
@@ -4275,12 +4770,13 @@ fn sql_step(
     };
     // The number of rows that match, whatever the page.
     if let Some(total) = total_bind {
-        let mut q = format!(
-            "sqlx::query_scalar::<_, i64>({:?})",
-            format!("SELECT count(*) FROM {from}{}", counted.1)
+        let reference = c.sql_ref(
+            &const_name("count"),
+            &format!("SELECT count(*) FROM {from}{}", counted.1),
         );
+        let mut q = format!("sqlx::query_scalar::<_, i64>({reference})");
         for b in &binds[..counted.0] {
-            q.push_str(&format!(".bind({b})"));
+            q.push_str(&format!(".bind({})", sql_bind(b)));
         }
         c.line(format!(
             "let {total}: i64 = {q}.fetch_one(&mut *tx).await?;"
@@ -4296,9 +4792,9 @@ fn sql_step(
             let lit = fill(&ty, msg.fields.iter().map(|f| f.name.as_str()).collect());
             if let Some(more) = more_bind {
                 // One row more than the page was read: its presence is the answer, and it is not part of the page.
+                let q = query(&c.sql_ref(&main_name, &sql), &binds);
                 c.line(format!(
-                    "let mut {var}_sql_raw = {}.fetch_all(&mut *tx).await?;",
-                    query(&sql, &binds)
+                    "let mut {var}_sql_raw = {q}.fetch_all(&mut *tx).await?;"
                 ));
                 c.line(format!(
                     "let {more}: bool = {var}_sql_raw.len() > {var}_sql_limit as usize;"
@@ -4307,7 +4803,8 @@ fn sql_step(
                 c.line(format!("let {var}: Vec<{ty}> = {var}_sql_raw"));
                 scope.bind(more, TypeRef::scalar(sb_model::FieldType::Bool));
             } else {
-                c.line(format!("let {var}: Vec<{ty}> = {}", query(&sql, &binds)));
+                let q = query(&c.sql_ref(&main_name, &sql), &binds);
+                c.line(format!("let {var}: Vec<{ty}> = {q}"));
                 c.line("    .fetch_all(&mut *tx)");
                 c.line("    .await?");
             }
@@ -4372,7 +4869,8 @@ fn sql_step(
                 }
                 c.line("}");
             }
-            c.line(format!("let row = {}", query(&sql, &binds)));
+            let q = query(&c.sql_ref(&main_name, &sql), &binds);
+            c.line(format!("let row = {q}"));
             c.line("    .fetch_optional(&mut *tx)");
             c.line("    .await?");
             c.line(format!("    .ok_or_else(|| {missing_error})?;"));
@@ -4382,6 +4880,83 @@ fn sql_step(
         }
     }
     Ok(())
+}
+
+/// Whether a step writes Rust of the project's own (a `code` step, a raw expression or condition): it may use `tx`.
+fn has_raw(value: &impl serde::Serialize) -> bool {
+    serde_json::to_string(value).is_ok_and(|json| json.contains("\"kind\":\"raw\""))
+}
+
+/// Whether a step, or one inside it, needs the transaction of the handler: everything but the checks and computations that
+/// read the request and the variables only (a token, a rate limit, a hash, the cache, a refusal, the answer).
+fn needs_tx(step: &Step) -> bool {
+    match step {
+        Step::Branch {
+            condition,
+            then,
+            otherwise,
+            ..
+        } => has_raw(condition) || then.iter().chain(otherwise).any(needs_tx),
+        Step::ForEach { list, steps, .. } => has_raw(list) || steps.iter().any(needs_tx),
+        Step::Log { .. }
+        | Step::Let { .. }
+        | Step::Assign { .. }
+        | Step::VerifyJwt { .. }
+        | Step::RateLimit { .. }
+        | Step::RequirePermission { .. }
+        | Step::Fail { .. }
+        | Step::PasswordStrength { .. }
+        | Step::HashPassword { .. }
+        | Step::Sha256 { .. }
+        | Step::RandomToken { .. }
+        | Step::Encrypt { .. }
+        | Step::Decrypt { .. }
+        | Step::SignJwt { .. }
+        | Step::CacheGet { .. }
+        | Step::VerifyHmac { .. }
+        | Step::Jwks { .. }
+        | Step::ImageSniff { .. }
+        | Step::ObjectPut { .. }
+        | Step::ObjectGet { .. }
+        | Step::ObjectDelete { .. }
+        | Step::ObjectPresignGet { .. }
+        | Step::ObjectPresignPut { .. }
+        // An outbound call above all: a connection of the pool is not held while another service answers.
+        | Step::HttpCall { .. }
+        | Step::Respond { .. }
+        | Step::Include { .. } => has_raw(step),
+        _ => true,
+    }
+}
+
+/// Whether the transaction must be open before this step, when it is not yet. A branch can leave it to its arms when each
+/// arm that needs it also always answers (`GET /me`: the cache hit answers without one, the miss opens it for its select);
+/// a loop cannot, a transaction is opened once.
+fn opens_here(step: &Step) -> bool {
+    match step {
+        Step::Branch {
+            condition,
+            then,
+            otherwise,
+            ..
+        } => {
+            let own = |arm: &[Step]| !arm.iter().any(needs_tx) || always_returns(arm);
+            has_raw(condition) || !(own(then) && own(otherwise))
+        }
+        _ => needs_tx(step),
+    }
+}
+
+/// Whether every path through these steps ends the handler with their last step (an answer, a refusal): the end of the
+/// handler is then never reached, and is not written.
+fn always_returns(list: &[Step]) -> bool {
+    list.last().is_some_and(|step| match step {
+        Step::Respond { .. } | Step::Fail { .. } => true,
+        Step::Branch {
+            then, otherwise, ..
+        } => !otherwise.is_empty() && always_returns(then) && always_returns(otherwise),
+        _ => false,
+    })
 }
 
 fn describe(step: &Step) -> String {
@@ -4427,6 +5002,13 @@ fn describe(step: &Step) -> String {
             format!("start a refresh token family into {bind}")
         }
         Step::RefreshRevoke { .. } => "revoke a refresh token family".into(),
+        Step::CacheGet { bind, .. } => format!("read the cache into {bind}"),
+        Step::CacheSet { value, .. } => match value {
+            Expr::Path { path } => format!("keep {path} in the cache"),
+            _ => "keep an object in the cache".into(),
+        },
+        Step::CacheUpdate { .. } => "change fields of a cached object".into(),
+        Step::CacheDelete { .. } => "purge a cached object".into(),
         Step::RefreshRotate { bind, .. } => format!("rotate a refresh token into {bind}"),
         Step::Meter { key, .. } => format!("meter {key}"),
         Step::CheckQuota { key, .. } => format!("check the quota of {key}"),
@@ -4493,14 +5075,15 @@ fn weakness_expr(
     let mut words = vec![];
     for input in &weak.inputs {
         words.push(format!(
-            "({}).as_str()",
-            lower(project, scope, input, &text)?
+            "{}.as_str()",
+            crate::expr::receiver(&lower(project, scope, input, &text)?)
         ));
     }
     Ok(format!(
-        "eda_runtime::password::is_weak(&({password}), &[{}], {}).await?",
+        "eda_runtime::password::is_weak({password_ref}, &[{}], {}).await?",
         words.join(", "),
-        weak.below
+        weak.below,
+        password_ref = crate::expr::by_ref(password)
     ))
 }
 
@@ -4553,6 +5136,31 @@ fn refusing_call(
     on_fail_lines(c, project, scope, on_fail, "refusal")?;
     c.close();
     Ok(())
+}
+
+/// The name of a query in the `sql/` file of its flow: what it does, on which table, at which step (`SELECT_ORDERS_S2`).
+fn sql_const_name(verb: &str, table: &str, step_id: &str) -> String {
+    let raw = format!("{verb}_{table}_{step_id}");
+    let mut name = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            name.push(ch.to_ascii_uppercase());
+        } else if !name.ends_with('_') {
+            name.push('_');
+        }
+    }
+    name.trim_end_matches('_').to_string()
+}
+
+/// A value bound to a query: a variable or a field is lent (`&claims.sub`), the query runs before it goes out of scope;
+/// anything else is the value it computes.
+fn sql_bind(code: &str) -> String {
+    let place = crate::expr::place(code);
+    if place == code.trim() {
+        code.to_string()
+    } else {
+        format!("&{place}")
+    }
 }
 
 /// What a refusing check does before it answers: queue the audit event, **commit** (a plain refusal drops the transaction and

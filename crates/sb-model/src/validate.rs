@@ -4478,6 +4478,94 @@ impl<'a> Checker<'a> {
                 }
                 false
             }
+            Step::CacheGet {
+                key,
+                schema,
+                bind,
+                found_bind,
+                ..
+            } => {
+                self.cache_key(scope, path, key);
+                self.cache_schema(path, schema);
+                self.check_var_name(bind, &format!("{path}/bind"));
+                self.check_var_name(found_bind, &format!("{path}/foundBind"));
+                if found_bind == bind {
+                    self.error(
+                        "E_CACHE_BIND",
+                        format!("{path}/foundBind"),
+                        "the object and whether it was found are two variables",
+                    );
+                }
+                scope.bind(bind.clone(), TypeRef::message(schema));
+                scope.bind(found_bind.clone(), TypeRef::scalar(FieldType::Bool));
+                false
+            }
+            Step::CacheSet {
+                key,
+                schema,
+                value,
+                ttl_ms,
+                ..
+            } => {
+                self.cache_key(scope, path, key);
+                self.cache_schema(path, schema);
+                if *ttl_ms == 0 || *ttl_ms >= CACHE_TTL_MAX_MS {
+                    self.error(
+                        "E_CACHE_TTL",
+                        format!("{path}/ttlMs"),
+                        format!(
+                            "a cache entry lives more than 0 ms and less than a month ({CACHE_TTL_MAX_MS} ms), found {ttl_ms}"
+                        ),
+                    );
+                }
+                let at = format!("{path}/value");
+                let wanted = TypeRef::message(schema.as_str());
+                match value {
+                    Expr::Path { path: pp } => match resolve_path(self.project, scope, pp) {
+                        Ok(rp) if rp.is_bare_message() && rp.ty == wanted => {}
+                        Ok(rp) => self.error(
+                            "E_CACHE_VALUE",
+                            &at,
+                            format!(
+                                "`{pp}` is a {}: the cache keeps a variable that holds a `{schema}` (a row read `into` it)",
+                                rp.ty
+                            ),
+                        ),
+                        Err(e) => self.error("E_UNKNOWN_PATH", &at, e),
+                    },
+                    _ => self.error(
+                        "E_CACHE_VALUE",
+                        &at,
+                        format!("the cache keeps a variable that holds a `{schema}` (a row read `into` it)"),
+                    ),
+                }
+                false
+            }
+            Step::CacheUpdate {
+                key,
+                schema,
+                fields,
+                ..
+            } => {
+                self.cache_key(scope, path, key);
+                if self.cache_schema(path, schema)
+                    && let Some(target) = self.project.message(schema)
+                {
+                    if fields.is_empty() {
+                        self.error(
+                            "E_CACHE_FIELDS",
+                            format!("{path}/fields"),
+                            "name the fields that changed (to purge the whole object, use `cacheDelete`)",
+                        );
+                    }
+                    self.assignments(target, fields, scope, &format!("{path}/fields"));
+                }
+                false
+            }
+            Step::CacheDelete { key, .. } => {
+                self.cache_key(scope, path, key);
+                false
+            }
             Step::ApiKeyRevoke { key_id, owner, .. } => {
                 if !matches!(env.handler, Handler::Route { .. }) {
                     self.error(
@@ -6164,6 +6252,53 @@ impl<'a> Checker<'a> {
             };
             let ty = TypeRef::of_field(field);
             self.check_expr(scope, &a.value, Some(&ty), &format!("{path}/value"));
+        }
+    }
+
+    /// The key of a cache step: a text that is not empty when it is written out.
+    fn cache_key(&mut self, scope: &Scope, path: &str, key: &Expr) {
+        let at = format!("{path}/key");
+        if matches!(key, Expr::Literal { value } if value.as_str().is_some_and(|k| k.trim().is_empty()))
+        {
+            self.error(
+                "E_CACHE_KEY",
+                &at,
+                "the key of a cache entry is not empty: `me:{claims.sub}`",
+            );
+            return;
+        }
+        self.check_expr(scope, key, Some(&TypeRef::scalar(FieldType::String)), &at);
+    }
+
+    /// The schema of a cached object: an API schema (it is kept as JSON) with at least one field. Whether it is one.
+    fn cache_schema(&mut self, path: &str, schema: &str) -> bool {
+        let at = format!("{path}/schema");
+        match self.project.message(schema) {
+            Some(m) if m.kind == MessageKind::Api && !m.fields.is_empty() => true,
+            Some(m) if m.kind == MessageKind::Api => {
+                self.error(
+                    "E_CACHE_SCHEMA",
+                    at,
+                    format!("`{schema}` has no field: nothing to keep"),
+                );
+                false
+            }
+            Some(_) => {
+                self.error(
+                    "E_CACHE_SCHEMA",
+                    at,
+                    format!("`{schema}` is not an API schema: the cache keeps its object as JSON"),
+                );
+                false
+            }
+            None => {
+                self.error(
+                    "E_CACHE_SCHEMA",
+                    at,
+                    format!("unknown schema `{schema}`: pick the API schema of the cached object"),
+                );
+                false
+            }
         }
     }
 
@@ -8271,6 +8406,113 @@ mod tests {
             bind: "tx".into(),
         };
         assert!(errors(&p).contains(&"E_RESERVED_NAME".to_string()));
+    }
+
+    #[test]
+    fn a_cache_entry_has_a_key_a_json_schema_a_lifetime_under_a_month_and_its_own_variables() {
+        // Changes the steps of the three `/me` routes, and gives the codes found.
+        let codes = |f: &dyn Fn(&mut Step)| -> Vec<String> {
+            fn each(steps: &mut [Step], f: &dyn Fn(&mut Step)) {
+                for s in steps {
+                    f(s);
+                    if let Step::Branch {
+                        then, otherwise, ..
+                    } = s
+                    {
+                        each(then, f);
+                        each(otherwise, f);
+                    }
+                }
+            }
+            let mut p = sample::showcase();
+            for r in &mut p.services[0].routes {
+                if r.path == "/me" {
+                    each(&mut r.steps, f);
+                }
+            }
+            validate(&p)
+                .into_iter()
+                .filter(|d| d.severity == Severity::Error)
+                .map(|d| d.code.to_string())
+                .collect()
+        };
+        assert!(codes(&|_| {}).is_empty());
+        let has = |list: &[String], code: &str| list.iter().any(|c| c == code);
+        // The lifetime: more than 0 ms, less than a month.
+        for (ttl, refused) in [
+            (0, true),
+            (1, false),
+            (CACHE_TTL_MAX_MS - 1, false),
+            (CACHE_TTL_MAX_MS, true),
+            (u64::MAX, true),
+        ] {
+            let found = codes(&|s| {
+                if let Step::CacheSet { ttl_ms, .. } = s {
+                    *ttl_ms = ttl;
+                }
+            });
+            assert_eq!(has(&found, "E_CACHE_TTL"), refused, "{ttl}: {found:?}");
+        }
+        // A schema the cache can keep as JSON.
+        let not_api = codes(&|s| match s {
+            Step::CacheGet { schema, .. }
+            | Step::CacheSet { schema, .. }
+            | Step::CacheUpdate { schema, .. } => *schema = "OrderCreated".into(),
+            _ => {}
+        });
+        assert!(has(&not_api, "E_CACHE_SCHEMA"), "{not_api:?}");
+        // The object is a variable of that schema, not a field of it or a text.
+        let field = codes(&|s| {
+            if let Step::CacheSet { value, .. } = s {
+                *value = Expr::Path {
+                    path: "me.display_name".into(),
+                };
+            }
+        });
+        assert!(has(&field, "E_CACHE_VALUE"), "{field:?}");
+        let other = codes(&|s| {
+            if let Step::CacheSet { value, .. } = s {
+                *value = Expr::Path {
+                    path: "claims".into(),
+                };
+            }
+        });
+        assert!(has(&other, "E_CACHE_VALUE"), "{other:?}");
+        // A key, typed as a text and never empty.
+        let empty = codes(&|s| {
+            if let Step::CacheDelete { key, .. } = s {
+                *key = Expr::Literal { value: " ".into() };
+            }
+        });
+        assert!(has(&empty, "E_CACHE_KEY"), "{empty:?}");
+        let number = codes(&|s| {
+            if let Step::CacheDelete { key, .. } = s {
+                *key = Expr::Path {
+                    path: "claims.roles".into(),
+                };
+            }
+        });
+        assert!(has(&number, "E_TYPE_MISMATCH"), "{number:?}");
+        // An update names the fields that changed, fields of the schema, typed like them.
+        let none = codes(&|s| {
+            if let Step::CacheUpdate { fields, .. } = s {
+                fields.clear();
+            }
+        });
+        assert!(has(&none, "E_CACHE_FIELDS"), "{none:?}");
+        let unknown = codes(&|s| {
+            if let Step::CacheUpdate { fields, .. } = s {
+                fields[0].field = "nickname".into();
+            }
+        });
+        assert!(has(&unknown, "E_UNKNOWN_FIELD"), "{unknown:?}");
+        // Two variables, readable after the step.
+        let same = codes(&|s| {
+            if let Step::CacheGet { found_bind, .. } = s {
+                *found_bind = "cached".into();
+            }
+        });
+        assert!(has(&same, "E_CACHE_BIND"), "{same:?}");
     }
 
     #[test]

@@ -98,6 +98,12 @@ fn bind(project: &Project, scope: &mut BTreeMap<String, Ty>, step: &Step) {
     {
         scope.insert(var.into(), scalar("string"));
     }
+    // Whether the cache held the object that `bind` receives.
+    if kind == "cacheGet"
+        && let Some(var) = text("foundBind")
+    {
+        scope.insert(var.into(), scalar("bool"));
+    }
     // The cursor of the next page of the audit journal: a number that may be absent.
     if kind == "auditRead"
         && let Some(var) = text("nextCursorBind")
@@ -122,7 +128,7 @@ fn bind(project: &Project, scope: &mut BTreeMap<String, Ty>, step: &Step) {
         "hashPassword" | "randomToken" | "sha256" | "encrypt" | "decrypt" | "signJwt"
         | "apiKeyCreate" | "apiKeyVerify" | "refreshRotate" | "passkeyLoginFinish"
         | "imageSniff" | "objectPresignGet" | "objectPresignPut" => scalar("string"),
-        "verifyJwt" => message(text("schema").unwrap_or_default()),
+        "verifyJwt" | "cacheGet" => message(text("schema").unwrap_or_default()),
         "totpGenerate" => message("TotpSetup"),
         "recoveryCodes" => Ty {
             repeated: true,

@@ -49,11 +49,13 @@ pub fn rust_let_type(ty: &FieldType, optional: bool, repeated: bool) -> String {
 /// therefore the default value for scalars, when the intermediate message is absent.
 pub fn path_code(rp: &ResolvedPath) -> String {
     let var = &rp.var;
+    // A number or a bool is copied by reading it: no `.clone()`.
+    let copied = if is_copy(&rp.ty) { "" } else { ".clone()" };
     let Some((last, middle)) = rp.hops.split_last() else {
-        return format!("{var}.clone()");
+        return format!("{var}{copied}");
     };
     let Some((first, rest)) = middle.split_first() else {
-        return format!("{var}.{}.clone()", last.name);
+        return format!("{var}.{}{copied}", last.name);
     };
     let mut code = format!("{var}.{}.as_ref()", first.name);
     for hop in rest {
@@ -69,6 +71,103 @@ pub fn path_code(rp: &ResolvedPath) -> String {
         ));
     }
     code
+}
+
+/// Whether a value of this type is `Copy` in Rust: a number or a bool, optional or not, but not a list.
+fn is_copy(t: &TypeRef) -> bool {
+    !t.repeated
+        && matches!(
+            t.ty,
+            FieldType::Bool
+                | FieldType::Int32
+                | FieldType::Int64
+                | FieldType::Float
+                | FieldType::Double
+        )
+}
+
+/// Whether `code` is one operand as it stands (a name, a field, a call, a literal, something in parentheses), so that a
+/// method call, a cast or an operator can be put next to it without parentheses. Conservative: what it is unsure of is not.
+pub fn is_atomic(code: &str) -> bool {
+    let chars: Vec<char> = code.trim().chars().collect();
+    // A prefix operator binds looser than a method call: `-1.abs()` is `-(1.abs())`.
+    if chars.is_empty() || matches!(chars[0], '-' | '!' | '&' | '*' | '|') || code.contains("r#\"")
+    {
+        return false;
+    }
+    let mut depth = 0_i32;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '"' => {
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return false;
+                }
+            }
+            '\'' => return false,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ if depth > 0 => {}
+            c if c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '?') => {}
+            // A macro: `format!(..)`, `vec![..]`.
+            '!' if matches!(chars.get(i + 1), Some('(' | '[' | '{')) => {}
+            _ => return false,
+        }
+        i += 1;
+    }
+    depth == 0
+}
+
+/// `code` as one operand: as it is when it already is one, in parentheses otherwise.
+pub fn grouped(code: &str) -> String {
+    let code = code.trim();
+    if is_atomic(code) {
+        code.to_string()
+    } else {
+        format!("({code})")
+    }
+}
+
+/// The place a copy was taken of (`claims.sub.clone()` -> `claims.sub`), for a use that only reads it: a borrow, a method
+/// that takes `&self`, a comparison. Anything else is kept as it is (a temporary, borrowed just as well).
+pub fn place(code: &str) -> &str {
+    let code = code.trim();
+    match code.strip_suffix(".clone()") {
+        Some(base)
+            if !base.is_empty()
+                && base.split('.').all(|part| {
+                    part.chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphabetic() || c == '_')
+                        && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+                }) =>
+        {
+            base
+        }
+        _ => code,
+    }
+}
+
+/// A shared borrow of a value: `&claims.sub` rather than `&(claims.sub.clone())`.
+pub fn by_ref(code: &str) -> String {
+    format!("&{}", grouped(place(code)))
+}
+
+/// The receiver of a method that takes `&self` (`trim`, `len`, `is_some`...): the value itself, without a copy.
+pub fn receiver(code: &str) -> String {
+    grouped(place(code))
 }
 
 pub fn literal_code(lit: &Literal, to: &TypeRef) -> String {
@@ -158,7 +257,8 @@ fn template_code(project: &Project, scope: &Scope, template: &str) -> Result<Str
             TemplatePart::Path(p) => {
                 let rp = resolve_path(project, scope, &p).map_err(CodegenError::Internal)?;
                 fmt.push_str("{}");
-                args.push_str(&format!(", {}", path_code(&rp)));
+                // `format!` borrows its arguments: no copy.
+                args.push_str(&format!(", {}", place(&path_code(&rp))));
             }
         }
     }
@@ -189,11 +289,11 @@ fn call_code(
                 .collect::<Result<Vec<_>, _>>()?;
             format!("[{}].concat()", parts.join(", "))
         }
-        Lower => format!("({}).to_lowercase()", arg(0, &text)?),
-        Upper => format!("({}).to_uppercase()", arg(0, &text)?),
-        Trim => format!("({}).trim().to_string()", arg(0, &text)?),
-        SanitizeHtml => format!("eda_runtime::html::sanitize(&({}))", arg(0, &text)?),
-        Length => format!("({}).chars().count() as i64", arg(0, &text)?),
+        Lower => format!("{}.to_lowercase()", receiver(&arg(0, &text)?)),
+        Upper => format!("{}.to_uppercase()", receiver(&arg(0, &text)?)),
+        Trim => format!("{}.trim().to_string()", receiver(&arg(0, &text)?)),
+        SanitizeHtml => format!("eda_runtime::html::sanitize({})", by_ref(&arg(0, &text)?)),
+        Length => format!("{}.chars().count() as i64", receiver(&arg(0, &text)?)),
         Contains | StartsWith | EndsWith => {
             let method = match func {
                 Contains => "contains",
@@ -201,26 +301,26 @@ fn call_code(
                 _ => "ends_with",
             };
             format!(
-                "({}).{method}(({}).as_str())",
-                arg(0, &text)?,
-                arg(1, &text)?
+                "{}.{method}({}.as_str())",
+                receiver(&arg(0, &text)?),
+                receiver(&arg(1, &text)?)
             )
         }
         Replace => format!(
-            "({}).replace(({}).as_str(), ({}).as_str())",
-            arg(0, &text)?,
-            arg(1, &text)?,
-            arg(2, &text)?
+            "{}.replace({}.as_str(), {}.as_str())",
+            receiver(&arg(0, &text)?),
+            receiver(&arg(1, &text)?),
+            receiver(&arg(2, &text)?)
         ),
         Split => format!(
-            "({}).split(({}).as_str()).map(str::to_string).collect::<Vec<String>>()",
-            arg(0, &text)?,
-            arg(1, &text)?
+            "{}.split({}.as_str()).map(str::to_string).collect::<Vec<String>>()",
+            receiver(&arg(0, &text)?),
+            receiver(&arg(1, &text)?)
         ),
         Join => format!(
-            "({}).join(({}).as_str())",
-            arg(0, &text_list)?,
-            arg(1, &text)?
+            "{}.join({}.as_str())",
+            receiver(&arg(0, &text_list)?),
+            receiver(&arg(1, &text)?)
         ),
         Add | Sub | Mul | Div | Rem | Min | Max => {
             let (a, b) = (arg(0, ty)?, arg(1, ty)?);
@@ -253,7 +353,7 @@ fn call_code(
                         Mul => "*",
                         _ => "/",
                     };
-                    format!("(({a}) {op} ({b}))")
+                    format!("({} {op} {})", grouped(&a), grouped(&b))
                 }
             }
         }
@@ -265,8 +365,8 @@ fn call_code(
             };
             let float = TypeRef::scalar(FieldType::Double);
             format!(
-                "eda_runtime::logic::f64_to_i64((({}) as f64).{f}())?",
-                arg(0, &float)?
+                "eda_runtime::logic::f64_to_i64(({} as f64).{f}())?",
+                grouped(&arg(0, &float)?)
             )
         }
         ToInt32 | ToInt64 | ToDouble | ToText => {
@@ -274,21 +374,24 @@ fn call_code(
             let a = arg(0, &from)?;
             let from_float = matches!(from.ty, FieldType::Float | FieldType::Double);
             match func {
-                ToText => format!("({a}).to_string()"),
-                ToDouble => format!("({a}) as f64"),
-                ToInt64 if from_float => format!("eda_runtime::logic::f64_to_i64(({a}) as f64)?"),
+                ToText => format!("{}.to_string()", receiver(&a)),
+                ToDouble => format!("{} as f64", grouped(&a)),
+                ToInt64 if from_float => {
+                    format!("eda_runtime::logic::f64_to_i64({} as f64)?", grouped(&a))
+                }
                 ToInt64 => format!("i64::from({a})"),
                 _ if from_float => format!(
-                    "eda_runtime::logic::int::<i32>(eda_runtime::logic::f64_to_i64(({a}) as f64)?)?"
+                    "eda_runtime::logic::int::<i32>(eda_runtime::logic::f64_to_i64({} as f64)?)?",
+                    grouped(&a)
                 ),
                 _ if from.ty == FieldType::Int32 => a,
                 _ => format!("eda_runtime::logic::int::<i32>({a})?"),
             }
         }
-        ParseInt64 => format!("({}).trim().parse::<i64>().ok()", arg(0, &text)?),
+        ParseInt64 => format!("{}.trim().parse::<i64>().ok()", receiver(&arg(0, &text)?)),
         ParseDouble => format!(
-            "({}).trim().parse::<f64>().ok().filter(|v| v.is_finite())",
-            arg(0, &text)?
+            "{}.trim().parse::<f64>().ok().filter(|v| v.is_finite())",
+            receiver(&arg(0, &text)?)
         ),
         Default => {
             let optional = TypeRef {
@@ -296,8 +399,8 @@ fn call_code(
                 ..ty.clone()
             };
             format!(
-                "({}).unwrap_or_else(|| {})",
-                arg(0, &optional)?,
+                "{}.unwrap_or_else(|| {})",
+                grouped(&arg(0, &optional)?),
                 arg(1, ty)?
             )
         }
@@ -315,9 +418,9 @@ fn call_code(
                 _ => "start_of_day",
             };
             format!(
-                "eda_runtime::time_zone::{function}({}, &({}))?",
+                "eda_runtime::time_zone::{function}({}, {})?",
                 arg(0, &TypeRef::scalar(FieldType::Int64))?,
-                arg(1, &text)?
+                by_ref(&arg(1, &text)?)
             )
         }
         AddDays | AddMonths => {
@@ -328,21 +431,21 @@ fn call_code(
             };
             let int = TypeRef::scalar(FieldType::Int64);
             format!(
-                "eda_runtime::time_zone::{function}({}, {}, &({}))?",
+                "eda_runtime::time_zone::{function}({}, {}, {})?",
                 arg(0, &int)?,
                 arg(1, &int)?,
-                arg(2, &text)?
+                by_ref(&arg(2, &text)?)
             )
         }
         ParseLocal => format!(
-            "eda_runtime::time_zone::parse_local(&({}), &({}))?",
-            arg(0, &text)?,
-            arg(1, &text)?
+            "eda_runtime::time_zone::parse_local({}, {})?",
+            by_ref(&arg(0, &text)?),
+            by_ref(&arg(1, &text)?)
         ),
-        FromShortId => format!("eda_runtime::short_id::decode(&({}))", arg(0, &text)?),
+        FromShortId => format!("eda_runtime::short_id::decode({})", by_ref(&arg(0, &text)?)),
         ListLength => {
             let from = typed(project, scope, &args[0])?;
-            format!("({}).len() as i64", arg(0, &from)?)
+            format!("{}.len() as i64", receiver(&arg(0, &from)?))
         }
     })
 }
@@ -363,7 +466,12 @@ pub fn struct_literal(
             return internal(format!("message `{message}` has no field `{}`", a.field));
         };
         let value = lower(project, scope, &a.value, &TypeRef::of_field(field))?;
-        out.push_str(&format!("    {}: {value},\n", a.field));
+        // `number` rather than `number: number`.
+        if value == a.field {
+            out.push_str(&format!("    {value},\n"));
+        } else {
+            out.push_str(&format!("    {}: {value},\n", a.field));
+        }
     }
     out.push_str("    ..Default::default()\n}");
     Ok(out)
@@ -381,18 +489,17 @@ pub fn condition_code(
             if conditions.is_empty() {
                 return Ok(and.to_string());
             }
+            // Each part grouped, the whole not: a caller that puts it next to something else groups it (`grouped`).
             let parts = conditions
                 .iter()
-                .map(|c| condition_code(project, scope, c).map(|c| format!("({c})")))
+                .map(|c| condition_code(project, scope, c).map(|c| grouped(&c)))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(format!(
-                "({})",
-                parts.join(if and { " && " } else { " || " })
-            ))
+            Ok(parts.join(if and { " && " } else { " || " }))
         }
-        Condition::Not { condition } => {
-            Ok(format!("!({})", condition_code(project, scope, condition)?))
-        }
+        Condition::Not { condition } => Ok(format!(
+            "!{}",
+            grouped(&condition_code(project, scope, condition)?)
+        )),
         Condition::Present { value } | Condition::Absent { value } => {
             let ty = typed(project, scope, value)?;
             let method = if matches!(cond, Condition::Present { .. }) {
@@ -401,20 +508,19 @@ pub fn condition_code(
                 "is_none"
             };
             Ok(format!(
-                "({}).{method}()",
-                lower(project, scope, value, &ty)?
+                "{}.{method}()",
+                receiver(&lower(project, scope, value, &ty)?)
             ))
         }
         Condition::Empty { value } => {
             let ty = typed(project, scope, value)?;
             Ok(format!(
-                "({}).is_empty()",
-                lower(project, scope, value, &ty)?
+                "{}.is_empty()",
+                receiver(&lower(project, scope, value, &ty)?)
             ))
         }
         Condition::Test { value } => {
             lower(project, scope, value, &TypeRef::scalar(FieldType::Bool))
-                .map(|c| format!("({c})"))
         }
         Condition::In { value, values } => {
             let ty = match expr_type(project, scope, value, None).map_err(CodegenError::Internal)? {
@@ -429,9 +535,9 @@ pub fn condition_code(
                 .map(|v| lower(project, scope, v, &ty))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(format!(
-                "[{}].contains(&({}))",
+                "[{}].contains({})",
                 items.join(", "),
-                lower(project, scope, value, &ty)?
+                by_ref(&lower(project, scope, value, &ty)?)
             ))
         }
         Condition::Compare { left, op, right } => {
@@ -466,7 +572,13 @@ pub fn condition_code(
                     ) => internal("unresolved comparison side"),
                 }
             };
-            Ok(format!("({}) {} ({})", side(left)?, cmp(*op), side(right)?))
+            // `==` and `<` borrow their operands: the values are compared where they are, not copied.
+            Ok(format!(
+                "{} {} {}",
+                grouped(place(&side(left)?)),
+                cmp(*op),
+                grouped(place(&side(right)?))
+            ))
         }
     }
 }
@@ -507,7 +619,7 @@ pub fn log_code(
                 } else {
                     "{:?}"
                 });
-                args.push(path_code(&rp));
+                args.push(place(&path_code(&rp)).to_string());
             }
         }
     }
@@ -535,7 +647,7 @@ mod tests {
         let (p, scope) = orders_scope();
         let code = |path: &str| path_code(&resolve_path(&p, &scope, path).unwrap());
         assert_eq!(code("input"), "input.clone()");
-        assert_eq!(code("input.amount"), "input.amount.clone()");
+        assert_eq!(code("input.amount"), "input.amount");
         assert_eq!(code("input.customer"), "input.customer.clone()");
         assert_eq!(
             code("input.customer.name"),
@@ -641,6 +753,48 @@ mod tests {
     }
 
     #[test]
+    fn parentheses_only_where_an_operator_could_split_the_value() {
+        for atomic in [
+            "x",
+            "claims.sub",
+            "input.code.trim().to_string()",
+            "format!(\"a {} b\", x)",
+            "\"two words\".to_string()",
+            "(a + b)",
+            "foo()?",
+            "vec![1, 2]",
+            "pb::X::default()",
+        ] {
+            assert!(is_atomic(atomic), "{atomic}");
+            assert_eq!(grouped(atomic), atomic);
+        }
+        for split in [
+            "-1",
+            "!ok",
+            "&x",
+            "a + b",
+            "n as i64",
+            "(a) + (b)",
+            "x::<i32>(1) < 2",
+            "'a'",
+        ] {
+            assert!(!is_atomic(split), "{split}");
+            assert_eq!(grouped(split), format!("({split})"));
+        }
+        // Only a copy of a variable or a field is read in place; a computed value stays as it is.
+        assert_eq!(place("claims.sub.clone()"), "claims.sub");
+        assert_eq!(place("ok"), "ok");
+        assert_eq!(
+            place("x.a.as_ref().map(|m| m.v.clone()).unwrap_or_default()"),
+            "x.a.as_ref().map(|m| m.v.clone()).unwrap_or_default()"
+        );
+        assert_eq!(place("f(x).clone()"), "f(x).clone()");
+        assert_eq!(by_ref("user.secret_sealed.clone()"), "&user.secret_sealed");
+        assert_eq!(by_ref("a + b"), "&(a + b)");
+        assert_eq!(receiver("-1"), "(-1)");
+    }
+
+    #[test]
     fn log_escapes_braces_and_quotes() {
         let (p, scope) = orders_scope();
         let code = log_code(
@@ -652,7 +806,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             code,
-            "tracing::warn!(\"say \\\"hi\\\" {{x}} {} / {:?}\", input.amount.clone(), input.customer.clone());"
+            "tracing::warn!(\"say \\\"hi\\\" {{x}} {} / {:?}\", input.amount, input.customer);"
         );
     }
 
@@ -665,16 +819,13 @@ mod tests {
             op: CmpOp::Eq,
             right: Expr::Literal { value: true.into() },
         };
-        assert_eq!(
-            condition_code(&p, &scope, &cond).unwrap(),
-            "(ok.clone()) == (true)"
-        );
+        assert_eq!(condition_code(&p, &scope, &cond).unwrap(), "ok == true");
         let cond = Condition::Compare {
             left: Expr::Raw { code: "x".into() },
             op: CmpOp::Gt,
             right: Expr::Literal { value: 3.into() },
         };
-        assert_eq!(condition_code(&p, &scope, &cond).unwrap(), "(x) > (3)");
+        assert_eq!(condition_code(&p, &scope, &cond).unwrap(), "x > 3");
     }
 
     fn path(p: &str) -> Expr {
@@ -696,21 +847,21 @@ mod tests {
         let add = call(Func::Add, vec![path("input.amount"), lit(5)]);
         assert_eq!(
             lower(&p, &scope, &add, &int).unwrap(),
-            "eda_runtime::logic::checked(i64::checked_add(input.amount.clone(), 5), \"add\")?"
+            "eda_runtime::logic::checked(i64::checked_add(input.amount, 5), \"add\")?"
         );
         let div = call(Func::Div, vec![path("input.amount"), lit(0)]);
         assert!(
             lower(&p, &scope, &div, &int)
                 .unwrap()
-                .contains("checked_div(input.amount.clone(), 0)")
+                .contains("checked_div(input.amount, 0)")
         );
         let double = TypeRef::scalar(FieldType::Double);
         let mul = call(Func::Mul, vec![lit(1.5), lit(2.0)]);
-        assert_eq!(lower(&p, &scope, &mul, &double).unwrap(), "((1.5) * (2.0))");
+        assert_eq!(lower(&p, &scope, &mul, &double).unwrap(), "(1.5 * 2.0)");
         let min = call(Func::Min, vec![path("input.amount"), lit(10)]);
         assert_eq!(
             lower(&p, &scope, &min, &int).unwrap(),
-            "std::cmp::min(input.amount.clone(), 10)"
+            "std::cmp::min(input.amount, 10)"
         );
     }
 
@@ -721,7 +872,7 @@ mod tests {
         let to = call(Func::ToInt32, vec![path("input.amount")]);
         assert_eq!(
             lower(&p, &scope, &to, &int32).unwrap(),
-            "eda_runtime::logic::int::<i32>(input.amount.clone())?"
+            "eda_runtime::logic::int::<i32>(input.amount)?"
         );
         let text = TypeRef::scalar(FieldType::String);
         let t = Expr::Template {
@@ -729,7 +880,7 @@ mod tests {
         };
         assert_eq!(
             lower(&p, &scope, &t, &text).unwrap(),
-            "format!(\"n={} {{ok}}\", input.amount.clone())"
+            "format!(\"n={} {{ok}}\", input.amount)"
         );
         let up = call(
             Func::Upper,
@@ -738,7 +889,7 @@ mod tests {
         assert!(
             lower(&p, &scope, &up, &text)
                 .unwrap()
-                .ends_with(".trim().to_string()).to_uppercase()")
+                .ends_with(".trim().to_string().to_uppercase()")
         );
         // A value that cannot be absent fills an optional field.
         let note = TypeRef {
@@ -769,7 +920,7 @@ mod tests {
         };
         assert_eq!(
             condition_code(&p, &scope, &both).unwrap(),
-            "(((input.amount.clone()) > (10)) && (!((input.customer.as_ref().map(|m| m.name.clone()).unwrap_or_default()).is_empty())))"
+            "(input.amount > 10) && (!input.customer.as_ref().map(|m| m.name.clone()).unwrap_or_default().is_empty())"
         );
         let any = Condition::In {
             value: path("input.amount"),
@@ -777,7 +928,7 @@ mod tests {
         };
         assert_eq!(
             condition_code(&p, &scope, &any).unwrap(),
-            "[1, 2].contains(&(input.amount.clone()))"
+            "[1, 2].contains(&input.amount)"
         );
         assert_eq!(
             condition_code(&p, &scope, &Condition::Or { conditions: vec![] }).unwrap(),

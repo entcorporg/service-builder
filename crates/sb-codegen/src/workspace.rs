@@ -27,6 +27,7 @@ const RUNTIME_WEBHOOK: &str = include_str!("../templates/runtime/webhook.rs");
 const RUNTIME_CHALLENGE: &str = include_str!("../templates/runtime/challenge.rs");
 const RUNTIME_API_KEY: &str = include_str!("../templates/runtime/api_key.rs");
 const RUNTIME_REFRESH: &str = include_str!("../templates/runtime/refresh.rs");
+const RUNTIME_CACHE: &str = include_str!("../templates/runtime/cache.rs");
 const RUNTIME_RESILIENCE: &str = include_str!("../templates/runtime/resilience.rs");
 const RUNTIME_SEQUENCE: &str = include_str!("../templates/runtime/sequence.rs");
 const RUNTIME_SHORT_ID: &str = include_str!("../templates/runtime/short_id.rs");
@@ -75,6 +76,7 @@ pub fn files(project: &Project) -> Vec<GeneratedFile> {
         GeneratedFile::new("runtime/src/password.rs", RUNTIME_PASSWORD),
         GeneratedFile::new("runtime/src/api_key.rs", RUNTIME_API_KEY),
         GeneratedFile::new("runtime/src/refresh.rs", RUNTIME_REFRESH),
+        GeneratedFile::new("runtime/src/cache.rs", RUNTIME_CACHE),
         GeneratedFile::new("runtime/src/html.rs", RUNTIME_HTML),
         GeneratedFile::new("runtime/src/flags.rs", RUNTIME_FLAGS),
         GeneratedFile::new("runtime/src/audit.rs", RUNTIME_AUDIT),
@@ -489,7 +491,7 @@ fn readme(project: &Project) -> String {
         "\n## Notes\n\n\
          - Events are protobuf messages (see `contracts/proto`). Field numbers are stable across regenerations.\n\
          - Consumers are at-least-once: a record that keeps failing is parked on `<topic>.dlq`. Make handlers idempotent.\n\
-         - Every service owns a PostgreSQL database (created on start-up). A flow runs in one transaction, `tx`: the events it \
+         - Every service owns a PostgreSQL database (created on start-up). A flow runs in one transaction, `tx`, opened by its first step that needs it: the events it \
          publishes are written to the service's `outbox` table in that transaction, then relayed to Kafka (woken by `LISTEN/NOTIFY`). \
          An event that still cannot be published after `OUTBOX_MAX_ATTEMPTS` attempts is parked on `<topic>.dlq` and kept in the table \
          with `dead_at` set. Delivery is at-least-once.\n\
@@ -500,8 +502,8 @@ fn readme(project: &Project) -> String {
          a flow picks the status with `return Err(eda_runtime::http::HttpError::not_found(\"...\").into());`, any other error is a 500 \
          whose details only go to the logs. Browsers may call the API from the origins of `CORS_ORIGINS` (`*` by default, set it in production).\n\
          - Environment: `KAFKA_BROKERS`, `<SERVICE>_PORT` (gRPC), `<SERVICE>_HTTP_PORT`, `CORS_ORIGINS`, `<SERVICE>_URL` (address used to call \
-         another service), `<SERVICE>_DATABASE_URL`, `OUTBOX_MAX_ATTEMPTS`, and `DRAGONFLY_URL` for a service that pushes events to the browsers or counts a shared rate limit \
-         (a `publishLive` step: sent right after the commit, best effort), and the key a service signs its proof-of-work challenges with \
+         another service), `<SERVICE>_DATABASE_URL`, `OUTBOX_MAX_ATTEMPTS`, and `DRAGONFLY_URL` for a service that pushes events to the browsers, counts a shared rate limit \
+         or keeps a cache (a `publishLive` step and the cache writes: sent right after the commit, best effort), and the key a service signs its proof-of-work challenges with \
          (`CHALLENGE_HMAC_KEY` by default, the same on every replica, required in production).\n\
          - Everything here is regenerated on export: edit the project in Service Builder, not these files.\n",
     );

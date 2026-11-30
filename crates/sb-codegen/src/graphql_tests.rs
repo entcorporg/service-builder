@@ -105,7 +105,7 @@ fn the_endpoint_is_served_with_the_token_check_of_the_service() {
     assert!(code.contains("tenant: Some(\"tenant_id\")"), "{code}");
     assert!(code.contains("Child { field: \"etiquettes\""), "{code}");
     assert!(find(&files, "runtime/src/graphql.rs").is_some());
-    let http = find(&files, "services/orders/src/transport/http.rs").unwrap();
+    let http = find(&files, "services/orders/src/transport/http/mod.rs").unwrap();
     assert!(http.contains(".merge(super::graphql::router())"));
     assert!(
         find(&files, "services/orders/Cargo.toml")
