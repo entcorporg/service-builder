@@ -5,7 +5,7 @@
 //! ```
 //!
 //! * `SB_SHOTS`: the folder of the PNGs (default `target/shots`).
-//! * `SB_PAGES`: the pages to render, comma separated, among `architecture,endpoint,mail,tables,mcp,infra,projects,code`
+//! * `SB_PAGES`: the pages to render, comma separated, among `architecture,endpoint,mail,tables,agents,infra,projects,code`
 //!   (default: all).
 //! * `SB_SAMPLE=showcase`: the complete sample instead of the orders one. `SB_PROJECT=<file>`: a project file.
 //! * `SB_SELECT=<service>`, `<topic.name>` or `msg:<Message>`: selected on the canvas (inspector shown).
@@ -43,7 +43,7 @@ fn screens() {
         })
         .unwrap_or((1480.0, 920.0));
     let pages = std::env::var("SB_PAGES")
-        .unwrap_or("architecture,endpoint,mail,tables,mcp,infra,projects,code".into());
+        .unwrap_or("architecture,endpoint,mail,tables,agents,infra,projects,code".into());
 
     for name in pages.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let page = match name {
@@ -51,7 +51,7 @@ fn screens() {
             "endpoint" => Page::Endpoint,
             "mail" => Page::Mail,
             "tables" => Page::Tables,
-            "mcp" => Page::Mcp,
+            "agents" => Page::Agents,
             "infra" => Page::Infra,
             "projects" => Page::Projects,
             "code" => Page::Code,

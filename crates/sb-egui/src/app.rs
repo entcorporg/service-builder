@@ -46,7 +46,7 @@ pub enum Page {
     Endpoint,
     Mail,
     Tables,
-    Mcp,
+    Agents,
     Infra,
     Projects,
     Code,
@@ -138,7 +138,7 @@ pub struct App {
     pub endpoint: pages::endpoint::EndpointState,
     pub tables: pages::tablesview::TablesState,
     pub code: pages::codeview::CodeState,
-    pub mcp: pages::mcp::McpState,
+    pub agents: pages::agents::AgentsState,
     pub infra: pages::infra::InfraState,
     pub projects: pages::projects::ProjectsState,
     /// The mail open on the Mail page, and the working copy of its design.
@@ -202,7 +202,7 @@ impl App {
             endpoint: Default::default(),
             tables: Default::default(),
             code: Default::default(),
-            mcp: Default::default(),
+            agents: Default::default(),
             infra: Default::default(),
             projects: Default::default(),
             mail_editor: None,
@@ -621,7 +621,7 @@ impl App {
         }
     }
 
-    /// An agent loaded another project (`load_project` of the MCP server): the window shows it, unless there are
+    /// An agent loaded another project (`sb use`): the window shows it, unless there are
     /// unsaved edits here.
     fn watch_last(&mut self) {
         let last = self.store.local.state().last;
@@ -700,7 +700,7 @@ impl App {
                 Page::Endpoint => pages::endpoint::page(self, ui),
                 Page::Mail => pages::mailcanvas::page(self, ui),
                 Page::Tables => pages::tablesview::page(self, ui),
-                Page::Mcp => pages::mcp::page(self, ui),
+                Page::Agents => pages::agents::page(self, ui),
                 Page::Infra => pages::infra::page(self, ui),
                 Page::Projects => pages::projects::page(self, ui),
                 Page::Code => pages::codeview::page(self, ui),

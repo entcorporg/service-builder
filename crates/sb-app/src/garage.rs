@@ -2,7 +2,7 @@
 //! AppImage, its folder, its keys and its ports are the application's own, and nothing about it is a setting.
 //!
 //! [`ensure`] makes it ready and is cheap once it is: it starts the node if it is not running (a process of its own, which
-//! outlives the window so that the MCP server and `sb` find it), and prepares it the first time (layout, bucket, access
+//! outlives the window so that the `sb` commands find it), and prepares it the first time (layout, bucket, access
 //! key). Every process that needs the store calls it, under a lock, so two of them never start two nodes.
 
 use std::fs;

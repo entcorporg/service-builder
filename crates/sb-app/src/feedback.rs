@@ -1,7 +1,7 @@
-//! What agents using the MCP server think Service Builder is missing.
+//! What agents using the `sb` commands think Service Builder is missing.
 //!
-//! Every [`REPORT_EVERY`] tool calls the server asks the agent for a short report; the agent files
-//! it with `submit_report`. Reports wait next to the project until the user reads them and decides,
+//! Every [`REPORT_EVERY`] commands the agent is asked (on stderr) for a short report; it files
+//! it with `sb report`. Reports wait next to the project until the user reads them and decides,
 //! one by one, to open a GitHub issue (a pre-filled page in their browser): nothing leaves the
 //! machine on its own, and no token is needed.
 
@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A report is requested after this many tool calls.
+/// A report is requested after this many commands.
 pub const REPORT_EVERY: u32 = 10;
 /// Reports waiting for the user; beyond that agents are told to stop.
 pub const MAX_PENDING: usize = 20;
@@ -62,7 +62,7 @@ pub struct Feedback {
     /// Whether agents are asked for reports at all.
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// Tool calls since the last request.
+    /// Commands since the last request.
     #[serde(default)]
     pub interactions: u32,
     #[serde(default)]
@@ -90,9 +90,17 @@ impl Default for Feedback {
 pub fn state_path(project_file: &Path) -> PathBuf {
     let dir = project_file.parent().unwrap_or(Path::new("."));
     dir.join(".service-builder").join(format!(
-        "{}.mcp.json",
-        crate::mcp::project_slug(project_file)
+        "{}.feedback.json",
+        crate::agent::project_slug(project_file)
     ))
+}
+
+/// Where the same state was kept when the reports came through the MCP server: read once, then written at the
+/// new place.
+fn legacy_state_path(project_file: &Path) -> PathBuf {
+    state_path(project_file)
+        .with_extension("")
+        .with_extension("mcp.json")
 }
 
 pub fn load(project_file: &Path) -> Result<Feedback, String> {
@@ -101,7 +109,12 @@ pub fn load(project_file: &Path) -> Result<Feedback, String> {
         Ok(text) => {
             serde_json::from_str(&text).map_err(|e| format!("{} is not valid: {e}", path.display()))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Feedback::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(fs::read_to_string(legacy_state_path(project_file))
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default())
+        }
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
 }
@@ -116,8 +129,8 @@ fn save(project_file: &Path, feedback: &Feedback) -> Result<(), String> {
     fs::rename(&tmp, &path).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// Counts one tool call; true when it is time to ask the agent for a report. A broken state
-/// file never gets in the way of the tool call itself.
+/// Counts one command; true when it is time to ask the agent for a report. A broken state
+/// file never gets in the way of the command itself.
 pub fn tick(project_file: &Path) -> bool {
     let Ok(mut feedback) = load(project_file) else {
         return false;
@@ -144,10 +157,11 @@ pub fn tick(project_file: &Path) -> bool {
 /// What the agent reads when a report is due.
 pub fn request_text() -> String {
     format!(
-        "Service Builder feedback request (once every {REPORT_EVERY} calls). If, while working on this \
+        "Service Builder feedback request (once every {REPORT_EVERY} commands). If, while working on this \
          project, a block, field, tool or check was missing that would have made your work easier or \
          safer (for example a logic block that runs blocking work such as password hashing in \
-         `spawn_blocking`), call `submit_report` now with 1 to {MAX_SUGGESTIONS} concrete suggestions. \
+         `spawn_blocking`), run `sb report \"<title>\" \"<details>\"` now (or `sb report <file.json>` for up to \
+         {MAX_SUGGESTIONS} suggestions). \
          Describe the general need only: no project names, secrets or file contents, because the user \
          reviews the report and may publish it as a public GitHub issue. If you have nothing to \
          suggest, ignore this message."
@@ -267,7 +281,7 @@ fn issue_body(report: &Report) -> String {
         }
     }
     body.push_str(&format!(
-        "---\nRapport d’un agent via le MCP de Service Builder v{}, relu par l’utilisateur avant publication.\n",
+        "---\nRapport d’un agent via la CLI de Service Builder v{}, relu par l’utilisateur avant publication.\n",
         env!("CARGO_PKG_VERSION")
     ));
     body

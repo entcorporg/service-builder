@@ -1,10 +1,12 @@
 //! Application logic shared by the desktop app (GTK) and the `sb` CLI.
 //! Free of any UI type so it can be unit-tested without a window.
 
+pub mod agent;
+pub mod cli;
 pub mod feedback;
 pub mod garage;
 pub mod infra;
-pub mod mcp;
+pub mod kit;
 pub mod rename;
 pub mod s3;
 pub mod scope;

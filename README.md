@@ -94,37 +94,59 @@ fichier `.env` doit contenir le `PATH` qui les trouve. Pour qu'il survive à la 
 suffit (`ExecStart=<dossier du runner>/run.sh`, `systemctl --user enable --now …`). Hors ligne, les jobs attendent :
 désenregistrer le runner et remettre `ubuntu-24.04` dans `runs-on` suffit pour revenir aux runners GitHub.
 
-## Piloter le projet depuis une IA (MCP)
+## Piloter le projet depuis une IA (CLI)
 
-L'onglet **MCP** active un serveur [MCP](https://modelcontextprotocol.io) sur stdio : un client comme Claude Code lance
-`service-builder mcp [projet.sb.json]` (ou `sb mcp [projet.sb.json]`) et peut chercher, charger, lire, modifier, valider, versionner et exporter
-les projets. Sans fichier, le serveur travaille sur le dernier projet ouvert dans l'application, ou attend que l'agent en charge un. Le bouton **Activer** ajoute l'entrée `service-builder-<projet>` au `.mcp.json` du dossier du projet, sans
-toucher aux autres entrées ; l'onglet affiche aussi la commande, la ligne `claude mcp add` et la configuration JSON des
-autres clients. Outils : `describe_project`, `get_project`, `get_example_project`, `patch_project` (RFC 6902, tout ou
-rien), `set_project`, `validate`, `list_generated_files`, `read_generated_file`, `export_code`, et pour les projets du
-stockage : `search_projects` (cherche dans S3 et sur la machine), `load_project` (un agent charge un projet de lui-même, par
-id ou par nom, éventuellement une ancienne `version`), `list_versions` et `save_version`.
+Un agent (Claude Code, Codex…) pilote Service Builder avec la commande `sb`, comme n'importe quelle commande du shell :
+aucun serveur à déclarer chez le client, rien de chargé en permanence dans son contexte. L'application répond aux mêmes
+commandes (`service-builder describe`, ou `Service.Builder.AppImage describe`) ; `scripts/install-local.sh` installe
+aussi `sb` dans `~/.local/bin`.
 
-**Suggestions des agents.** Tous les 50 appels d'outil, le serveur demande à l'agent, dans le résultat même de l'appel,
-un rapport sur ce qui lui a manqué (par exemple un bloc de logique qui exécute un traitement bloquant comme le hachage
-d'un mot de passe dans `spawn_blocking`) ; l'agent le dépose avec l'outil `submit_report` (il peut aussi le faire de
-lui-même). Les rapports restent à côté du projet, dans `.service-builder/<projet>.mcp.json` (à ignorer dans git si
-besoin), et s'affichent dans l'onglet MCP. **Rien n'est envoyé tout seul** : « Envoyer sur GitHub » ouvre dans votre
-navigateur une issue pré-remplie (étiquette `agent-suggestion`, dépôt `entcorporg/service-builder`) que vous relisez
-avant de la publier, et « Ignorer » la supprime. La demande se désactive d'une case à cocher.
+```sh
+sb kit install            # écrit agents, skills, règles et commandes slash dans ./.claude (à lancer dans le dépôt de l'agent)
+sb projects [texte]       # les projets du stockage et de cette machine
+sb use <id|nom>           # charge un projet : les commandes suivantes travaillent dessus, la fenêtre l'affiche
+sb describe               # plan du projet : services, routes, tables, ids des étapes
+sb get /services/name=Orders/routes/name=get_order    # une partie du JSON
+sb schema Step            # la forme exacte d'une définition
+sb patch replace /services/name=Orders/port 6001      # une opération (RFC 6902, sélecteurs clé=valeur)
+sb patch ops.json         # plusieurs opérations, tout ou rien
+sb validate               # code de sortie 1 s'il y a des erreurs
+sb files ; sb cat <chemin>  # le code généré
+sb save ; sb versions     # l'historique dans le stockage
+```
 
-Le serveur ne garde aucun état : il lit et écrit le fichier du projet, qui doit donc être enregistré. L'application le
-recharge quand sa fenêtre reprend le focus, sauf s'il y a des modifications non enregistrées (elle prévient alors que
-l'enregistrement écrasera celles du client). Le projet n'est pas protégé contre deux éditeurs simultanés : le dernier
+Sans `-p <fichier>` (ou `SB_PROJECT`), une commande travaille sur le dernier projet chargé par `sb use` ou ouvert dans
+l'application. `sb help` liste tout ; l'onglet **Agents** aussi.
+
+**Les markdowns (`sb kit`).** Ils sont dans le binaire, donc toujours à la version des commandes : deux agents
+(`service-builder-architect` qui conçoit et modifie, `service-builder-reviewer` qui relit sans modifier), trois skills
+(`service-builder-cli`, `service-builder-patching`, `service-builder-modeling`), une règle, et les commandes
+`/sb-edit`, `/sb-review`, `/sb-export`. `sb kit` les liste, `sb kit show <genre>[/<nom>]` en imprime un (pour un outil
+qui ne lit pas `.claude/`), `sb kit install [dossier]` les écrit ou les met à jour.
+
+**Suggestions des agents.** Toutes les 10 commandes, `sb` demande à l'agent, sur stderr à côté de la réponse, un
+rapport sur ce qui lui a manqué (par exemple un bloc de logique qui exécute un traitement bloquant comme le hachage
+d'un mot de passe dans `spawn_blocking`) ; l'agent le dépose avec `sb report "<titre>" "<détails>"` (il peut aussi le
+faire de lui-même). Les rapports restent à côté du projet, dans `.service-builder/<projet>.feedback.json` (à ignorer
+dans git si besoin), et s'affichent dans l'onglet Agents. **Rien n'est envoyé tout seul** : « Ouvrir l'issue GitHub »
+ouvre dans votre navigateur une issue pré-remplie (étiquette `agent-suggestion`, dépôt `entcorporg/service-builder`)
+que vous relisez avant de la publier, et « Ignorer » la supprime. La demande se désactive d'un interrupteur.
+
+Aucun état n'est gardé entre deux commandes : chacune lit et écrit le fichier du projet. L'application le recharge
+quand sa fenêtre reprend le focus, sauf s'il y a des modifications non enregistrées (elle prévient alors que
+l'enregistrement écrasera celles de l'agent). Le projet n'est pas protégé contre deux éditeurs simultanés : le dernier
 qui enregistre l'emporte.
+
+**Vous utilisiez le serveur MCP ?** Il n'existe plus : retirez l'entrée `service-builder-<projet>` du `.mcp.json` de
+vos dossiers (ou `claude mcp remove service-builder-<projet>`), puis lancez `sb kit install`.
 
 ## Où sont gardés les projets (onglet Projets)
 
 Les projets sont gardés dans un stockage S3 **interne** : un Garage livré dans l'AppImage, que l'application démarre et
 prépare toute seule (nœud sur `127.0.0.1:39000`, bucket, clé tirée au hasard, le tout dans
 `~/.local/share/service-builder/garage/`). Rien à installer, rien à régler, et aucun champ pour y toucher : l'onglet
-**Projets** dit seulement s'il est prêt. Il continue de tourner quand la fenêtre se ferme, pour que le serveur MCP et `sb`
-le trouvent.
+**Projets** dit seulement s'il est prêt. Il continue de tourner quand la fenêtre se ferme, pour que les commandes `sb` le
+trouvent.
 
 - **Chaque enregistrement (Ctrl+S) est une version** : un fichier inchangé n'en fait pas, l'historique n'est jamais
   réécrit. L'onglet liste les versions du projet ouvert ; *Restaurer* en remet une dans l'éditeur, et l'enregistrer en fait
@@ -133,7 +155,7 @@ le trouvent.
   ceux du bucket. Si le stockage ne répond pas, tout reste en local : les projets sont des fichiers dans
   `~/.local/share/service-builder/projects/` et la barre d'outils signale « S3 · à enregistrer » ou « S3 · échec ».
 - **Exporter le code** écrit aussi le JSON du projet (`<nom>.sb.json`) à côté du code.
-- Un agent qui modifie le fichier (MCP) voit ses changements envoyés une fois qu'il a fini d'écrire.
+- Un agent qui modifie le fichier (`sb patch`) voit ses changements envoyés une fois qu'il a fini d'écrire.
 
 ## Les fichiers qui lancent les services (onglet Infra)
 
@@ -156,7 +178,8 @@ Détails dans [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#infra--les-fichiers-qu
 
 ## En ligne de commande
 
-Le binaire `sb` utilise exactement le même code que l'application (pratique en CI) :
+Le binaire `sb` utilise exactement le même code que l'application (pratique en CI, et c'est l'interface des agents :
+voir plus haut) ; `sb help` liste toutes les commandes :
 
 ```sh
 cargo run -p sb-app --bin sb -- sample > projet.sb.json   # projet d'exemple
@@ -166,7 +189,7 @@ cargo run -p sb-app --bin sb -- infra projet.sb.json ./out # docker-compose.yml,
 cargo run -p sb-app --bin sb -- projects [texte]          # les projets de S3 et de cette machine
 cargo run -p sb-app --bin sb -- pull <id> [version]       # met un projet de S3 dans sa copie de travail
 cargo run -p sb-app --bin sb -- push projet.sb.json       # en enregistre une version dans S3
-cargo run -p sb-app --bin sb -- mcp [projet.sb.json]      # serveur MCP sur stdio
+cargo run -p sb-app --bin sb -- kit install [dossier]     # les markdowns pour les agents, dans <dossier>/.claude
 ```
 
 ## Tests

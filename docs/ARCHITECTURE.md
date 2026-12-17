@@ -19,7 +19,7 @@ flowchart LR
 | --- | --- |
 | `crates/sb-model` | Le document : `Project`, `Service`, `Topic`, `Message`, `Step`… (JSON camelCase), règles de nommage, typage léger des mappings, validation avec diagnostics. Aucune dépendance à l'interface ni au générateur. |
 | `crates/sb-codegen` | Du modèle vers un workspace Cargo : `.proto`, crate `contracts`, crate `runtime` embarquée, un crate par service, `docker-compose.yml`. Pur et déterministe. |
-| `crates/sb-app` | Services applicatifs partagés par l'app et le CLI `sb` : `analyze` (validation + génération + rustfmt), ouvrir/sauver, exporter, fichiers de l'infrastructure (`infra`), stockage des projets sur S3 (`s3`, `store`), serveur MCP, et la logique d'édition sans fenêtre : formulaires d'étapes (`stepform`), renommages en cascade (`rename`), portée des variables (`scope`). |
+| `crates/sb-app` | Services applicatifs partagés par l'app et le CLI `sb` : `analyze` (validation + génération + rustfmt), ouvrir/sauver, exporter, fichiers de l'infrastructure (`infra`), stockage des projets sur S3 (`s3`, `store`), les commandes `sb` (`cli`), l'édition par les agents (`agent`) et leurs markdowns (`kit`), et la logique d'édition sans fenêtre : formulaires d'étapes (`stepform`), renommages en cascade (`rename`), portée des variables (`scope`). |
 | `crates/sb-egui` | L'application (paquet `service-builder`, egui/eframe sur wgpu) au-dessus de `sb-app` : coque (`app.rs`, `header.rs`), pages (`pages/`), thème (`theme.rs`, `fonts.rs`, `icons.rs`). |
 
 ## Le modèle de projet
@@ -114,7 +114,7 @@ la validation et la génération.
   annulant les écritures déjà faites. Une étape `respond` y est refusée (`E_RESPOND_IN_LOOP`), elle répondrait
   une fois par élément ; la liste doit être typée (`E_FOREACH_LIST`). Génération : `for item in liste.clone() { .. }`.
 
-Syntaxe compacte (`sb_app::stepform`, CLI et MCP) : `add(input.qty, 1)`, `default(input.note, "-")`,
+Syntaxe compacte (`sb_app::stepform`) : `add(input.qty, 1)`, `default(input.note, "-")`,
 `template("Commande {input.id}")` ; conditions `a == 1 and not b is empty`, `x is present`, `x is absent`,
 `x in ["a", "b"]`, `contains(a, "x")`, avec parenthèses (`or` lie moins fort que `and`). Dans une opération, le Rust brut
 s'écrit `rust("code")`. Dans l'interface, tout se choisit (modes *Texte* et *Opération* de chaque valeur, éditeur de
@@ -210,7 +210,7 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   dans les réponses, listes comprises. Un texte qui n'en est pas est refusé (422 pour un corps, 400 pour une query string).
   Le contrat (`contracts/src/json.rs`, avec ses tests) porte ces conversions ; il n'existe que si un schéma JSON a un tel
   champ. Dans un `GET`, la query string les porte aussi (`?since=2026-11-14T00:00:00Z`).
-- **Nom JSON** : `jsonName` sur un champ d'un schéma API = clé de ce champ dans le JSON (camelCase d'un front, mot réservé `type`) ; le champ garde son nom partout ailleurs (étapes, SQL, protobuf). Généré en `#[serde(rename)]` (build.rs des contrats), repris par les contrôles de présence et par OpenAPI ; `E_JSON_NAME` / `E_DUPLICATE_JSON_NAME` à la validation. Pas encore d'édition dans sb-egui (JSON/MCP seulement, préservé à l'édition).
+- **Nom JSON** : `jsonName` sur un champ d'un schéma API = clé de ce champ dans le JSON (camelCase d'un front, mot réservé `type`) ; le champ garde son nom partout ailleurs (étapes, SQL, protobuf). Généré en `#[serde(rename)]` (build.rs des contrats), repris par les contrôles de présence et par OpenAPI ; `E_JSON_NAME` / `E_DUPLICATE_JSON_NAME` à la validation. Pas encore d'édition dans sb-egui (JSON/`sb patch` seulement, préservé à l'édition).
 - **Champs obligatoires** : un champ d'un schéma API qui n'est ni `optional` ni `lenient` (« déf. » dans l'éditeur) doit être
   envoyé : absent, la requête est refusée **avant toute étape** par `400 { "error": "champ : is required" }` qui le nomme
   (`company.name`, `lines[2].sku` pour un schéma imbriqué, vérifié élément par élément). Ce qui compte comme « absent » :
@@ -1356,7 +1356,7 @@ redessinée à partir de l'état (`fn page(app, ui)`), sans widgets à garder ni
 - **État et historique** (`app.rs`) : les pages lisent un instantané `app.project()` (un `Rc<Project>`, valable pendant
   qu'on modifie), et toute modification passe par `app.edit(|p| …)`, qui garde l'historique
   (annuler/rétablir, 100 niveaux), fige les numéros de champs et marque le projet comme modifié. Fermer ou ouvrir avec des
-  modifications demande quoi en faire. Le fichier est rechargé quand un autre programme (un client MCP) le modifie,
+  modifications demande quoi en faire. Le fichier est rechargé quand un autre programme (un agent avec `sb`) le modifie,
   sauf si des modifications locales sont en cours.
 - **Formulaires** (`form.rs`, `steps.rs`) : un formulaire modal générique. Ceux des étapes sont dérivés du JSON Schema du
   modèle (`sb_app::stepform`) : les ~35 types d'étapes sont couverts sans code propre, et un nouveau champ du modèle
@@ -1374,37 +1374,55 @@ redessinée à partir de l'état (`fn page(app, ui)`), sans widgets à garder ni
   logiciel suffit) et écrit une capture PNG par page : c'est ainsi que le rendu se vérifie. Le test `smoke` dessine
   toutes les pages des deux exemples avec chaque sélection.
 
-### Serveur MCP
+### CLI pour les agents
 
-`sb-app::mcp` implémente le protocole (JSON-RPC, un objet par ligne ; `initialize`, `ping`, `tools/list`,
-`tools/call`) sans dépendance : le protocole utile tient en quelques méthodes. Il est exposé par `sb mcp <fichier>` et
-par l'application elle-même (`service-builder mcp <fichier>`, traité dans `main.rs` avant d'ouvrir une fenêtre, ce qui
-évite de livrer un second binaire). Les outils travaillent sur le *fichier* : chaque appel le relit, chaque édition le
-réécrit. `patch_project` applique add / replace / remove (RFC 6902) sur le JSON, vérifie que le résultat est un projet,
-puis seulement l'enregistre, donc un échec à mi-chemin ne laisse rien. Après une édition, la réponse ne détaille que les diagnostics *nouveaux* et *résolus* (deux diagnostics sont les
-mêmes si code et message le sont : le chemin bouge quand on insère un élément avant), plus le total ; `validate` liste
-tout. Les opérations d'un même appel sont validées une seule fois : c'est le mode « lot ». Les chemins acceptent des
-sélecteurs `clé=valeur` dans les tableaux (`/services/name=Orders/rpcs/name=CreateOrder/steps/id=h2`), plus stables que
-des index qui glissent à chaque insertion ; `insert_before` et `insert_after` posent une valeur à côté d'un élément
-repéré ainsi, et `describe_project` liste, pour chaque service, les ids et types d'étapes de ses RPC, routes, consumers (avec leur champ de dédoublonnage) et tâches planifiées, ainsi que ses tables avec leur clé primaire, leurs contraintes `UNIQUE`, index et clés étrangères. `get_example_project` renvoie un projet **valide** qui montre chaque type d'étape et les fonctions qui les entourent (`sample::showcase`) : un test échoue si un type d'étape n'y figure pas, pour qu'un agent le voie toujours utilisé. Un sélecteur sans résultat dit ce qui existe, un sélecteur
-ambigu est refusé. `get_schema` sert le JSON Schema du projet, **dérivé des types** (`schemars`, les commentaires de doc
+Un agent pilote Service Builder par la CLI `sb`, pas par un serveur MCP : rien à configurer chez le client, pas de
+schémas d'outils chargés en permanence dans son contexte, et une seule interface à maintenir (celle de la CI).
+`sb-app::cli` porte les commandes (`COMMANDS` : nom, arguments, description, d'où sortent `sb help` et l'onglet
+**Agents**) ; `execute` rend ce qu'une commande répond (`Done` : stdout, stderr, code), ce qui la rend testable sans
+processus. Le binaire `sb` et l'application (`service-builder describe`, traité dans `main.rs` avant d'ouvrir une
+fenêtre quand le premier argument est une commande) appellent le même `cli::run` : l'AppImage seule suffit.
+Code de sortie : 0, 1 si le projet a des erreurs (`validate`), 2 si la commande a échoué.
+
+`sb-app::agent` est la logique sans fenêtre. Les commandes travaillent sur le *fichier* : chacune le relit, chaque
+édition le réécrit. Le fichier est celui de `-p` (ou `SB_PROJECT`), sinon le dernier projet chargé (`sb use`, ou celui
+ouvert dans l'application). `sb patch` applique add / replace / remove / move / copy (RFC 6902) sur le JSON, vérifie
+que le résultat est un projet, puis seulement l'enregistre, donc un échec à mi-chemin ne laisse rien. Une opération
+tient en une ligne (`sb patch replace <chemin> <valeur>`, la valeur étant du JSON, `@fichier`, `-` ou un texte), ou
+plusieurs viennent d'un fichier, de stdin ou d'un tableau JSON en argument. Après une édition, la réponse ne détaille
+que les diagnostics *nouveaux* et *résolus* (deux diagnostics sont les mêmes si code et message le sont : le chemin
+bouge quand on insère un élément avant), plus le total ; `sb validate` liste tout. Les opérations d'un même appel sont
+validées une seule fois : c'est le mode « lot ». Les chemins acceptent des sélecteurs `clé=valeur` dans les tableaux
+(`/services/name=Orders/rpcs/name=CreateOrder/steps/id=h2`), plus stables que des index qui glissent à chaque
+insertion ; `insert_before` et `insert_after` posent une valeur à côté d'un élément repéré ainsi. `sb get <chemin>`
+lit une partie du projet avec les mêmes chemins, pour ne pas payer le fichier entier. `sb describe` liste, une ligne
+par élément, les schémas, les topics et, pour chaque service, les ids et types d'étapes de ses RPC, routes, consumers
+(avec leur champ de dédoublonnage) et tâches planifiées, ainsi que ses tables avec leur clé primaire, leurs
+contraintes `UNIQUE`, index et clés étrangères. `sb sample showcase` renvoie un projet **valide** qui montre chaque
+type d'étape et les fonctions qui les entourent (`sample::showcase`) : un test échoue si un type d'étape n'y figure
+pas, pour qu'un agent le voie toujours utilisé. Un sélecteur sans résultat dit ce qui existe, un sélecteur ambigu est
+refusé. `sb schema` sert le JSON Schema du projet, **dérivé des types** (`schemars`, les commentaires de doc
 deviennent des descriptions) : il ne peut pas diverger du modèle, et un test valide le projet d'exemple contre ce
-schéma. Sans argument il liste les définitions ; avec `definition=Step` il renvoie celle-ci et ce qu'elle référence,
-pour ne pas payer le schéma entier. Un échec d'outil est un résultat `isError` que le
-modèle lit, pas une erreur de protocole. Stdout ne porte que le protocole.
+schéma. Sans argument il liste les définitions ; `sb schema Step` renvoie celle-ci et ce qu'elle référence.
 
-L'activation écrit l'entrée dans le `.mcp.json` du dossier du projet (la configuration par projet de Claude Code) en
-conservant le reste du fichier, et refuse d'écraser un fichier qui n'est pas du JSON. L'entrée vaut `Stale` quand elle
-démarre un autre programme que l'actuel (application déplacée ou réinstallée : un AppImage se lance depuis `$APPIMAGE`).
-Pour que les éditions du client apparaissent, l'UI compare la date de modification du fichier à celle qu'elle a lue ou
-écrite en dernier quand la fenêtre reprend le focus.
+**Le kit** (`sb-app::kit`, `crates/sb-app/kit/`). `sb kit` fournit les markdowns qui apprennent ces commandes à un
+agent, embarqués dans le binaire (`include_str!`) donc toujours à la version des commandes : des agents
+(`service-builder-architect`, `service-builder-reviewer`), des skills (`service-builder-cli`, `-patching`,
+`-modeling`), une règle et des commandes slash (`/sb-edit`, `/sb-review`, `/sb-export`). `sb kit install [dossier]`
+les écrit dans `<dossier>/.claude/` (écrit, mis à jour ou inchangé) ; `sb kit show <genre>[/<nom>]` les imprime pour
+les autres outils. Un test refuse un markdown qui cite une commande `sb` qui n'existe pas.
+
+Pour que les éditions d'un agent apparaissent, l'UI compare la date de modification du fichier à celle qu'elle a lue
+ou écrite en dernier quand la fenêtre reprend le focus.
 
 #### Rapports des agents
 
-`sb-app::feedback` tient, par projet, un fichier d'état dans `.service-builder/` (compteur d'appels, case d'activation,
-rapports en attente). `tools/call` appelle `tick` après chaque outil sauf `submit_report` ; au 50e appel le résultat
-reçoit un second bloc texte qui demande le rapport, et le compteur repart de zéro (un fichier d'état illisible ne gêne
-jamais l'appel : on ne le réécrit pas). `submit_report` valide (1 à 5 suggestions, longueurs bornées, 20 rapports en
+`sb-app::feedback` tient, par projet, un fichier d'état dans `.service-builder/` (compteur de commandes, case d'activation,
+rapports en attente ; `<projet>.feedback.json`, l'ancien `<projet>.mcp.json` étant relu une fois). Les commandes de
+lecture et d'édition d'un agent (`describe`, `get`, `patch`, `set`, `files`, `cat`) appellent `tick` ; toutes les
+`REPORT_EVERY` commandes, la demande de rapport part sur stderr à côté de la réponse, et le compteur repart de zéro (un
+fichier d'état illisible ne gêne jamais la commande : on ne le réécrit pas). `sb report` valide (1 à 5 suggestions,
+longueurs bornées, 20 rapports en
 attente au plus) et range le rapport. Pas de jeton GitHub ni d'envoi automatique, pour deux raisons : un rapport écrit
 par un agent peut contenir, malgré la consigne, un détail du projet, et une issue est publique. L'app construit donc
 une URL « new issue » pré-remplie (corps tronqué pour tenir dans la limite d'URL de GitHub) et l'ouvre dans le
@@ -1510,7 +1528,7 @@ bucket                                         cette machine
 - **L'identité** d'un projet est `<id>` : son nom en minuscules, chiffres et tirets, au moment où la machine l'a vu la
   première fois. Renommer le projet ne change pas son `<id>` (l'entrée de `state.json` retient le chemin du fichier) ;
   deux projets de même nom sont le même projet.
-- **La copie de travail** est ce que lisent et écrivent l'éditeur, le serveur MCP et `sb` ; le bucket garde l'historique.
+- **La copie de travail** est ce que lisent et écrivent l'éditeur et `sb` ; le bucket garde l'historique.
   Ouvrir un projet n'a pas besoin du réseau. Un fichier ouvert depuis ailleurs (Ctrl+O) garde son chemin ; un projet neuf
   ou la première sauvegarde d'un exemple en crée une dans `projects/`.
 - **Une version** est créée par `Remote::push` quand le sha256 du fichier diffère de celui de `meta.json` : un fichier
@@ -1525,7 +1543,7 @@ bucket                                         cette machine
   sauf `discard_local`.
 - **Le Garage est interne** (`garage.rs`) : pas de réglage, pas de variable, pas d'adresse à donner. Son binaire statique
   voyage dans l'AppImage (`$APPDIR/usr/bin/garage`, mis là par `scripts/fetch-garage.sh` et `appimage.sh` ; `SB_GARAGE_BIN`
-  le remplace pour le développement). `garage::ensure`, appelé par `Store::remote` (donc par l'application, le serveur MCP et
+  le remplace pour le développement). `garage::ensure`, appelé par `Store::remote` (donc par l'application et
   `sb`), le démarre s'il ne répond pas (processus à part, groupe de processus propre : il survit à la fenêtre) et le prépare
   une fois : layout du nœud, clé importée avec des identifiants tirés au hasard (`secrets.json`, 0600), bucket, droits.
   Chaque étape regarde avant d'agir, un verrou (`ensure.lock`) empêche deux processus d'en lancer deux, et un fichier `ready`
@@ -1542,11 +1560,11 @@ projet (`load_project`), `state.last` change et la fenêtre l'ouvre à son tour,
 enregistrées. L'onglet **Projets** (`pages/projects.rs`, sans réglage : il dit seulement si le stockage est prêt) montre les versions du projet ouvert (Restaurer), les derniers
 projets ouverts et ceux du bucket (Ouvrir).
 
-**Pour les agents** (`mcp.rs`). Le serveur peut démarrer **sans projet** (`service-builder mcp`) : il prend alors le dernier
-ouvert, ou attend. `search_projects` cherche dans le bucket et sur la machine (id, nom, dernière version, où), `load_project`
-choisit un projet par id, nom exact ou texte que lui seul contient (et une `version`), `list_versions` et `save_version`
-lisent et écrivent l'historique du projet courant. Les autres outils sont inchangés ; sans projet chargé ils répondent par
-une erreur qui dit quoi faire. La session (`Session`) porte le fichier courant, que `load_project` change.
+**Pour les agents** (`agent.rs`). Une commande sans `-p` travaille sur le dernier projet ouvert ; sans aucun, elle
+répond par une erreur qui dit quoi faire. `sb projects` cherche dans le bucket et sur la machine (id, nom, dernière
+version, où), `sb use` choisit un projet par id, nom exact ou texte que lui seul contient (et une `--version`) : il
+devient le projet courant, que la fenêtre affiche aussi. `sb versions` et `sb save` lisent et écrivent l'historique du
+projet courant.
 
 ### Un export porte son JSON
 

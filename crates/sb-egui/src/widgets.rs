@@ -427,7 +427,7 @@ pub fn check(ui: &mut Ui, current: bool, label: impl Into<WidgetText>) -> Option
     .then_some(v)
 }
 
-/// A switch (the toggles of the MCP page and of the options).
+/// A switch (the toggles of the Agents page and of the options).
 pub fn switch(ui: &mut Ui, on: bool) -> Response {
     let size = Vec2::new(34.0, 18.0);
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());

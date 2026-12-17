@@ -1,22 +1,13 @@
 //! Service Builder desktop app (egui).
 
 fn main() -> std::process::ExitCode {
-    // `service-builder mcp <project>` is the MCP server an AI client starts over stdio: no window.
+    // `service-builder describe`, `service-builder patch ...`: the `sb` commands, for an agent or a script. No window.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // Without a project it works on the one the app opened last, or waits for `load_project`.
-    if let Some((mode, rest)) = args.split_first()
-        && mode == "mcp"
-        && rest.len() <= 1
+    if args
+        .first()
+        .is_some_and(|word| sb_app::cli::is_command(word))
     {
-        let stdio = (std::io::stdin().lock(), std::io::stdout().lock());
-        let project = rest.first().map(std::path::Path::new);
-        return match sb_app::mcp::serve(project, stdio.0, stdio.1) {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e}");
-                std::process::ExitCode::from(2)
-            }
-        };
+        return sb_app::cli::run(&args);
     }
     // `service-builder <project>` opens that project at start.
     let open = match args.as_slice() {

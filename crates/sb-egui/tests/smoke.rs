@@ -10,7 +10,7 @@ const PAGES: [Page; 8] = [
     Page::Endpoint,
     Page::Mail,
     Page::Tables,
-    Page::Mcp,
+    Page::Agents,
     Page::Infra,
     Page::Projects,
     Page::Code,

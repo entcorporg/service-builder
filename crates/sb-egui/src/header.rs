@@ -13,7 +13,7 @@ use crate::widgets::{ghost, primary};
 pub const TABS: [(Page, &str, &str); 6] = [
     (Page::Architecture, "Architecture", "graph"),
     (Page::Tables, "Tables", "table"),
-    (Page::Mcp, "MCP", "plug"),
+    (Page::Agents, "Agents", "plug"),
     (Page::Infra, "Infra", "pods"),
     (Page::Projects, "Projets", "folder"),
     (Page::Code, "Code", "code"),

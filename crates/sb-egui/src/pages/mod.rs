@@ -1,5 +1,6 @@
 //! The pages of the window and their parts. Each file ports the GTK file of the same name (`sb-gtk/src/uis/`).
 
+pub mod agents;
 pub mod assignments;
 pub mod canvas;
 pub mod codeview;
@@ -12,7 +13,6 @@ pub mod infra;
 pub mod inspector;
 pub mod mail;
 pub mod mailcanvas;
-pub mod mcp;
 pub mod palette;
 pub mod projects;
 pub mod schemas;

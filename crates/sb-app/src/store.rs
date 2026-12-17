@@ -7,7 +7,7 @@
 //! <id>/versions/000001.json …              projects/<id>.sb.json   the working copy of a project made in the app
 //! ```
 //!
-//! The working copy is what the editor, the MCP server and the `sb` commands read and write; the bucket is where it
+//! The working copy is what the editor and the `sb` commands read and write; the bucket is where it
 //! is kept and where its history lives. A project is identified by `<id>`: the name it had when it was first seen
 //! (renaming it later does not change it). Nothing here needs the network to open a project: the bucket is only
 //! reached to keep a version, to list the projects and to fetch one that is not on this machine.
@@ -129,7 +129,7 @@ pub struct Recent {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct State {
-    /// The id of the project open in the app: the next start opens it again, and an MCP server started without a
+    /// The id of the project open in the app: the next start opens it again, and an `sb` command given no
     /// project works on it.
     #[serde(default)]
     pub last: Option<String>,
@@ -615,7 +615,7 @@ impl Store {
                 .is_none_or(|r| r.synced_sha.as_deref() != Some(&local_sha));
             if unsynced && local_sha != sha {
                 return Err(format!(
-                    "the copy of {id} on this machine ({}) has changes that are not stored: save_version first, or load again with discard_local",
+                    "the copy of {id} on this machine ({}) has changes that are not stored: `sb save` first, or `sb use` it again with --discard-local",
                     path.display()
                 ));
             }
