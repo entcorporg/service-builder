@@ -48,7 +48,11 @@ impl TypeRef {
             && !self.optional
             && !matches!(
                 self.ty,
-                FieldType::Bytes | FieldType::Timestamp | FieldType::Message { .. }
+                FieldType::Bytes
+                    | FieldType::Timestamp
+                    | FieldType::Message { .. }
+                    | FieldType::Json
+                    | FieldType::Map { .. }
             )
     }
 
@@ -79,6 +83,10 @@ impl fmt::Display for TypeRef {
             FieldType::Timestamp => f.write_str("timestamp"),
             FieldType::Uuid => f.write_str("uuid"),
             FieldType::Message { name } => f.write_str(name),
+            FieldType::Json => f.write_str("json"),
+            FieldType::Map { value } => {
+                write!(f, "map of {}", TypeRef::scalar((**value).clone()))
+            }
         }
     }
 }
@@ -257,7 +265,13 @@ pub fn coerce_literal(value: &Value, to: &TypeRef) -> Result<Literal, String> {
         (FieldType::Float | FieldType::Double, Value::Number(n)) => {
             n.as_f64().map(Literal::Float).ok_or_else(mismatch)
         }
-        (FieldType::Bytes | FieldType::Timestamp | FieldType::Message { .. }, _) => Err(format!(
+        (FieldType::Message { .. }, _) => Err(format!(
+            "a literal cannot fill a {to}; build it with an `object`"
+        )),
+        (FieldType::Json | FieldType::Map { .. }, _) => Err(format!(
+            "a literal cannot fill a {to}; read it from a variable"
+        )),
+        (FieldType::Bytes | FieldType::Timestamp, _) => Err(format!(
             "a literal cannot fill a {to}; use a Rust expression"
         )),
         _ => Err(mismatch()),
@@ -332,7 +346,7 @@ pub fn is_time_zone(name: &str) -> bool {
 
 impl Func {
     /// Every operation, in the order the editors list them.
-    pub const ALL: [Func; 41] = [
+    pub const ALL: [Func; 42] = [
         Func::Concat,
         Func::Lower,
         Func::Upper,
@@ -374,6 +388,7 @@ impl Func {
         Func::AddMonths,
         Func::ParseLocal,
         Func::ListLength,
+        Func::PageCount,
     ];
 
     /// The name used in JSON and in the compact syntax (`startsWith`).
@@ -456,6 +471,12 @@ pub fn expr_type(
             Ok(Some(TypeRef::scalar(FieldType::String)))
         }
         Expr::Call { func, args } => call_type(project, scope, *func, args, hint),
+        Expr::Object { schema, .. } => {
+            if project.message(schema).is_none() {
+                return Err(format!("unknown message `{schema}`"));
+            }
+            Ok(Some(TypeRef::message(schema.clone())))
+        }
     }
 }
 
@@ -632,6 +653,12 @@ fn call_type(
             {
                 return Err(format!("`listLength` needs a list, found a {t}"));
             }
+            result(FieldType::Int64)
+        }
+        PageCount => {
+            let int = TypeRef::scalar(FieldType::Int64);
+            check(0, &int)?;
+            check(1, &int)?;
             result(FieldType::Int64)
         }
     }

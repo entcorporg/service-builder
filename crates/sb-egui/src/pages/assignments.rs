@@ -79,6 +79,8 @@ fn fits(have: &str, want: &str) -> bool {
 const MODES: [&str; 6] = ["—", "Champ", "Valeur", "Texte", "Opération", "Rust"];
 /// One more source, for a timestamp column of an SQL step only: the clock of the database (`now()`).
 const CLOCK: &str = "Maintenant";
+/// One more source, for a field that holds a schema: an object built field by field.
+const OBJECT: &str = "Objet";
 
 fn mode_of(e: &Option<Expr>) -> &'static str {
     match e {
@@ -89,6 +91,7 @@ fn mode_of(e: &Option<Expr>) -> &'static str {
         Some(Expr::Template { .. }) => MODES[3],
         Some(Expr::Call { .. }) => MODES[4],
         Some(Expr::Now) => CLOCK,
+        Some(Expr::Object { .. }) => OBJECT,
     }
 }
 
@@ -179,10 +182,20 @@ fn expr_editor_with(
     };
     // A clock already chosen stays in the list, even where it is refused: the user sees what is there.
     let clock = clock || matches!(current, Some(Expr::Now));
+    // The schema an object can be built for here, or the one already built.
+    let object_schema: Option<String> = match (&current, target) {
+        (Some(Expr::Object { schema, .. }), _) => Some(schema.clone()),
+        (_, Some(t)) if !t.repeated => match &t.ty {
+            FieldType::Message { name } => Some(name.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
     let modes: Vec<String> = MODES
         .iter()
         .filter(|m| allow_unset || **m != "—")
         .chain(clock.then_some(&CLOCK))
+        .chain(object_schema.is_some().then_some(&OBJECT))
         .map(|s| (*s).to_string())
         .collect();
     let first_path = options.first().map(|v| v.path.clone()).unwrap_or_default();
@@ -233,6 +246,10 @@ fn expr_editor_with(
                     },
                 }),
                 CLOCK => Some(Expr::Now),
+                OBJECT => object_schema.clone().map(|schema| Expr::Object {
+                    schema,
+                    fields: vec![],
+                }),
                 _ => None,
             });
         }
@@ -279,6 +296,14 @@ fn expr_editor_with(
             }
             Some(Expr::Now) => {
                 ui.label(RichText::new("l’heure de la base (now())").color(MUTED));
+            }
+            Some(Expr::Object { schema, fields }) => {
+                // One editor per field of the schema, under the picker: the same editor, recursively.
+                ui.vertical(|ui| {
+                    if let Some(e) = object_editor(_app, ui, id, schema, fields, vars) {
+                        out = Some(Some(e));
+                    }
+                });
             }
             Some(Expr::Template { template }) => {
                 if let Some(v) = commit_entry(
@@ -350,6 +375,7 @@ fn func_label(f: Func) -> &'static str {
         Func::AddMonths => "Ajouter des mois (même heure sur l’horloge)",
         Func::ParseLocal => "Lire une date et heure locales (secondes)",
         Func::ListLength => "Nombre d’éléments d’une liste",
+        Func::PageCount => "Nombre de pages (total, taille de page)",
     }
 }
 
@@ -424,6 +450,10 @@ fn arg_spec(f: Func, i: usize) -> (String, Option<Field>) {
             "Liste".into(),
             list(FieldType::Message { name: "*".into() }),
         ),
+        Func::PageCount => (
+            ["Nombre total de lignes", "Taille de page"][i.min(1)].into(),
+            Some(Field::new("", FieldType::Int64)),
+        ),
     }
 }
 
@@ -496,6 +526,60 @@ fn call_editor(
             value: Value::String(String::new()),
         });
         out = Some(Expr::Call { func, args: list });
+    }
+    out
+}
+
+/// An object of `schema`: each of its fields takes a value, or is left to its default (`—`).
+fn object_editor(
+    app: &mut App,
+    ui: &mut Ui,
+    id: egui::Id,
+    schema: &str,
+    fields: &[Assignment],
+    vars: &[Var],
+) -> Option<Expr> {
+    let project = app.project();
+    let Some(msg) = project.message(schema) else {
+        ui.label(RichText::new(format!("schéma {schema} inconnu")).color(MUTED));
+        return None;
+    };
+    let mut out: Option<Expr> = None;
+    for f in &msg.fields {
+        ui.label(
+            RichText::new(format!("{} · {}", f.name, type_label(f)))
+                .size(11.0)
+                .color(FAINT),
+        );
+        let current = fields.iter().find(|a| a.field == f.name).map(|a| &a.value);
+        if let Some(change) = expr_editor_with(
+            app,
+            ui,
+            id.with(("field", &f.name)),
+            Some(f),
+            true,
+            current,
+            vars,
+            false,
+        ) {
+            let mut list: Vec<Assignment> = fields
+                .iter()
+                .filter(|a| a.field != f.name)
+                .cloned()
+                .collect();
+            if let Some(value) = change {
+                list.push(Assignment {
+                    field: f.name.clone(),
+                    value,
+                });
+            }
+            // In the order of the schema, whatever the order they were set in.
+            list.sort_by_key(|a| msg.fields.iter().position(|x| x.name == a.field));
+            out = Some(Expr::Object {
+                schema: schema.to_string(),
+                fields: list,
+            });
+        }
     }
     out
 }

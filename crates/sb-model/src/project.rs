@@ -318,6 +318,15 @@ pub enum FieldType {
     Message {
         name: String,
     },
+    /// Free JSON: a value whose shape the schema does not know (an object, a list, a number, `null`). It is kept as the
+    /// JSON text everywhere (a `jsonb` column, a `string` in protobuf) and written as it is in the JSON of an API schema.
+    Json,
+    /// A dictionary with text keys (`{ "draft": 3, "confirmed": 7 }`): the values are all of one plain type
+    /// (string, uuid, bool, int32, int64, float or double). Never optional nor repeated: an empty one says there is nothing.
+    #[serde(rename_all = "camelCase")]
+    Map {
+        value: Box<FieldType>,
+    },
 }
 
 impl FieldType {
@@ -325,12 +334,37 @@ impl FieldType {
         matches!(self, FieldType::Message { .. })
     }
 
+    /// A dictionary of `value`.
+    pub fn map_of(value: FieldType) -> Self {
+        FieldType::Map {
+            value: Box::new(value),
+        }
+    }
+
+    /// A type a dictionary can hold, a list read from a `jsonb` column can be made of.
+    pub fn is_plain(&self) -> bool {
+        matches!(
+            self,
+            FieldType::String
+                | FieldType::Uuid
+                | FieldType::Bool
+                | FieldType::Int32
+                | FieldType::Int64
+                | FieldType::Float
+                | FieldType::Double
+        )
+    }
+
     /// Whether a value of type `from` can fill a `to`: the same type, or `uuid` and `string`, which are both text.
     pub fn assignable_from(&self, from: &FieldType) -> bool {
         self == from
             || matches!(
                 (self, from),
-                (FieldType::Uuid, FieldType::String) | (FieldType::String, FieldType::Uuid)
+                (FieldType::Uuid, FieldType::String)
+                    | (FieldType::String, FieldType::Uuid)
+                    // Free JSON is its text: a `jsonb` column is read and written as one.
+                    | (FieldType::Json, FieldType::String)
+                    | (FieldType::String, FieldType::Json)
             )
     }
 }
@@ -1331,6 +1365,9 @@ impl Service {
 }
 
 /// One block of a handler, the equivalent of an Elementor widget.
+// (The SQL step holds much more than the others. Steps live in lists that are walked, not copied in bulk: boxing it
+// would only add an indirection to every match.)
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Step {
@@ -1365,6 +1402,16 @@ pub enum Step {
     Assign {
         id: String,
         name: String,
+        value: Expr,
+    },
+    /// Add an element at the end of a list declared by a `let` step with `repeated` and `mutable`, wherever the step sits
+    /// below it: in a `forEach`, this builds a list out of another one.
+    #[serde(rename_all = "camelCase")]
+    Append {
+        id: String,
+        /// The list variable.
+        list: String,
+        /// The element: a value of the type of the list (an `object` for a list of a schema).
         value: Expr,
     },
     /// Publish an event on a topic.
@@ -1723,6 +1770,30 @@ pub enum Step {
         /// with the other `values` instead of failing; with nothing else to set, it is left as it is.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         conflict: Vec<String>,
+        /// Select converted `into` a schema: fields computed by the database from the columns of the row
+        /// (`available = quantity - reserved`, a boolean, a value picked after thresholds). The field may be nested
+        /// (`stock.available`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        computed: Vec<SqlComputed>,
+        /// Select converted `into` a schema: for each row, a number computed over the rows of another table that point to
+        /// it (how many lines, the sum of their amounts), in the same query.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        aggregates: Vec<SqlAggregate>,
+        /// Select converted `into` a schema: for each row, the list of the rows of another table that point to it, read in
+        /// one query for the whole page (never one per row). Each fills a repeated field of the schema.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        children: Vec<SqlChild>,
+        /// Aggregate: the keys the rows are grouped by (`GROUP BY`): one result row per distinct value. Without any, the
+        /// whole selection gives one row.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        group_by: Vec<SqlComputed>,
+        /// Aggregate: what is computed over each group (`count`, `sum`, `min`, `max`, `avg`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        measures: Vec<SqlMeasure>,
+        /// Aggregate with one key and one measure: bind a dictionary (`{ "draft": 3, "confirmed": 7 }`, a `map` of the
+        /// measure's type) instead of a list of rows.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dictionary: bool,
     },
     /// Hashes a password with argon2id, off the async runtime (it is slow on purpose). The PHC string
     /// (`$argon2id$...`) is what gets stored.
@@ -2447,6 +2518,218 @@ pub enum SqlOp {
     // The number of rows that match (an int64 in `bind`), joins and conditions as in a select. No row is read.
     // (A plain comment: a doc comment would turn the schema of the whole enum into a `oneOf` the forms cannot read.)
     Count,
+    // Numbers computed over the rows that match (`measures`: count, sum, min, max, avg), as one row, or as one row per
+    // group (`groupBy`). Joins and conditions as in a select. Converted `into` a schema, or bound as a dictionary.
+    Aggregate,
+}
+
+/// A value the database computes from the columns of a query: arithmetic, comparisons, a choice between cases. Typed by
+/// the editor like everything else (a number is not compared with a text), and never raw SQL.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SqlExpr {
+    /// A column of the table, or `table.column` for a joined one.
+    Column {
+        column: String,
+    },
+    /// A value of the flow (a path, a literal, an operation), or `now` for the database clock.
+    Value {
+        value: Expr,
+    },
+    /// `left <op> right` on two numbers. A whole division truncates; a division by zero fails the request.
+    Arith {
+        op: SqlArith,
+        left: Box<SqlExpr>,
+        right: Box<SqlExpr>,
+    },
+    /// `left <op> right`: a boolean. Both sides are of one kind (numbers, texts, timestamps, booleans).
+    Compare {
+        op: CmpOp,
+        left: Box<SqlExpr>,
+        right: Box<SqlExpr>,
+    },
+    /// Every one holds.
+    And {
+        all: Vec<SqlExpr>,
+    },
+    /// At least one holds.
+    Or {
+        any: Vec<SqlExpr>,
+    },
+    Not {
+        expr: Box<SqlExpr>,
+    },
+    /// Whether the value is null.
+    IsNull {
+        expr: Box<SqlExpr>,
+    },
+    /// The value of the first case whose condition holds, `otherwise` when none does (`CASE WHEN ... THEN ... ELSE ... END`).
+    Case {
+        cases: Vec<SqlCase>,
+        otherwise: Box<SqlExpr>,
+    },
+    /// The first value that is not null.
+    Coalesce {
+        args: Vec<SqlExpr>,
+    },
+    /// The day, week (its Monday) or month (its first day) a timestamp falls in, as a date (`2026-11-14`), seen from a
+    /// time zone of the IANA database (`Europe/Paris`): the key of a `groupBy` per day.
+    #[serde(rename_all = "camelCase")]
+    Bucket {
+        expr: Box<SqlExpr>,
+        unit: SqlBucket,
+        time_zone: String,
+    },
+}
+
+/// One case of [`SqlExpr::Case`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SqlCase {
+    /// A boolean.
+    pub when: SqlExpr,
+    pub then: SqlExpr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SqlArith {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl SqlArith {
+    pub fn sql(self) -> &'static str {
+        match self {
+            SqlArith::Add => "+",
+            SqlArith::Sub => "-",
+            SqlArith::Mul => "*",
+            SqlArith::Div => "/",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SqlBucket {
+    Day,
+    Week,
+    Month,
+}
+
+impl SqlBucket {
+    pub fn sql(self) -> &'static str {
+        match self {
+            SqlBucket::Day => "day",
+            SqlBucket::Week => "week",
+            SqlBucket::Month => "month",
+        }
+    }
+}
+
+/// A field of the row that the database computes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SqlComputed {
+    /// The field of the schema it fills; nested with dots (`stock.available`).
+    pub field: String,
+    pub expr: SqlExpr,
+}
+
+// What an aggregate computes. `count` counts the rows; `sum` adds a number (0 when there is no row: an int64 for whole
+// numbers, a double otherwise); `min` and `max` keep the type of the value and `avg` is a double, all three null when
+// there is no row (an optional field).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SqlAggFunc {
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+impl SqlAggFunc {
+    pub fn sql(self) -> &'static str {
+        match self {
+            SqlAggFunc::Count => "count",
+            SqlAggFunc::Sum => "sum",
+            SqlAggFunc::Min => "min",
+            SqlAggFunc::Max => "max",
+            SqlAggFunc::Avg => "avg",
+        }
+    }
+}
+
+/// A number computed over the rows of an `aggregate` step (or over each group of them).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SqlMeasure {
+    /// The field of the schema it fills.
+    pub field: String,
+    pub func: SqlAggFunc,
+    /// What is summed, compared or averaged: required for everything but `count`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<SqlExpr>,
+    /// Only the rows for which this boolean holds are taken (`count(*) FILTER (WHERE ...)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<SqlExpr>,
+}
+
+/// For each row of a select, a number computed over the rows of another table of the service that point to it: how many
+/// lines an order has, how many are received, the sum of their amounts. One query, whatever the number of rows. The rule
+/// of the table (tenant, soft delete) applies to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlAggregate {
+    /// The field of the schema it fills; nested with dots (`totals.line_count`).
+    pub field: String,
+    pub func: SqlAggFunc,
+    /// The table whose rows are counted: one that is not already in the query.
+    pub table: String,
+    /// How its rows point to the row: `column` is a column of the query, `refColumn` one of `table`.
+    pub on: Vec<SqlJoinOn>,
+    /// What is summed, compared or averaged, over the columns of `table`: required for everything but `count`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<SqlExpr>,
+    /// Conditions on the columns of `table`, all together.
+    #[serde(default, rename = "where", skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<SqlCondition>,
+    /// Only the rows of `table` for which this boolean holds (`received_qty >= ordered_qty`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<SqlExpr>,
+}
+
+/// For each row of a select, the rows of another table of the service that point to it, as a list in a repeated field of
+/// the schema. The rows of the whole page are read in one query (`WHERE key = ANY(...)`), then handed to their row. A
+/// child reads like a select: columns, joins, nested fields, computed fields, aggregates and children of its own. The
+/// rule of each table (tenant, soft delete) applies.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlChild {
+    /// The repeated field of the schema it fills; its type is the schema the child rows are converted into.
+    pub field: String,
+    pub table: String,
+    /// How the rows point to their parent, one pair: `column` is a column of the parent query, `refColumn` one of `table`.
+    pub on: Vec<SqlJoinOn>,
+    pub columns: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub column_as: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joins: Vec<SqlJoin>,
+    #[serde(default, rename = "where", skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<SqlCondition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_by: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub descending: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub then_by: Vec<SqlSort>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub computed: Vec<SqlComputed>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aggregates: Vec<SqlAggregate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<SqlChild>,
 }
 
 /// `column <op> value`.
@@ -2734,6 +3017,7 @@ impl Step {
             Step::Log { id, .. }
             | Step::Let { id, .. }
             | Step::Assign { id, .. }
+            | Step::Append { id, .. }
             | Step::Publish { id, .. }
             | Step::PublishLive { id, .. }
             | Step::LiveGrants { id, .. }
@@ -3004,6 +3288,13 @@ pub enum Expr {
         func: Func,
         args: Vec<Expr>,
     },
+    /// A value of a schema, built field by field: `{ number, size, total_items }`. The fields left out take their default
+    /// value. For a `let` of a schema, a field of a `respond`, an element to `append`, or a field of another object.
+    Object {
+        schema: String,
+        #[serde(default)]
+        fields: Vec<Assignment>,
+    },
 }
 
 /// The typed operations of [`Expr::Call`]. The number of arguments and their types are fixed per operation (the
@@ -3110,6 +3401,9 @@ pub enum Func {
     /// `2026-03-29 10:00` (a date alone is its midnight), read in the zone; absent when the text is not one. A time that does not
     /// exist (the hour skipped when the clocks go forward) is moved forward by the gap, one that happens twice is the first.
     ParseLocal,
+    /// `pageCount(total, size)`: how many pages of `size` rows `total` rows make (int64, rounded up; 0 when `size` is
+    /// not positive).
+    PageCount,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

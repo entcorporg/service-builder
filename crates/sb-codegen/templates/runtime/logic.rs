@@ -25,6 +25,15 @@ pub fn int<T: TryFrom<i64>>(value: i64) -> Result<T> {
     T::try_from(value).map_err(|_| anyhow!("{value} does not fit the target integer type"))
 }
 
+/// How many pages of `size` rows `total` rows make: rounded up, and 0 when there is no row or `size` is not positive.
+pub fn page_count(total: i64, size: i64) -> i64 {
+    if total <= 0 || size <= 0 {
+        0
+    } else {
+        (total - 1) / size + 1
+    }
+}
+
 pub fn new_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -45,6 +54,17 @@ mod tests {
         assert!(checked(i64::checked_div(1, 0), "div").is_err());
         assert!(checked(i64::checked_rem(1, 0), "rem").is_err());
         assert!(checked(i64::checked_div(i64::MIN, -1), "div").is_err());
+    }
+
+    #[test]
+    fn pages_are_counted_rounded_up() {
+        assert_eq!(page_count(0, 50), 0);
+        assert_eq!(page_count(1, 50), 1);
+        assert_eq!(page_count(50, 50), 1);
+        assert_eq!(page_count(51, 50), 2);
+        assert_eq!(page_count(132, 50), 3);
+        assert_eq!(page_count(10, 0), 0);
+        assert_eq!(page_count(i64::MAX, 1), i64::MAX);
     }
 
     #[test]

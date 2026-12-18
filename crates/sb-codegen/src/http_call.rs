@@ -91,6 +91,11 @@ fn fields_code(
                     "`now()` only exists in an SQL step".into(),
                 ));
             }
+            sb_model::Expr::Object { .. } => {
+                return Err(CodegenError::Internal(
+                    "a request carries plain values, not an object".into(),
+                ));
+            }
         }
     }
     Ok(())

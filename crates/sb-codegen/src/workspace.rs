@@ -39,6 +39,7 @@ const RUNTIME_PASSWORD: &str = include_str!("../templates/runtime/password.rs");
 const RUNTIME_USAGE: &str = include_str!("../templates/runtime/usage.rs");
 const RUNTIME_RATE_LIMIT: &str = include_str!("../templates/runtime/rate_limit.rs");
 const CONTRACTS_JSON: &str = include_str!("../templates/contracts/json.rs");
+const CONTRACTS_JSON_RAW: &str = include_str!("../templates/contracts/json_raw.rs");
 const RUNTIME_GRAPHQL: &str = include_str!("../templates/runtime/graphql.rs");
 const RUNTIME_GRAPHQL_GATEWAY: &str = include_str!("../templates/runtime/graphql_gateway.rs");
 const RUNTIME_CARGO: &str = include_str!("../templates/runtime/Cargo.toml");
@@ -107,6 +108,12 @@ pub fn files(project: &Project) -> Vec<GeneratedFile> {
     }
     if json_adapters(project) {
         files.push(GeneratedFile::new("contracts/src/json.rs", CONTRACTS_JSON));
+    }
+    if json_raw(project) {
+        files.push(GeneratedFile::new(
+            "contracts/src/json_raw.rs",
+            CONTRACTS_JSON_RAW,
+        ));
     }
     files
 }
@@ -189,14 +196,33 @@ fn json_adapters(project: &Project) -> bool {
     })
 }
 
+/// Whether a JSON message has a free JSON field, written as the value itself (`contracts::json_raw`).
+fn json_raw(project: &Project) -> bool {
+    json_messages(project)
+        .iter()
+        .any(|m| m.fields.iter().any(|f| f.ty == FieldType::Json))
+}
+
+/// Whether a schema has a dictionary: they are kept sorted by key, so that what is written is stable.
+fn has_maps(project: &Project) -> bool {
+    project.messages.iter().any(|m| {
+        m.fields
+            .iter()
+            .any(|f| matches!(f.ty, FieldType::Map { .. }))
+    })
+}
+
 /// The `serde(with)` module that gives a field its JSON form, if the protobuf type has none of its own.
 fn json_adapter(f: &sb_model::Field) -> Option<&'static str> {
     match (&f.ty, f.repeated, f.optional) {
-        (FieldType::Bytes, true, _) => Some("bytes_list"),
-        (FieldType::Bytes, false, true) => Some("bytes_opt"),
-        (FieldType::Bytes, false, false) => Some("bytes"),
-        (FieldType::Timestamp, true, _) => Some("timestamp_list"),
-        (FieldType::Timestamp, false, _) => Some("timestamp"),
+        (FieldType::Json, true, _) => Some("json_raw::value_list"),
+        (FieldType::Json, false, true) => Some("json_raw::value_opt"),
+        (FieldType::Json, false, false) => Some("json_raw::value"),
+        (FieldType::Bytes, true, _) => Some("json::bytes_list"),
+        (FieldType::Bytes, false, true) => Some("json::bytes_opt"),
+        (FieldType::Bytes, false, false) => Some("json::bytes"),
+        (FieldType::Timestamp, true, _) => Some("json::timestamp_list"),
+        (FieldType::Timestamp, false, _) => Some("json::timestamp"),
         _ => None,
     }
 }
@@ -212,6 +238,12 @@ fn contracts_cargo(project: &Project) -> String {
         cargo = cargo.replace(
             "[build-dependencies]",
             "[dev-dependencies]\nserde_json.workspace = true\n\n[build-dependencies]",
+        );
+    }
+    if json_raw(project) {
+        cargo = cargo.replace(
+            "serde.workspace = true\n",
+            "serde.workspace = true\nserde_json.workspace = true\n",
         );
     }
     cargo
@@ -335,10 +367,20 @@ fn contracts_build(project: &Project, proto_name: &str) -> String {
     ));
     // The API schemas travel as JSON, and so do the events a mail service renders its mails from.
     let api = json_messages(project);
-    if api.is_empty() {
-        c.line("tonic_prost_build::configure().compile_fds(descriptors)?;");
+    // A dictionary is a sorted map: its JSON does not change from one answer to the next.
+    let maps = if has_maps(project) {
+        ".btree_map(\".\")"
     } else {
-        c.line("let mut builder = tonic_prost_build::configure();");
+        ""
+    };
+    if api.is_empty() {
+        c.line(format!(
+            "tonic_prost_build::configure(){maps}.compile_fds(descriptors)?;"
+        ));
+    } else {
+        c.line(format!(
+            "let mut builder = tonic_prost_build::configure(){maps};"
+        ));
         c.line("// Missing JSON fields take their default, like protobuf fields do.");
         let names: Vec<String> = api.iter().map(|m| format!("{:?}", m.name)).collect();
         c.open(format!("for message in [{}]", names.join(", ")));
@@ -358,7 +400,7 @@ fn contracts_build(project: &Project, proto_name: &str) -> String {
                 }
                 if let Some(adapter) = json_adapter(f) {
                     c.line(format!(
-                        "builder = builder.field_attribute(\".{package}.{}.{}\", \"#[serde(with = \\\"crate::json::{adapter}\\\")]\");",
+                        "builder = builder.field_attribute(\".{package}.{}.{}\", \"#[serde(with = \\\"crate::{adapter}\\\")]\");",
                         m.name, f.name
                     ));
                 }
@@ -379,6 +421,11 @@ fn contracts_lib(project: &Project) -> String {
     c.blank();
     if json_adapters(project) {
         c.line("pub mod json;");
+    }
+    if json_raw(project) {
+        c.line("pub mod json_raw;");
+    }
+    if json_adapters(project) || json_raw(project) {
         c.blank();
     }
     c.open("pub mod pb");

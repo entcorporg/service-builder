@@ -37,6 +37,101 @@ fn rewrite(steps: &mut Vec<Step>, mut f: impl FnMut(&mut serde_json::Map<String,
     }
 }
 
+/// Runs `f` on an SQL step and on every list of children under it: they read alike (a table, joins, columns, conditions).
+fn each_read(
+    o: &mut serde_json::Map<String, Value>,
+    f: &mut impl FnMut(&mut serde_json::Map<String, Value>),
+) {
+    f(o);
+    for child in o
+        .get_mut("children")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        each_read(child, f);
+    }
+}
+
+/// Runs `f` on the name of every column the SQL expressions under `v` read (`{ "kind": "column", "column": ... }`).
+fn each_sql_column(v: &mut Value, f: &mut impl FnMut(&mut Value)) {
+    each_object(v, &mut |o| {
+        if o.get("kind").and_then(Value::as_str) == Some("column")
+            && let Some(c) = o.get_mut("column")
+        {
+            f(c);
+        }
+    });
+}
+
+/// Runs `f` on the column of every condition of a `where`, alternatives (`or`) included.
+fn each_condition_column(v: &mut Value, f: &mut impl FnMut(&mut Value)) {
+    for cond in v.as_array_mut().into_iter().flatten() {
+        if let Some(c) = cond.get_mut("column") {
+            f(c);
+        }
+        if let Some(or) = cond.get_mut("or") {
+            each_condition_column(or, f);
+        }
+    }
+}
+
+/// What a read names beyond its columns, joins and conditions: the columns of its computed fields, groups and measures,
+/// and what ties its aggregates and its children to it. `in_query` fixes a column name of the read itself; `in_table`
+/// gives the fixer of the names inside an aggregate over `table`, and renames a `refColumn` of that table.
+fn requalify_shape(
+    o: &mut serde_json::Map<String, Value>,
+    in_query: &mut impl FnMut(&mut Value),
+    in_table: &mut impl FnMut(&str, &mut Value, bool),
+) {
+    for key in ["computed", "groupBy", "measures"] {
+        if let Some(v) = o.get_mut(key) {
+            each_sql_column(v, in_query);
+        }
+    }
+    for agg in o
+        .get_mut("aggregates")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let table = agg["table"].as_str().unwrap_or_default().to_string();
+        for on in agg["on"].as_array_mut().into_iter().flatten() {
+            if let Some(c) = on.get_mut("column") {
+                in_query(c);
+            }
+            if let Some(c) = on.get_mut("refColumn") {
+                in_table(&table, c, true);
+            }
+        }
+        if let Some(w) = agg.get_mut("where") {
+            each_condition_column(w, &mut |c| in_table(&table, c, false));
+        }
+        for key in ["expr", "filter"] {
+            if let Some(v) = agg.get_mut(key) {
+                each_sql_column(v, &mut |c| in_table(&table, c, false));
+            }
+        }
+    }
+    for child in o
+        .get_mut("children")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let table = child["table"].as_str().unwrap_or_default().to_string();
+        for on in child["on"].as_array_mut().into_iter().flatten() {
+            if let Some(c) = on.get_mut("column") {
+                in_query(c);
+            }
+            if let Some(c) = on.get_mut("refColumn") {
+                in_table(&table, c, true);
+            }
+        }
+    }
+}
+
 fn kind(o: &serde_json::Map<String, Value>) -> &str {
     o.get("type").and_then(Value::as_str).unwrap_or_default()
 }
@@ -105,6 +200,10 @@ pub fn message(p: &mut Project, from: &str, to: &str) {
             // A type written as `{ "kind": "message", "name": ... }`, in a `let` for instance.
             if o.get("kind").and_then(Value::as_str) == Some("message") {
                 set_if(o, "name", from, to);
+            }
+            // An object built field by field names its schema.
+            if o.get("kind").and_then(Value::as_str) == Some("object") {
+                set_if(o, "schema", from, to);
             }
         });
     }
@@ -212,8 +311,10 @@ pub fn table(p: &mut Project, service: &str, from: &str, to: &str) {
     for steps in handlers(p, |n| n == service) {
         rewrite(steps, |o| {
             if kind(o) == "sql" {
-                set_if(o, "table", from, to);
-                requalify(o, from, to);
+                each_read(o, &mut |read| {
+                    set_if(read, "table", from, to);
+                    requalify(read, from, to);
+                });
             }
         });
     }
@@ -257,16 +358,32 @@ fn requalify(o: &mut serde_json::Map<String, Value>, from: &str, to: &str) {
     if let Some(c) = o.get_mut("orderBy") {
         fix(c);
     }
-    for key in ["thenBy", "where"] {
-        for k in o
-            .get_mut(key)
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
-        {
-            fix_key(k, "column");
-        }
+    for k in o
+        .get_mut("thenBy")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        fix_key(k, "column");
     }
+    if let Some(w) = o.get_mut("where") {
+        each_condition_column(w, &mut |c| fix(c));
+    }
+    // The aggregates over the renamed table, and every column written `table.column` in an expression.
+    for agg in o
+        .get_mut("aggregates")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        set_if(agg, "table", from, to);
+    }
+    requalify_shape(o, &mut |c| fix(c), &mut |_, c, is_ref| {
+        if !is_ref {
+            fix(c);
+        }
+    });
 }
 
 /// The keys of `columnAs` name columns: they follow the rename. The names they give are the author's, they stay.
@@ -330,7 +447,10 @@ pub fn column(p: &mut Project, service: &str, table: &str, from: &str, to: &str)
         let mut rows = vec![];
         rewrite(steps, |o| {
             if kind(o) == "sql" {
-                requalify_column(o, table, from, to, &mut rows, &mut fields);
+                each_read(o, &mut |read| {
+                    requalify_shape_column(read, table, from, to);
+                    requalify_column(read, table, from, to, &mut rows, &mut fields);
+                });
             }
         });
         follow_row_fields(steps, &rows);
@@ -346,6 +466,38 @@ pub fn column(p: &mut Project, service: &str, table: &str, from: &str, to: &str)
             }
         }
     }
+}
+
+/// The renamed column where a read names it beyond its own columns, joins and conditions: in its computed fields, its
+/// groups and measures, and in what its aggregates and children are tied by and compute on.
+fn requalify_shape_column(
+    o: &mut serde_json::Map<String, Value>,
+    table: &str,
+    from: &str,
+    to: &str,
+) {
+    let own = o.get("table").and_then(Value::as_str) == Some(table);
+    let joined = o
+        .get("joins")
+        .and_then(Value::as_array)
+        .is_some_and(|js| js.iter().any(|j| j["table"] == table));
+    // `column` is the table `base` reads; `table.column` one it reads or joins.
+    let fix = |v: &mut Value, own: bool, visible: bool| {
+        let Some(name) = v.as_str() else { return };
+        let new = match name.split_once('.') {
+            Some((t, c)) if visible && t == table && c == from => Some(format!("{table}.{to}")),
+            None if own && name == from => Some(to.to_string()),
+            _ => None,
+        };
+        if let Some(new) = new {
+            *v = new.into();
+        }
+    };
+    requalify_shape(
+        o,
+        &mut |c| fix(c, own, own || joined),
+        &mut |other, c, _| fix(c, other == table, other == table),
+    );
 }
 
 /// What a flow reads of a renamed row field: `(name it binds, is it a list of rows, old field, new field)`.
@@ -421,8 +573,39 @@ fn requalify_column(
             }
         }
     }
+    // A column of the read's own table fills the field of its name in the schema the rows are converted into: that field
+    // is the caller's contract, it keeps its name and the renamed column is read under it.
+    // (A list of children has no `into`: its rows always fill the schema of its field.)
+    let converted = o.get("into").is_some_and(Value::is_string) || !o.contains_key("type");
+    let keep: Vec<(String, String)> = if own && converted {
+        let named = |k: &str| {
+            o.get("columnAs")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.contains_key(k))
+        };
+        o.get("columns")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|c| (*c == from || *c == format!("{table}.{from}")) && !named(c))
+            .map(|c| (c.replace(from, to), from.to_string()))
+            .collect()
+    } else {
+        vec![]
+    };
     if let Some(c) = o.get_mut("columns").and_then(Value::as_array_mut) {
         c.iter_mut().for_each(fix);
+    }
+    if !keep.is_empty() {
+        let aliases = o
+            .entry("columnAs")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if let Some(map) = aliases.as_object_mut() {
+            for (column, field) in keep {
+                map.insert(column, field.into());
+            }
+        }
     }
     rekey_aliases(o, |name| match name.split_once('.') {
         Some((t, c)) if t == table && c == from => Some(format!("{table}.{to}")),
@@ -580,7 +763,17 @@ fn clean_joins(p: &mut Project, service: &str, table: &str, column: Option<&str>
     for steps in handlers(p, |n| n == service) {
         rewrite(steps, |o| {
             if kind(o) == "sql" {
-                drop_from_joins(o, table, column);
+                // A dropped table takes with it the aggregates and the children that read it.
+                if column.is_none() {
+                    each_read(o, &mut |read| {
+                        for key in ["aggregates", "children"] {
+                            if let Some(list) = read.get_mut(key).and_then(Value::as_array_mut) {
+                                list.retain(|item| item["table"] != table);
+                            }
+                        }
+                    });
+                }
+                each_read(o, &mut |read| drop_from_joins(read, table, column));
             }
         });
     }
@@ -705,6 +898,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn renaming_follows_the_computed_fields_the_aggregates_and_the_children_of_a_read() {
+        let base = sample::showcase();
+        let tables = [
+            "suppliers",
+            "warehouses",
+            "purchase_orders",
+            "purchase_order_lines",
+        ];
+        // Every column of the tables the nested reads use: in a join, a computed field, an aggregate, a link to children.
+        for t in base.services[0]
+            .tables
+            .iter()
+            .filter(|t| tables.contains(&t.name.as_str()))
+        {
+            // (The tenant column is read from the variable of its name and a soft delete from `deleted_at`: renaming one
+            // of them is refused by the validation, by design.)
+            for c in t
+                .columns
+                .iter()
+                .filter(|c| t.tenant_column.as_ref() != Some(&c.name) && c.name != "deleted_at")
+            {
+                let mut p = base.clone();
+                column(&mut p, "Orders", &t.name, &c.name, "renamed_column");
+                assert_eq!(
+                    errors(&p),
+                    0,
+                    "{}.{}: {:?}",
+                    t.name,
+                    c.name,
+                    sb_codegen::diagnose(&p)
+                );
+            }
+        }
+        let mut p = base.clone();
+        column(
+            &mut p,
+            "Orders",
+            "purchase_order_lines",
+            "unit_price",
+            "price",
+        );
+        column(
+            &mut p,
+            "Orders",
+            "purchase_order_lines",
+            "po_id",
+            "order_id",
+        );
+        // (The table keeps the old name in its journal: the steps are what must not name it any more.)
+        let json = serde_json::to_string(&p.services[0].routes).unwrap();
+        assert!(!json.contains("unit_price"), "{json}");
+        assert!(
+            json.contains(r#"{"column":"po_id","refColumn":"order_id"}"#),
+            "{json}"
+        );
+        // A table: the aggregates and the children that read it, and the columns written with its name.
+        let mut p = base.clone();
+        table(&mut p, "Orders", "purchase_order_lines", "po_lines");
+        table(&mut p, "Orders", "purchase_orders", "orders_in");
+        let json = serde_json::to_string(&p.services[0].routes).unwrap();
+        assert!(!json.contains("\"purchase_order_lines\""), "{json}");
+        assert!(!json.contains("\"purchase_order_lines."), "{json}");
+        assert!(!json.contains("\"purchase_orders."), "{json}");
+        assert_eq!(errors(&p), 0, "{:?}", sb_codegen::diagnose(&p));
+        // A dropped table takes its aggregates and its children with it.
+        let mut p = base.clone();
+        drop_table(&mut p, "Orders", "purchase_order_lines");
+        // (A step that reads the dropped table itself stays, for the validation to point at.)
+        let list = p.services[0]
+            .routes
+            .iter()
+            .find(|r| r.name == "list_purchase_orders")
+            .unwrap();
+        let json = serde_json::to_string(&list.steps).unwrap();
+        assert!(!json.contains("purchase_order_lines"), "{json}");
     }
 
     #[test]

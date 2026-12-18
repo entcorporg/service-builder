@@ -123,12 +123,7 @@ fn in_path(p: &Project, message: &str, field: &str) -> bool {
 }
 
 fn parse_type(name: &str) -> FieldType {
-    SCALARS.iter().find(|(n, _)| *n == name).map_or_else(
-        || FieldType::Message {
-            name: name.to_string(),
-        },
-        |(_, t)| t.clone(),
-    )
+    super::editors::type_by_name(name)
 }
 
 fn next_tag(m: &Message) -> u32 {

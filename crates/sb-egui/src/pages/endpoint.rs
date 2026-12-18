@@ -58,6 +58,8 @@ fn example(p: &Project, ty: &FieldType, depth: usize) -> serde_json::Value {
         FieldType::Bytes => json!("base64"),
         FieldType::Timestamp => json!("2024-01-01T00:00:00Z"),
         FieldType::Message { name } => example_message(p, name, depth + 1, &|_| true),
+        FieldType::Json => json!({}),
+        FieldType::Map { value } => json!({ "clé": example(p, value, depth + 1) }),
     }
 }
 

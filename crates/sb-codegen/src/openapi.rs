@@ -211,12 +211,21 @@ impl Schemas {
             FieldType::Bytes => json!({ "type": "string", "contentEncoding": "base64" }),
             FieldType::Timestamp => json!({ "type": "string", "format": "date-time" }),
             FieldType::Message { name } => self.reference(name),
+            // Free JSON: any value.
+            FieldType::Json => json!({}),
+            FieldType::Map { value } => {
+                json!({ "type": "object", "additionalProperties": self.scalar(value) })
+            }
         }
     }
 }
 
 /// `null` is also accepted (OpenAPI 3.1 is plain JSON Schema: no `nullable` keyword).
 fn nullable(schema: Value) -> Value {
+    // Any value already includes `null`.
+    if schema.as_object().is_some_and(Map::is_empty) {
+        return schema;
+    }
     match schema
         .get("type")
         .and_then(Value::as_str)

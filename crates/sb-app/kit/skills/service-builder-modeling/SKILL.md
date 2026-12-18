@@ -43,8 +43,8 @@ Each step has a `type` and an `id` unique in the project. The families:
 
 | Need | Steps |
 |---|---|
-| Flow | `let`, `assign`, `branch`, `forEach`, `include`, `respond`, `fail`, `log` |
-| Data | `sql` (select, insert, update, delete on a table of the service, in the handler's transaction) |
+| Flow | `let`, `assign`, `append`, `branch`, `forEach`, `include`, `respond`, `fail`, `log` |
+| Data | `sql` (select, count, aggregate, insert, update, upsert, delete on a table of the service, in the handler's transaction) |
 | Events and calls | `publish`, `callRpc`, `httpCall` |
 | Real time | `publishLive`, `liveGrants`, `sessionTrace`, `sessionRevoke` |
 | Cache | `cacheGet`, `cacheSet`, `cacheUpdate`, `cacheDelete` |
@@ -62,12 +62,33 @@ The list of this build is `sb schema Step`; a build may know more steps than thi
 ## Values and conditions
 
 - An `Expr` has a `kind`: `path` (`input.order_id`, a variable or a field of one), `literal`, `call` (a typed
-  function such as `newUuid`), `now`, a text template, or `raw` Rust
+  function such as `newUuid`), `object` (a value of a schema built field by field), `now`, a text template, or
+  `raw` Rust
 - A `Condition` is `compare` (`left`, `op`, `right`), `and`, `or`, or `raw`
 - `input` is the request of the handler; a step that binds (`let`, `sql` with `bind`, `callRpc`...) adds a variable
   the following steps can read
 
 Check both with `sb schema Expr` and `sb schema Condition`.
+
+## Nested and aggregated answers
+
+A JSON answer with objects in objects, lists per row and counters is built with typed steps, never with `code`:
+
+| Need | How |
+|---|---|
+| Object per row from a joined table | `sql` select with `into`, `joins`, and `columnAs` whose names are paths: `{"suppliers.code": "supplier.code"}`. A `left` join without a match gives `null` (the field must be optional) |
+| List per row from a child table | `children: [{field, table, on, columns, ...}]` on the select: one query for the whole page, not one per row |
+| Counter or sum per row | `aggregates: [{field, func, table, on, expr?, filter?}]` (`count`, `sum`, `min`, `max`, `avg` over another table) |
+| Computed column | `computed: [{field, expr}]`, a typed `SqlExpr` (`column`, `value`, `arith`, `compare`, `and`, `or`, `not`, `isNull`, `case`, `coalesce`, `bucket`) |
+| Global `count/sum/min/max` | `sql` with `op: aggregate` and `measures`, `into` a schema |
+| `GROUP BY` | `op: aggregate` with `groupBy`: a list (`many`) or, with `dictionary: true`, a `map<string, V>`. Per day in a time zone: a `bucket` key |
+| Object in the answer | an `object` expression in `respond` or `let`; `pageCount(total, size)` for `total_pages` |
+| List filled in a loop | `let` with `repeated` and `mutable` (literal `[]`), then `append` in the `forEach` |
+| Free JSON, dictionary | field types `{"kind":"json"}` (a `jsonb` column, given as it is) and `{"kind":"map","value":{"kind":"int64"}}` |
+
+The tenant and soft-delete rules of every table read (joined, child, aggregated) are applied by the generator.
+A full example: `sb sample showcase`, routes `list_purchase_orders` and `get_purchase_order`. Shapes: `sb schema
+Step`, `sb schema SqlExpr`. Not modeled yet: `HAVING`, a table joined to itself.
 
 ## From a need to a model
 

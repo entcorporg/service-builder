@@ -24,9 +24,46 @@ pub const SCALARS: [(&str, FieldType); 9] = [
     ("uuid", FieldType::Uuid),
 ];
 
+/// Free JSON, as the type lists name it.
+pub const JSON_TYPE: &str = "json";
+/// What comes before the type of the values in the name of a dictionary: `dictionnaire de int64`.
+pub const MAP_PREFIX: &str = "dictionnaire de ";
+
+/// The types of field beyond the plain ones and the schemas: free JSON, and a dictionary of each plain type.
+pub fn extra_type_names() -> Vec<String> {
+    let mut names = vec![JSON_TYPE.to_string()];
+    names.extend(
+        SCALARS
+            .iter()
+            .filter(|(_, t)| t.is_plain())
+            .map(|(n, _)| format!("{MAP_PREFIX}{n}")),
+    );
+    names
+}
+
+/// The type a name of the type lists stands for: a plain type, free JSON, a dictionary, or a schema.
+pub fn type_by_name(name: &str) -> FieldType {
+    if name == JSON_TYPE {
+        return FieldType::Json;
+    }
+    if let Some(value) = name.strip_prefix(MAP_PREFIX)
+        && let Some((_, t)) = SCALARS.iter().find(|(n, t)| *n == value && t.is_plain())
+    {
+        return FieldType::map_of(t.clone());
+    }
+    SCALARS.iter().find(|(n, _)| *n == name).map_or_else(
+        || FieldType::Message {
+            name: name.to_string(),
+        },
+        |(_, t)| t.clone(),
+    )
+}
+
 pub fn type_name(ty: &FieldType) -> String {
     match ty {
         FieldType::Message { name } => name.clone(),
+        FieldType::Json => JSON_TYPE.to_string(),
+        FieldType::Map { value } => format!("{MAP_PREFIX}{}", type_name(value)),
         other => SCALARS
             .iter()
             .find(|(_, t)| t == other)
@@ -302,6 +339,7 @@ pub fn field_form(app: &mut App, message: usize, index: Option<usize>) {
         let p = app.project();
         let current = index.and_then(|i| p.messages.get(message)?.fields.get(i).cloned());
         let mut types: Vec<String> = SCALARS.iter().map(|(n, _)| (*n).to_string()).collect();
+        types.extend(extra_type_names());
         types.extend(p.messages.iter().map(|m| m.name.clone()));
         let api = p
             .messages
@@ -404,10 +442,7 @@ pub fn field_form(app: &mut App, message: usize, index: Option<usize>) {
         if taken {
             return Err(format!("Le champ {name} existe déjà."));
         }
-        let ty = SCALARS
-            .iter()
-            .find(|(n, _)| *n == ty_name)
-            .map_or(FieldType::Message { name: ty_name }, |(_, t)| t.clone());
+        let ty = type_by_name(&ty_name);
         // Rules and sources only make sense on a plain text field.
         let text = matches!(ty, FieldType::String | FieldType::Uuid) && !repeated;
         if !text {

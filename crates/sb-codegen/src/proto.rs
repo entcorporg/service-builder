@@ -25,6 +25,9 @@ fn proto_type(ty: &FieldType) -> String {
         FieldType::Bytes => "bytes".into(),
         FieldType::Timestamp => "google.protobuf.Timestamp".into(),
         FieldType::Message { name } => name.clone(),
+        // The JSON text.
+        FieldType::Json => "string".into(),
+        FieldType::Map { value } => format!("map<string, {}>", proto_type(value)),
     }
 }
 
@@ -67,7 +70,10 @@ pub fn generate(project: &Project) -> String {
             c.blank();
             c.open(format!("message {}", m.name));
             for (f, n) in m.fields.iter().zip(m.field_numbers()) {
-                let label = if f.repeated {
+                // A map takes no label: it is neither repeated nor optional.
+                let label = if matches!(f.ty, FieldType::Map { .. }) {
+                    ""
+                } else if f.repeated {
                     "repeated "
                 } else if f.optional && !f.ty.is_message() {
                     "optional "

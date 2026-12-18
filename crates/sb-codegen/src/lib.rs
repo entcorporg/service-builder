@@ -11,6 +11,8 @@ mod http_call;
 #[cfg(test)]
 mod journal_tests;
 mod mta;
+#[cfg(test)]
+mod nested_tests;
 pub mod openapi;
 pub mod pods;
 mod proto;

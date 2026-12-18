@@ -353,6 +353,12 @@ pub fn orders() -> Project {
                         more_bind: None,
                         last_bind: None,
                         conflict: vec![],
+                        computed: vec![],
+                        aggregates: vec![],
+                        children: vec![],
+                        group_by: vec![],
+                        measures: vec![],
+                        dictionary: false,
                     },
                     Step::Publish {
                         id: "h2".into(),
@@ -421,6 +427,12 @@ pub fn orders() -> Project {
                         more_bind: None,
                         last_bind: None,
                         conflict: vec![],
+                        computed: vec![],
+                        aggregates: vec![],
+                        children: vec![],
+                        group_by: vec![],
+                        measures: vec![],
+                        dictionary: false,
                     },
                     Step::Respond {
                         id: "h4".into(),
@@ -690,6 +702,12 @@ pub fn add_single_use_token(p: &mut Project) {
                 more_bind: None,
                 last_bind: None,
                 conflict: vec![],
+                computed: vec![],
+                aggregates: vec![],
+                children: vec![],
+                group_by: vec![],
+                measures: vec![],
+                dictionary: false,
             },
             Step::Respond {
                 id: "t3".into(),
@@ -744,6 +762,12 @@ pub fn add_cleaner_job(p: &mut Project) {
                 more_bind: None,
                 last_bind: None,
                 conflict: vec![],
+                computed: vec![],
+                aggregates: vec![],
+                children: vec![],
+                group_by: vec![],
+                measures: vec![],
+                dictionary: false,
             },
         ],
     });
@@ -1089,6 +1113,7 @@ pub fn showcase() -> Project {
     add_audit(&mut p);
     add_flags(&mut p);
     add_sql_reads(&mut p);
+    add_nested_reads(&mut p);
     add_mailer(&mut p);
     add_mail_design(&mut p);
     add_live_events(&mut p);
@@ -1470,6 +1495,12 @@ pub fn add_totp(p: &mut Project) {
         more_bind: None,
         last_bind: None,
         conflict: vec![],
+        computed: vec![],
+        aggregates: vec![],
+        children: vec![],
+        group_by: vec![],
+        measures: vec![],
+        dictionary: false,
     };
     let ack = |id: &str| Step::Respond {
         id: id.into(),
@@ -2172,6 +2203,12 @@ pub fn add_cached_account(p: &mut Project) {
         more_bind: None,
         last_bind: None,
         conflict: vec![],
+        computed: vec![],
+        aggregates: vec![],
+        children: vec![],
+        group_by: vec![],
+        measures: vec![],
+        dictionary: false,
     };
     let answer = |id: &str, from: &str| Step::Respond {
         id: id.into(),
@@ -2937,6 +2974,12 @@ pub fn add_notes(p: &mut Project) {
         more_bind: None,
         last_bind: None,
         conflict: vec![],
+        computed: vec![],
+        aggregates: vec![],
+        children: vec![],
+        group_by: vec![],
+        measures: vec![],
+        dictionary: false,
     };
     let by_id = || {
         vec![SqlCondition {
@@ -3253,6 +3296,12 @@ pub fn add_sql_reads(p: &mut Project) {
             more_bind: Some("more".into()),
             last_bind: Some("last".into()),
             conflict: vec![],
+            computed: vec![],
+            aggregates: vec![],
+            children: vec![],
+            group_by: vec![],
+            measures: vec![],
+            dictionary: false,
         },
         Step::Respond {
             id: "q6".into(),
@@ -3280,6 +3329,837 @@ pub fn add_sql_reads(p: &mut Project) {
         status: 200,
         steps,
     });
+}
+
+/// An SQL step that reads, with nothing set but what every read has: the caller fills in the rest.
+fn sql_read(id: &str, op: SqlOp, table: &str, bind: &str) -> Step {
+    Step::Sql {
+        id: id.into(),
+        op,
+        table: table.into(),
+        bind: Some(bind.into()),
+        columns: vec![],
+        many: false,
+        into: None,
+        conditions: vec![],
+        values: vec![],
+        order_by: None,
+        descending: false,
+        limit: None,
+        missing: None,
+        joins: vec![],
+        column_as: Default::default(),
+        then_by: vec![],
+        limit_from: None,
+        offset: None,
+        cursor: vec![],
+        total_bind: None,
+        more_bind: None,
+        last_bind: None,
+        conflict: vec![],
+        computed: vec![],
+        aggregates: vec![],
+        children: vec![],
+        group_by: vec![],
+        measures: vec![],
+        dictionary: false,
+    }
+}
+
+/// Answers shaped for a front end, with typed steps only (no `code`, no `raw`): `GET /tenant/purchase-orders` lists the
+/// purchase orders of the caller's tenant, and `GET /tenant/purchase-orders/{id}` gives one. They need [`add_jwt`] and
+/// [`add_sql_reads`] (the claims, the tenant). What each shows:
+///
+/// - **a nested object per row** from a joined table (`supplier`), and one that is `null` when a left join finds nothing
+///   (`warehouse`, an optional field): the columns are named `supplier.code` in `columnAs`;
+/// - **a list per row** (`lines`, a child read in one query for the whole page), with a computed field of its own;
+/// - **aggregates per row** over a child table: a count, a count with a filter that compares two columns, a sum of a
+///   product;
+/// - **computed fields**: a boolean (`is_late`), a value picked after thresholds (`progress`);
+/// - **free JSON** (`conditions`, a `jsonb` column written as it is) and **a list of plain values** (`tags`, a `jsonb`
+///   array), and a numeric key (`id`, a `bigint`) that stays a JSON number;
+/// - **an `aggregate` step**: one row of measures (`stats`), one row per group and per day in a time zone (`per_day`),
+///   and a dictionary (`by_status`);
+/// - **an object built field by field** (`page`, with `pageCount`), and **a list built in a loop** (`append`).
+pub fn add_nested_reads(p: &mut Project) {
+    let string = || FieldType::String;
+    let int64 = || FieldType::Int64;
+    let optional = |mut f: Field| {
+        f.optional = true;
+        f
+    };
+    let repeated = |mut f: Field| {
+        f.repeated = true;
+        f
+    };
+    let bearer = || {
+        let mut token = field("token", string());
+        token.lenient = true; // the flow answers 401 itself
+        token.source = Some(RequestSource::Header {
+            name: "Authorization".into(),
+        });
+        token
+    };
+    let column = |name: &str| SqlExpr::Column {
+        column: name.into(),
+    };
+    let value = |value: Expr| SqlExpr::Value { value };
+    let compare = |left: SqlExpr, op: CmpOp, right: SqlExpr| SqlExpr::Compare {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+    };
+    let times = |left: SqlExpr, right: SqlExpr| SqlExpr::Arith {
+        op: SqlArith::Mul,
+        left: Box::new(left),
+        right: Box::new(right),
+    };
+
+    // ---- schemas ----
+    p.messages.extend([
+        api(
+            "PurchaseOrdersQuery",
+            vec![
+                bearer(),
+                optional(field("page", FieldType::Int32)),
+                optional(field("page_size", FieldType::Int32)),
+            ],
+        ),
+        api("PurchaseOrderQuery", vec![bearer(), field("id", int64())]),
+        api(
+            "SupplierRef",
+            vec![
+                field("id", FieldType::Uuid),
+                field("code", string()),
+                field("name", string()),
+            ],
+        ),
+        api(
+            "WarehouseRef",
+            vec![
+                field("id", FieldType::Uuid),
+                field("code", string()),
+                field("name", string()),
+            ],
+        ),
+        api(
+            "PurchaseOrderLine",
+            vec![
+                field("id", FieldType::Uuid),
+                field("sku", string()),
+                field("ordered_qty", FieldType::Int32),
+                field("received_qty", FieldType::Int32),
+                field("line_amount", int64()),
+            ],
+        ),
+        api(
+            "PurchaseOrderItem",
+            vec![
+                field("id", int64()),
+                field("number", string()),
+                field("status", string()),
+                msg_field("supplier", "SupplierRef"),
+                // `null` when the order has no warehouse yet.
+                optional(msg_field("warehouse", "WarehouseRef")),
+                repeated(msg_field("lines", "PurchaseOrderLine")),
+                field("line_count", int64()),
+                field("lines_received", int64()),
+                field("total_amount", int64()),
+                field("is_late", FieldType::Bool),
+                field("progress", string()),
+                optional(field("conditions", FieldType::Json)),
+                repeated(field("tags", string())),
+            ],
+        ),
+        api(
+            "PageInfo",
+            vec![
+                field("number", int64()),
+                field("size", int64()),
+                field("total_items", int64()),
+                field("total_pages", int64()),
+            ],
+        ),
+        api(
+            "DayCount",
+            vec![field("date", string()), field("count", int64())],
+        ),
+        api(
+            "PurchaseOrdersPage",
+            vec![
+                repeated(msg_field("items", "PurchaseOrderItem")),
+                msg_field("page", "PageInfo"),
+                field("by_status", FieldType::map_of(int64())),
+                repeated(msg_field("per_day", "DayCount")),
+            ],
+        ),
+        api(
+            "PurchaseOrderHead",
+            vec![
+                field("id", int64()),
+                field("number", string()),
+                field("status", string()),
+                msg_field("supplier", "SupplierRef"),
+                optional(msg_field("warehouse", "WarehouseRef")),
+                optional(field("conditions", FieldType::Json)),
+            ],
+        ),
+        api(
+            "PurchaseOrderStats",
+            vec![
+                field("line_count", int64()),
+                field("received_count", int64()),
+                field("ordered_qty", int64()),
+                optional(field("highest_price", int64())),
+            ],
+        ),
+        api(
+            "PendingLine",
+            vec![
+                field("sku", string()),
+                field("missing_qty", FieldType::Int32),
+            ],
+        ),
+        api(
+            "PurchaseOrderDetail",
+            vec![
+                msg_field("order", "PurchaseOrderHead"),
+                repeated(msg_field("lines", "PurchaseOrderLine")),
+                msg_field("stats", "PurchaseOrderStats"),
+                repeated(msg_field("pending", "PendingLine")),
+            ],
+        ),
+    ]);
+
+    // ---- tables: each belongs to a tenant; the orders and the suppliers keep their deleted rows ----
+    let key = |name: &str, ty: ColumnType| {
+        let mut c = Column::new(name, ty);
+        c.primary_key = true;
+        c
+    };
+    let nullable = |name: &str, ty: ColumnType| {
+        let mut c = Column::new(name, ty);
+        c.nullable = true;
+        c
+    };
+    let with_default = |name: &str, ty: ColumnType, default: &str| {
+        let mut c = Column::new(name, ty);
+        c.default = Some(default.into());
+        c
+    };
+    let tenant_table = |name: &str, soft_delete: bool, mut columns: Vec<Column>| {
+        columns.insert(0, Column::new("tenant_id", ColumnType::String));
+        if soft_delete {
+            columns.push(nullable(DELETED_AT, ColumnType::Timestamp));
+        }
+        let mut t = Table::new(name, columns);
+        t.tenant_column = Some("tenant_id".into());
+        t.soft_delete = soft_delete;
+        t
+    };
+    let foreign_key = |name: &str, column: &str, table: &str, ref_column: &str| ForeignKey {
+        name: name.into(),
+        columns: vec![column.into()],
+        ref_table: table.into(),
+        ref_columns: vec![ref_column.into()],
+        on_delete: ReferentialAction::NoAction,
+        on_update: ReferentialAction::NoAction,
+    };
+    let index = |name: &str, columns: &[&str]| Index {
+        name: name.into(),
+        columns: columns.iter().map(|c| (*c).to_string()).collect(),
+        unique: false,
+    };
+    let suppliers = tenant_table(
+        "suppliers",
+        true,
+        vec![
+            key("supplier_id", ColumnType::Uuid),
+            Column::new("code", ColumnType::String),
+            Column::new("name", ColumnType::String),
+        ],
+    );
+    let warehouses = tenant_table(
+        "warehouses",
+        false,
+        vec![
+            key("warehouse_id", ColumnType::Uuid),
+            Column::new("code", ColumnType::String),
+            Column::new("name", ColumnType::String),
+        ],
+    );
+    let mut purchase_orders = tenant_table(
+        "purchase_orders",
+        true,
+        vec![
+            // A numeric key: a number in the JSON of the answer.
+            key("po_id", ColumnType::Int64),
+            Column::new("number", ColumnType::String),
+            with_default("status", ColumnType::String, "'draft'"),
+            Column::new("supplier_id", ColumnType::Uuid),
+            nullable("warehouse_id", ColumnType::Uuid),
+            nullable("expected_at", ColumnType::Timestamp),
+            // Free JSON, and a JSON array of texts.
+            nullable("conditions", ColumnType::Jsonb),
+            with_default("tags", ColumnType::Jsonb, "'[]'::jsonb"),
+            with_default("created_at", ColumnType::Timestamp, "now()"),
+        ],
+    );
+    purchase_orders.foreign_keys.extend([
+        foreign_key("fk_po_supplier", "supplier_id", "suppliers", "supplier_id"),
+        foreign_key(
+            "fk_po_warehouse",
+            "warehouse_id",
+            "warehouses",
+            "warehouse_id",
+        ),
+    ]);
+    purchase_orders.indexes.extend([
+        index("idx_po_supplier", &["supplier_id"]),
+        index("idx_po_warehouse", &["warehouse_id"]),
+    ]);
+    let mut lines = tenant_table(
+        "purchase_order_lines",
+        false,
+        vec![
+            key("line_id", ColumnType::Uuid),
+            Column::new("po_id", ColumnType::Int64),
+            Column::new("sku", ColumnType::String),
+            Column::new("ordered_qty", ColumnType::Int32),
+            with_default("received_qty", ColumnType::Int32, "0"),
+            Column::new("unit_price", ColumnType::Int64),
+        ],
+    );
+    lines.foreign_keys.push(foreign_key(
+        "fk_po_line_order",
+        "po_id",
+        "purchase_orders",
+        "po_id",
+    ));
+    lines.indexes.push(index("idx_po_line_order", &["po_id"]));
+    p.services[0]
+        .tables
+        .extend([suppliers, warehouses, purchase_orders, lines]);
+
+    // ---- what both routes start with: the caller, and its tenant ----
+    let prelude = |prefix: &str| {
+        vec![
+            Step::VerifyJwt {
+                id: format!("{prefix}1"),
+                token: path("input.token"),
+                bearer: true,
+                source: JwksSource::Keys {
+                    key_envs: vec!["JWT_SIGNING_KEY".into()],
+                },
+                issuer: "orders".into(),
+                schema: "AccessClaims".into(),
+                bind: "claims".into(),
+                other_issuer: None,
+            },
+            Step::Branch {
+                id: format!("{prefix}2"),
+                condition: Condition::Compare {
+                    left: path("claims.tid"),
+                    op: CmpOp::Eq,
+                    right: lit(""),
+                },
+                then: vec![Step::Fail {
+                    id: format!("{prefix}3"),
+                    status: 403,
+                    message: "this account has no tenant".into(),
+                    code: None,
+                    retry_after: None,
+                }],
+                otherwise: vec![],
+            },
+            Step::Let {
+                id: format!("{prefix}4"),
+                name: "tenant_id".into(),
+                value_type: FieldType::String,
+                optional: false,
+                repeated: false,
+                mutable: false,
+                value: path("claims.tid"),
+            },
+        ]
+    };
+    let let_int = |id: &str, name: &str, value: Expr| Step::Let {
+        id: id.into(),
+        name: name.into(),
+        value_type: FieldType::Int64,
+        optional: false,
+        repeated: false,
+        mutable: false,
+        value,
+    };
+    // The supplier and the warehouse of an order, as nested fields: `supplier.code` fills `supplier { code }`.
+    let order_columns = || -> Vec<String> {
+        [
+            "po_id",
+            "number",
+            "status",
+            "conditions",
+            "suppliers.supplier_id",
+            "suppliers.code",
+            "suppliers.name",
+            "warehouses.warehouse_id",
+            "warehouses.code",
+            "warehouses.name",
+        ]
+        .map(String::from)
+        .to_vec()
+    };
+    let order_names = || -> std::collections::BTreeMap<String, String> {
+        [
+            ("po_id", "id"),
+            ("suppliers.supplier_id", "supplier.id"),
+            ("suppliers.code", "supplier.code"),
+            ("suppliers.name", "supplier.name"),
+            ("warehouses.warehouse_id", "warehouse.id"),
+            ("warehouses.code", "warehouse.code"),
+            ("warehouses.name", "warehouse.name"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+    };
+    let order_joins = || {
+        vec![
+            SqlJoin {
+                kind: SqlJoinKind::Inner,
+                table: "suppliers".into(),
+                alias: None,
+                on: vec![SqlJoinOn {
+                    column: "supplier_id".into(),
+                    ref_column: "supplier_id".into(),
+                }],
+            },
+            // No warehouse: the row stays, and its `warehouse` is null.
+            SqlJoin {
+                kind: SqlJoinKind::Left,
+                table: "warehouses".into(),
+                alias: None,
+                on: vec![SqlJoinOn {
+                    column: "warehouse_id".into(),
+                    ref_column: "warehouse_id".into(),
+                }],
+            },
+        ]
+    };
+    let to_order = || {
+        vec![SqlJoinOn {
+            column: "po_id".into(),
+            ref_column: "po_id".into(),
+        }]
+    };
+    let line_amount = || SqlComputed {
+        field: "line_amount".into(),
+        expr: times(column("ordered_qty"), column("unit_price")),
+    };
+    let received = || compare(column("received_qty"), CmpOp::Ge, column("ordered_qty"));
+
+    // ---- GET /tenant/purchase-orders ----
+    let mut list = sql_read("n7", SqlOp::Select, "purchase_orders", "orders");
+    if let Step::Sql {
+        columns,
+        column_as,
+        joins,
+        many,
+        into,
+        order_by,
+        limit,
+        limit_from,
+        offset,
+        total_bind,
+        computed,
+        aggregates,
+        children,
+        ..
+    } = &mut list
+    {
+        *columns = order_columns();
+        columns.push("tags".into());
+        *column_as = order_names();
+        *joins = order_joins();
+        *many = true;
+        *into = Some("PurchaseOrderItem".into());
+        *order_by = Some("number".into());
+        *limit = Some(100);
+        *limit_from = Some(path("size"));
+        // The rows of the pages before: (number - 1) * size.
+        *offset = Some(call(
+            Func::Mul,
+            vec![call(Func::Sub, vec![path("number"), lit(1)]), path("size")],
+        ));
+        *total_bind = Some("total".into());
+        *computed = vec![
+            // Late: expected before now, and not received. No expected date: not late.
+            SqlComputed {
+                field: "is_late".into(),
+                expr: SqlExpr::Coalesce {
+                    args: vec![
+                        SqlExpr::And {
+                            all: vec![
+                                compare(column("expected_at"), CmpOp::Lt, value(Expr::Now)),
+                                compare(column("status"), CmpOp::Ne, value(lit("received"))),
+                            ],
+                        },
+                        value(lit(false)),
+                    ],
+                },
+            },
+            // A value picked after the status.
+            SqlComputed {
+                field: "progress".into(),
+                expr: SqlExpr::Case {
+                    cases: vec![
+                        SqlCase {
+                            when: compare(column("status"), CmpOp::Eq, value(lit("received"))),
+                            then: value(lit("done")),
+                        },
+                        SqlCase {
+                            when: compare(column("status"), CmpOp::Eq, value(lit("draft"))),
+                            then: value(lit("not_started")),
+                        },
+                    ],
+                    otherwise: Box::new(value(lit("in_progress"))),
+                },
+            },
+        ];
+        *aggregates = vec![
+            SqlAggregate {
+                field: "line_count".into(),
+                func: SqlAggFunc::Count,
+                table: "purchase_order_lines".into(),
+                on: to_order(),
+                expr: None,
+                conditions: vec![],
+                filter: None,
+            },
+            // Only the lines received in full.
+            SqlAggregate {
+                field: "lines_received".into(),
+                func: SqlAggFunc::Count,
+                table: "purchase_order_lines".into(),
+                on: to_order(),
+                expr: None,
+                conditions: vec![],
+                filter: Some(received()),
+            },
+            SqlAggregate {
+                field: "total_amount".into(),
+                func: SqlAggFunc::Sum,
+                table: "purchase_order_lines".into(),
+                on: to_order(),
+                expr: Some(times(column("ordered_qty"), column("unit_price"))),
+                conditions: vec![],
+                filter: None,
+            },
+        ];
+        // The lines of every order of the page, in one query.
+        *children = vec![SqlChild {
+            field: "lines".into(),
+            table: "purchase_order_lines".into(),
+            on: to_order(),
+            columns: ["line_id", "sku", "ordered_qty", "received_qty"]
+                .map(String::from)
+                .to_vec(),
+            column_as: [("line_id".to_string(), "id".to_string())].into(),
+            joins: vec![],
+            conditions: vec![],
+            order_by: Some("sku".into()),
+            descending: false,
+            then_by: vec![],
+            computed: vec![line_amount()],
+            aggregates: vec![],
+            children: vec![],
+        }];
+    }
+    // `{ "draft": 3, "confirmed": 7 }`
+    let mut by_status = sql_read("n8", SqlOp::Aggregate, "purchase_orders", "by_status");
+    if let Step::Sql {
+        group_by,
+        measures,
+        dictionary,
+        ..
+    } = &mut by_status
+    {
+        *group_by = vec![SqlComputed {
+            field: "status".into(),
+            expr: column("status"),
+        }];
+        *measures = vec![SqlMeasure {
+            field: "count".into(),
+            func: SqlAggFunc::Count,
+            expr: None,
+            filter: None,
+        }];
+        *dictionary = true;
+    }
+    // `[{ "date": "2026-11-14", "count": 12 }]`: the orders created each day, as the days are in Paris.
+    let mut per_day = sql_read("n9", SqlOp::Aggregate, "purchase_orders", "per_day");
+    if let Step::Sql {
+        group_by,
+        measures,
+        many,
+        into,
+        ..
+    } = &mut per_day
+    {
+        *group_by = vec![SqlComputed {
+            field: "date".into(),
+            expr: SqlExpr::Bucket {
+                expr: Box::new(column("created_at")),
+                unit: SqlBucket::Day,
+                time_zone: "Europe/Paris".into(),
+            },
+        }];
+        *measures = vec![SqlMeasure {
+            field: "count".into(),
+            func: SqlAggFunc::Count,
+            expr: None,
+            filter: None,
+        }];
+        *many = true;
+        *into = Some("DayCount".into());
+    }
+    let mut steps = prelude("n");
+    steps.extend([
+        // The page asked: the first one, of 20 rows, unless the request says otherwise.
+        let_int(
+            "n5",
+            "number",
+            call(
+                Func::Max,
+                vec![
+                    call(
+                        Func::ToInt64,
+                        vec![call(Func::Default, vec![path("input.page"), lit(1)])],
+                    ),
+                    lit(1),
+                ],
+            ),
+        ),
+        let_int(
+            "n6",
+            "size",
+            call(
+                Func::Min,
+                vec![
+                    call(
+                        Func::Max,
+                        vec![
+                            call(
+                                Func::ToInt64,
+                                vec![call(Func::Default, vec![path("input.page_size"), lit(20)])],
+                            ),
+                            lit(1),
+                        ],
+                    ),
+                    lit(100),
+                ],
+            ),
+        ),
+        list,
+        by_status,
+        per_day,
+        Step::Respond {
+            id: "n10".into(),
+            fields: vec![
+                set("items", path("orders")),
+                // An object built field by field.
+                set(
+                    "page",
+                    Expr::Object {
+                        schema: "PageInfo".into(),
+                        fields: vec![
+                            set("number", path("number")),
+                            set("size", path("size")),
+                            set("total_items", path("total")),
+                            set(
+                                "total_pages",
+                                call(Func::PageCount, vec![path("total"), path("size")]),
+                            ),
+                        ],
+                    },
+                ),
+                set("by_status", path("by_status")),
+                set("per_day", path("per_day")),
+            ],
+            status: None,
+            cookies: vec![],
+            headers: vec![],
+        },
+    ]);
+    let route = |name: &str, path: &str, request: &str, response: &str, steps: Vec<Step>| Route {
+        response_format: Default::default(),
+        body_format: Default::default(),
+        csv_mode: Default::default(),
+        name: name.into(),
+        method: HttpMethod::Get,
+        path: path.into(),
+        request: request.into(),
+        response: response.into(),
+        status: 200,
+        steps,
+    };
+    p.services[0].routes.push(route(
+        "list_purchase_orders",
+        "/tenant/purchase-orders",
+        "PurchaseOrdersQuery",
+        "PurchaseOrdersPage",
+        steps,
+    ));
+
+    // ---- GET /tenant/purchase-orders/{id} ----
+    let of_order = || vec![SqlCondition::new("po_id", CmpOp::Eq, path("input.id"))];
+    let mut head = sql_read("d5", SqlOp::Select, "purchase_orders", "order");
+    if let Step::Sql {
+        columns,
+        column_as,
+        joins,
+        into,
+        conditions,
+        missing,
+        ..
+    } = &mut head
+    {
+        *columns = order_columns();
+        *column_as = order_names();
+        *joins = order_joins();
+        *into = Some("PurchaseOrderHead".into());
+        *conditions = of_order();
+        *missing = Some(SqlMissing {
+            status: 404,
+            message: "no such purchase order".into(),
+            code: Some("PURCHASE_ORDER_NOT_FOUND".into()),
+        });
+    }
+    let mut order_lines = sql_read("d6", SqlOp::Select, "purchase_order_lines", "lines");
+    if let Step::Sql {
+        columns,
+        column_as,
+        many,
+        into,
+        conditions,
+        order_by,
+        computed,
+        ..
+    } = &mut order_lines
+    {
+        *columns = ["line_id", "sku", "ordered_qty", "received_qty"]
+            .map(String::from)
+            .to_vec();
+        *column_as = [("line_id".to_string(), "id".to_string())].into();
+        *many = true;
+        *into = Some("PurchaseOrderLine".into());
+        *conditions = of_order();
+        *order_by = Some("sku".into());
+        *computed = vec![line_amount()];
+    }
+    // One row of measures over the lines of the order: counts (one with a filter), a sum, a maximum (null with no line).
+    let mut stats = sql_read("d7", SqlOp::Aggregate, "purchase_order_lines", "stats");
+    if let Step::Sql {
+        into,
+        conditions,
+        measures,
+        ..
+    } = &mut stats
+    {
+        *into = Some("PurchaseOrderStats".into());
+        *conditions = of_order();
+        let measure =
+            |field: &str, func, expr: Option<SqlExpr>, filter: Option<SqlExpr>| SqlMeasure {
+                field: field.into(),
+                func,
+                expr,
+                filter,
+            };
+        *measures = vec![
+            measure("line_count", SqlAggFunc::Count, None, None),
+            measure("received_count", SqlAggFunc::Count, None, Some(received())),
+            measure(
+                "ordered_qty",
+                SqlAggFunc::Sum,
+                Some(column("ordered_qty")),
+                None,
+            ),
+            measure(
+                "highest_price",
+                SqlAggFunc::Max,
+                Some(column("unit_price")),
+                None,
+            ),
+        ];
+    }
+    let mut steps = prelude("d");
+    steps.extend([
+        head,
+        order_lines,
+        stats,
+        // A list built in a loop: what is still to receive, line by line.
+        Step::Let {
+            id: "d8".into(),
+            name: "pending".into(),
+            value_type: FieldType::Message {
+                name: "PendingLine".into(),
+            },
+            optional: false,
+            repeated: true,
+            mutable: true,
+            value: lit(Value::Array(vec![])),
+        },
+        Step::ForEach {
+            id: "d9".into(),
+            item: "line".into(),
+            list: path("lines"),
+            steps: vec![Step::Branch {
+                id: "d10".into(),
+                condition: Condition::Compare {
+                    left: path("line.received_qty"),
+                    op: CmpOp::Lt,
+                    right: path("line.ordered_qty"),
+                },
+                then: vec![Step::Append {
+                    id: "d11".into(),
+                    list: "pending".into(),
+                    value: Expr::Object {
+                        schema: "PendingLine".into(),
+                        fields: vec![
+                            set("sku", path("line.sku")),
+                            set(
+                                "missing_qty",
+                                call(
+                                    Func::Sub,
+                                    vec![path("line.ordered_qty"), path("line.received_qty")],
+                                ),
+                            ),
+                        ],
+                    },
+                }],
+                otherwise: vec![],
+            }],
+        },
+        Step::Respond {
+            id: "d12".into(),
+            fields: vec![
+                set("order", path("order")),
+                set("lines", path("lines")),
+                set("stats", path("stats")),
+                set("pending", path("pending")),
+            ],
+            status: None,
+            cookies: vec![],
+            headers: vec![],
+        },
+    ]);
+    p.services[0].routes.push(route(
+        "get_purchase_order",
+        "/tenant/purchase-orders/{id}",
+        "PurchaseOrderQuery",
+        "PurchaseOrderDetail",
+        steps,
+    ));
 }
 
 /// Adds a mail service, `Mailer`, and what feeds it: `signup` (see [`add_signup`]) now publishes `accounts.registered`, and
@@ -3687,6 +4567,12 @@ pub fn add_basket_lines(p: &mut Project) {
                     more_bind: None,
                     last_bind: None,
                     conflict: vec![],
+                    computed: vec![],
+                    aggregates: vec![],
+                    children: vec![],
+                    group_by: vec![],
+                    measures: vec![],
+                    dictionary: false,
                 },
             ],
         },
@@ -3758,6 +4644,12 @@ pub fn add_basket_lines(p: &mut Project) {
             more_bind: None,
             last_bind: None,
             conflict: vec![],
+            computed: vec![],
+            aggregates: vec![],
+            children: vec![],
+            group_by: vec![],
+            measures: vec![],
+            dictionary: false,
         },
         Step::ForEach {
             id: "l10".into(),

@@ -12,6 +12,7 @@ use crate::names::{
     is_pascal_ident, is_snake_ident, is_topic_name, route_params, route_shape, snake, topic_const,
 };
 mod http_call;
+mod sql_shape;
 
 use crate::project::*;
 use crate::typing::{
@@ -2495,6 +2496,7 @@ impl<'a> Checker<'a> {
                     self.sql_result(env, path, step, t, scope);
                 }
             }
+            SqlOp::Aggregate => self.sql_aggregate(env, path, step, scope),
             SqlOp::Count => {
                 if !columns.is_empty()
                     || into.is_some()
@@ -2521,6 +2523,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        self.sql_shape_ops(path, step);
         if *op != SqlOp::Upsert && !conflict.is_empty() {
             self.error(
                 "E_SQL_CONFLICT_OP",
@@ -2528,7 +2531,7 @@ impl<'a> Checker<'a> {
                 "the conflict key only exists in an upsert",
             );
         }
-        if !matches!(op, SqlOp::Select | SqlOp::Count)
+        if !matches!(op, SqlOp::Select | SqlOp::Count | SqlOp::Aggregate)
             && (!joins.is_empty() || Self::sql_read_only_fields(step))
         {
             self.error(
@@ -2538,7 +2541,7 @@ impl<'a> Checker<'a> {
             );
         }
 
-        if *op == SqlOp::Count && Self::sql_read_only_fields(step) {
+        if matches!(op, SqlOp::Count | SqlOp::Aggregate) && Self::sql_read_only_fields(step) {
             self.error(
                 "E_SQL_JOIN_OP",
                 path,
@@ -2745,11 +2748,11 @@ impl<'a> Checker<'a> {
                     format!("`{k}` is not one of the columns the step reads"),
                 );
             }
-            if !is_snake_ident(a) {
+            if !a.split('.').all(is_snake_ident) {
                 self.error(
                     "E_SQL_ALIAS_NAME",
                     &ap,
-                    format!("`{a}` must be a snake_case field name that is not a Rust keyword"),
+                    format!("`{a}` must be a snake_case field name that is not a Rust keyword (nested with dots: `supplier.code`)"),
                 );
             }
         }
@@ -2902,7 +2905,41 @@ impl<'a> Checker<'a> {
         let Step::Sql { table, joins, .. } = step else {
             return;
         };
-        let mut seen: Vec<&str> = vec![table.as_str()];
+        self.sql_joins_of(env, scope, path, table, joins);
+        // Two columns that would give the same field of the row.
+        let mut fields: HashSet<String> = HashSet::new();
+        let Step::Sql {
+            columns, column_as, ..
+        } = step
+        else {
+            return;
+        };
+        for (i, o) in env
+            .service
+            .sql_out_columns(table, joins, columns, column_as)
+            .iter()
+            .enumerate()
+        {
+            if !fields.insert(o.field.clone()) {
+                self.error(
+                    "E_SQL_COLUMN_CLASH",
+                    format!("{path}/columns/{i}"),
+                    format!("two columns give the field `{}` of the row", o.field),
+                );
+            }
+        }
+    }
+
+    /// The joins of a query on `table` (a step, a list of children): see [`Self::sql_joins`].
+    fn sql_joins_of(
+        &mut self,
+        env: &Env,
+        scope: &Scope,
+        path: &str,
+        table: &str,
+        joins: &[SqlJoin],
+    ) {
+        let mut seen: Vec<&str> = vec![table];
         for (i, j) in joins.iter().enumerate() {
             let jp = format!("{path}/joins/{i}");
             let Some(jt) = env.service.table(&j.table) else {
@@ -2969,28 +3006,6 @@ impl<'a> Checker<'a> {
             }
             seen.push(&j.table);
             self.tenant_scope(jt, scope, &jp);
-        }
-        // Two columns that would give the same field of the row.
-        let mut fields: HashSet<String> = HashSet::new();
-        let Step::Sql {
-            columns, column_as, ..
-        } = step
-        else {
-            return;
-        };
-        for (i, o) in env
-            .service
-            .sql_out_columns(table, joins, columns, column_as)
-            .iter()
-            .enumerate()
-        {
-            if !fields.insert(o.field.clone()) {
-                self.error(
-                    "E_SQL_COLUMN_CLASH",
-                    format!("{path}/columns/{i}"),
-                    format!("two columns give the field `{}` of the row", o.field),
-                );
-            }
         }
     }
 
@@ -3159,7 +3174,7 @@ impl<'a> Checker<'a> {
     fn sql_int(&mut self, scope: &Scope, e: &Expr, path: &str) {
         match e {
             Expr::Literal { value } if value.as_u64().is_some() => {}
-            Expr::Literal { .. } | Expr::Now => {
+            Expr::Literal { .. } | Expr::Now | Expr::Object { .. } => {
                 self.error("E_SQL_PAGE_VALUE", path, "a whole number, zero or more")
             }
             Expr::Raw { .. } => {
@@ -3240,15 +3255,27 @@ impl<'a> Checker<'a> {
             return;
         };
         self.check_var_name(var, &format!("{path}/bind"));
+        let read = step.sql_read().expect("an SQL step");
         let ty = match into {
             Some(schema) => {
-                self.sql_into(path, table, &outs, schema);
+                if read.is_shaped(self.project.message(schema)) {
+                    self.sql_shape(env, scope, path, &read, schema, &format!("{path}/into"), 0);
+                } else {
+                    self.sql_into(path, table, &outs, schema);
+                }
                 TypeRef {
                     repeated: *many,
                     ..TypeRef::message(schema)
                 }
             }
             None => {
+                if read.is_shaped(None) {
+                    self.error(
+                        "E_SQL_SHAPE_INTO",
+                        format!("{path}/into"),
+                        "nested fields, computed fields, aggregates and children fill a schema: choose the one the rows are converted into (`into`)",
+                    );
+                }
                 if *many {
                     self.error(
                         "E_SQL_MANY_INTO",
@@ -3432,18 +3459,31 @@ impl<'a> Checker<'a> {
                                 "a schema variable is never optional: its presence is implicit",
                             );
                         }
-                        if !matches!(value, Expr::Raw { .. }) {
+                        let built = match value {
+                            Expr::Raw { .. } | Expr::Path { .. } => true,
+                            Expr::Object { .. } => !*repeated,
+                            // A list starts empty, and `append` steps fill it.
+                            Expr::Literal { value } => {
+                                *repeated && value.as_array().is_some_and(|a| a.is_empty())
+                            }
+                            _ => false,
+                        };
+                        if !built {
                             self.error(
                                 "E_LET_VALUE",
                                 format!("{path}/value"),
-                                format!("a `{name}` variable is built with Rust code, e.g. `pb::{name} {{ .. }}`"),
+                                if *repeated {
+                                    format!("a list of `{name}` starts empty (`[]`) and is filled by `append` steps, or is another list")
+                                } else {
+                                    format!("a `{name}` variable is built with an `object`, field by field")
+                                },
                             );
                         }
                     }
                     _ if !TypeRef::scalar(value_type.clone()).is_simple_scalar() => self.error(
                         "E_LET_TYPE",
                         format!("{path}/valueType"),
-                        "variables hold a string, uuid, bool, int32, int64, float, double (alone, optional or as a list), or a schema built with Rust",
+                        "variables hold a string, uuid, bool, int32, int64, float, double (alone, optional or as a list), or a schema (alone or as a list)",
                     ),
                     _ => {}
                 }
@@ -3470,6 +3510,33 @@ impl<'a> Checker<'a> {
                     ),
                     Some(ty) => {
                         self.check_expr(scope, value, Some(&ty), &format!("{path}/value"));
+                    }
+                }
+                false
+            }
+            Step::Append { list, value, .. } => {
+                match scope.get(list).cloned() {
+                    None => self.error(
+                        "E_UNKNOWN_VAR",
+                        format!("{path}/list"),
+                        format!("unknown variable `{list}`"),
+                    ),
+                    Some(ty) if !ty.repeated => self.error(
+                        "E_APPEND_LIST",
+                        format!("{path}/list"),
+                        format!("`{list}` is a {ty}: an element is appended to a list"),
+                    ),
+                    Some(_) if !scope.is_mutable(list) => self.error(
+                        "E_ASSIGN_IMMUTABLE",
+                        format!("{path}/list"),
+                        format!("`{list}` cannot grow: tick `mutable` on its `let` step"),
+                    ),
+                    Some(ty) => {
+                        let item = TypeRef {
+                            repeated: false,
+                            ..ty
+                        };
+                        self.check_expr(scope, value, Some(&item), &format!("{path}/value"));
                     }
                 }
                 false
@@ -6516,6 +6583,29 @@ impl<'a> Checker<'a> {
             }
             Expr::Template { .. } | Expr::Call { .. } => {
                 self.check_typed_expr(scope, expr, expected, path)
+            }
+            Expr::Object { schema, fields } => {
+                let project = self.project;
+                let Some(msg) = project.message(schema) else {
+                    self.error(
+                        "E_UNKNOWN_MESSAGE",
+                        format!("{path}/schema"),
+                        format!("unknown message `{schema}`"),
+                    );
+                    return None;
+                };
+                self.assignments(msg, fields, scope, &format!("{path}/fields"));
+                let ty = TypeRef::message(schema.clone());
+                if let Some(to) = expected
+                    && (to.repeated || to.ty != ty.ty)
+                {
+                    self.error(
+                        "E_TYPE_MISMATCH",
+                        path,
+                        format!("an object `{schema}` stands where a {to} is expected"),
+                    );
+                }
+                Some(ty)
             }
         }
     }

@@ -124,6 +124,11 @@ ouvre celui qu'on lui donne. Ouvrir ou enregistrer un projet dans une fenêtre n
 déplace qu'une fenêtre : celle qui affichait le projet que l'agent quitte (à défaut, la dernière utilisée) ; avec
 plusieurs agents, donner à chacun son `-p`/`SB_PROJECT`.
 
+**Tout se règle dans la fenêtre.** Chaque champ d'une étape a ses widgets, y compris ceux qui portent une structure :
+champs calculés par la base, regroupements et mesures, agrégats et sous-listes lus d'une autre table, disjoncteur d'un
+appel, événement et réponse d'un contrôle qui refuse, période d'un quota. Ce que `sb patch` peut écrire dans une
+étape, sa carte le règle aussi.
+
 **Configurateur GraphQL.** Dans l'inspecteur d'un service, **Configurer le GraphQL** ouvre une page comme celle d'une
 route : à gauche ce que le service expose (les types lus de ses tables et leurs rôles, une mutation par route
 d'écriture et ses rôles ; pour une passerelle sans table, ses sources avec champs, relations et champs calculés, ses

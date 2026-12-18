@@ -1,0 +1,327 @@
+//! The nested reads of the showcase (`GET /tenant/purchase-orders` and `GET /tenant/purchase-orders/{id}`): what is
+//! generated for an object per row, a list of children, aggregates, a dictionary, free JSON and the page of a list.
+
+use crate::{GeneratedFile, generate};
+use sb_model::sample;
+
+fn files() -> Vec<GeneratedFile> {
+    generate(&sample::showcase()).unwrap()
+}
+
+fn text<'a>(files: &'a [GeneratedFile], path: &str) -> &'a str {
+    &files
+        .iter()
+        .find(|f| f.path == path)
+        .unwrap_or_else(|| panic!("missing {path}"))
+        .content
+}
+
+/// The query `name` of a `sql/` file, as PostgreSQL receives it.
+fn query(file: &str, name: &str) -> String {
+    let start = format!("pub const {name}: &str = ");
+    let line = file
+        .lines()
+        .find_map(|l| l.strip_prefix(&start))
+        .unwrap_or_else(|| panic!("no query {name} in\n{file}"));
+    serde_json::from_str(line.strip_suffix(';').unwrap()).unwrap()
+}
+
+const LIST_SQL: &str = "services/orders/src/sql/api/tenant/list_purchase_orders.rs";
+const LIST_FLOW: &str = "services/orders/src/flows/api/tenant/list_purchase_orders.rs";
+const ONE_SQL: &str = "services/orders/src/sql/api/tenant/purchase_orders/get_purchase_order.rs";
+const ONE_FLOW: &str = "services/orders/src/flows/api/tenant/purchase_orders/get_purchase_order.rs";
+
+#[test]
+fn a_nested_object_is_read_from_the_columns_of_a_join() {
+    let files = files();
+    let select = query(text(&files, LIST_SQL), "SELECT_PURCHASE_ORDERS_N7");
+    // The columns of the joined table are named after the path of the field they fill.
+    for part in [
+        r#"("suppliers"."supplier_id")::text AS "supplier.id""#,
+        r#""suppliers"."code" AS "supplier.code""#,
+        r#""warehouses"."name" AS "warehouse.name""#,
+        // Whether the left join found a row is read from the key it stands on.
+        r#"("warehouses"."warehouse_id" IS NOT NULL) AS "warehouse.__present""#,
+    ] {
+        assert!(select.contains(part), "{part}\n{select}");
+    }
+    // The supplier is joined for sure: no flag.
+    assert!(!select.contains("supplier.__present"), "{select}");
+    let flow = text(&files, LIST_FLOW);
+    assert!(flow.contains("supplier: Some(pb::SupplierRef {"), "{flow}");
+    assert!(
+        flow.contains(r#"warehouse: if row.try_get::<bool, _>("warehouse.__present")? {"#)
+            && flow.contains("Some(pb::WarehouseRef {"),
+        "{flow}"
+    );
+}
+
+#[test]
+fn the_rule_of_every_table_holds_in_the_joins_the_children_and_the_aggregates() {
+    let files = files();
+    let sql = text(&files, LIST_SQL);
+    let select = query(sql, "SELECT_PURCHASE_ORDERS_N7");
+    for part in [
+        // A joined table: its tenant and its soft delete, in the join (a left join stays one).
+        r#"INNER JOIN "suppliers" ON "purchase_orders"."supplier_id" = "suppliers"."supplier_id" AND "suppliers"."tenant_id" = $1 AND "suppliers"."deleted_at" IS NULL"#,
+        r#"LEFT JOIN "warehouses" ON "purchase_orders"."warehouse_id" = "warehouses"."warehouse_id" AND "warehouses"."tenant_id" = $2"#,
+        r#"WHERE "purchase_orders"."tenant_id" = $3 AND "purchase_orders"."deleted_at" IS NULL"#,
+        // An aggregate per row: the tenant of the table it counts.
+        r#"(SELECT count(*) FROM "purchase_order_lines" WHERE "purchase_order_lines"."po_id" = "purchase_orders"."po_id" AND "purchase_order_lines"."tenant_id" = $11)"#,
+    ] {
+        assert!(select.contains(part), "{part}\n{select}");
+    }
+    // The total counts the same rows as the page.
+    let count = query(sql, "COUNT_PURCHASE_ORDERS_N7");
+    assert!(
+        count.contains(r#""suppliers"."deleted_at" IS NULL"#)
+            && count.ends_with(r#"WHERE "purchase_orders"."tenant_id" = $3 AND "purchase_orders"."deleted_at" IS NULL"#),
+        "{count}"
+    );
+    // The children, and the rows an aggregate step groups.
+    let lines = query(sql, "SELECT_PURCHASE_ORDER_LINES_N7_LINES");
+    assert!(
+        lines.contains(r#"= ANY($1::bigint[]) AND "purchase_order_lines"."tenant_id" = $2"#),
+        "{lines}"
+    );
+    let by_status = query(sql, "AGGREGATE_PURCHASE_ORDERS_N8");
+    assert!(
+        by_status.contains(r#"WHERE "tenant_id" = $1 AND "deleted_at" IS NULL GROUP BY 1"#),
+        "{by_status}"
+    );
+    let stats = query(text(&files, ONE_SQL), "AGGREGATE_PURCHASE_ORDER_LINES_D7");
+    assert!(
+        stats.ends_with(r#"WHERE "po_id" = $1 AND "tenant_id" = $2"#),
+        "{stats}"
+    );
+    // Every tenant is bound, in the order of the query.
+    let flow = text(&files, LIST_FLOW);
+    let run = &flow[flow
+        .find("sqlx::query(sql::SELECT_PURCHASE_ORDERS_N7)")
+        .unwrap()..];
+    let run = &run[..run.find(".fetch_all").unwrap()];
+    assert_eq!(run.matches(".bind(").count(), 15, "{run}");
+    assert_eq!(run.matches(".bind(&tenant_id)").count(), 6, "{run}");
+}
+
+#[test]
+fn the_children_of_a_whole_page_are_read_in_one_query() {
+    let files = files();
+    let flow = text(&files, LIST_FLOW);
+    // Two queries for the rows, whatever their number: the page, then the lines of all its rows. Nothing is read in the
+    // loop that builds the rows.
+    assert_eq!(
+        flow.matches("sqlx::query(sql::SELECT_").count(),
+        2,
+        "{flow}"
+    );
+    let children = flow
+        .find("sqlx::query(sql::SELECT_PURCHASE_ORDER_LINES_N7_LINES)")
+        .unwrap();
+    let rows = flow
+        .find("let orders: Vec<pb::PurchaseOrderItem> = orders_sql_rows")
+        .unwrap();
+    assert!(children < rows, "{flow}");
+    assert!(
+        !flow[rows..].contains("SELECT_PURCHASE_ORDER_LINES"),
+        "{flow}"
+    );
+    // An empty page reads no child at all.
+    assert!(
+        flow.contains("let orders_lines_rows = if orders_lines_keys.is_empty() {"),
+        "{flow}"
+    );
+    // The rows are handed to their parent by its key.
+    assert!(
+        flow.contains("std::collections::HashMap<i64, Vec<pb::PurchaseOrderLine>>")
+            && flow.contains("Some(key) => orders_lines.get(&key).cloned().unwrap_or_default(),"),
+        "{flow}"
+    );
+    let sql = text(&files, LIST_SQL);
+    let select = query(sql, "SELECT_PURCHASE_ORDERS_N7");
+    assert!(
+        select.contains(r#""purchase_orders"."po_id" AS "__key_0""#),
+        "{select}"
+    );
+    let lines = query(sql, "SELECT_PURCHASE_ORDER_LINES_N7_LINES");
+    assert!(
+        lines.contains(r#""purchase_order_lines"."po_id" AS "__parent""#)
+            && lines.ends_with(r#"ORDER BY "purchase_order_lines"."sku""#),
+        "{lines}"
+    );
+}
+
+#[test]
+fn aggregates_and_computed_fields_are_written_in_sql() {
+    let files = files();
+    let sql = text(&files, LIST_SQL);
+    let select = query(sql, "SELECT_PURCHASE_ORDERS_N7");
+    for part in [
+        // A count with a filter that compares two columns; a sum of a product, 0 without a row.
+        r#"count(*) FILTER (WHERE ("purchase_order_lines"."received_qty" >= "purchase_order_lines"."ordered_qty"))"#,
+        r#"COALESCE(sum(("purchase_order_lines"."ordered_qty" * "purchase_order_lines"."unit_price")), 0)"#,
+        // A boolean and a value by cases; the values of the flow are parameters, never text in the query.
+        r#"(COALESCE((("purchase_orders"."expected_at" < now()) AND ("purchase_orders"."status" <> $4::text)), $5::boolean))::boolean AS "is_late""#,
+        r#"CASE WHEN ("purchase_orders"."status" = $6::text) THEN $7::text WHEN ("purchase_orders"."status" = $8::text) THEN $9::text ELSE $10::text END AS "progress""#,
+        // Free JSON as text; a jsonb array as a list of texts.
+        r#"("purchase_orders"."conditions")::text AS "conditions""#,
+        r#"ARRAY(SELECT jsonb_array_elements_text("purchase_orders"."tags"))::text[]"#,
+        // A numeric key stays a number.
+        r#""purchase_orders"."po_id" AS "id""#,
+    ] {
+        assert!(select.contains(part), "{part}\n{select}");
+    }
+    assert!(
+        !select.contains("'received'") && !select.contains("not_started"),
+        "{select}"
+    );
+    // A group as a dictionary, and as rows per day in a time zone.
+    assert_eq!(
+        query(sql, "AGGREGATE_PURCHASE_ORDERS_N8"),
+        r#"SELECT COALESCE("purchase_orders"."status", '') AS "key", (count(*))::bigint AS "value" FROM "purchase_orders" WHERE "tenant_id" = $1 AND "deleted_at" IS NULL GROUP BY 1 ORDER BY 1"#
+    );
+    assert!(
+        query(sql, "AGGREGATE_PURCHASE_ORDERS_N9").starts_with(
+            r#"SELECT to_char(date_trunc('day', "purchase_orders"."created_at" AT TIME ZONE 'Europe/Paris'), 'YYYY-MM-DD') AS "date", (count(*))::bigint AS "count" FROM"#
+        )
+    );
+    // Measures over the rows of one order: a maximum stays null without a row.
+    let stats = query(text(&files, ONE_SQL), "AGGREGATE_PURCHASE_ORDER_LINES_D7");
+    assert!(
+        stats.contains(r#"(max("purchase_order_lines"."unit_price"))::bigint AS "highest_price""#)
+            && stats.contains(r#"(COALESCE(sum("purchase_order_lines"."ordered_qty"), 0))::bigint AS "ordered_qty""#),
+        "{stats}"
+    );
+    let flow = text(&files, LIST_FLOW);
+    assert!(
+        flow.contains("let by_status: std::collections::BTreeMap<String, i64> ="),
+        "{flow}"
+    );
+}
+
+#[test]
+fn an_answer_is_composed_of_objects_and_a_list_grows_in_a_loop() {
+    let files = files();
+    let list = text(&files, LIST_FLOW);
+    assert!(
+        list.contains("page: Some(pb::PageInfo {")
+            && list.contains("total_pages: eda_runtime::logic::page_count(total, size),"),
+        "{list}"
+    );
+    let one = text(&files, ONE_FLOW);
+    assert!(
+        one.contains("let mut pending: Vec<pb::PendingLine> = vec![];")
+            && one.contains("pending.push(pb::PendingLine {"),
+        "{one}"
+    );
+    // No step of these two routes is Rust written by hand.
+    let p = sample::showcase();
+    for route in ["list_purchase_orders", "get_purchase_order"] {
+        let r = p.services[0]
+            .routes
+            .iter()
+            .find(|r| r.name == route)
+            .unwrap();
+        let json = serde_json::to_string(&r.steps).unwrap();
+        assert!(
+            !json.contains(r#""type":"code""#) && !json.contains(r#""kind":"raw""#),
+            "{route}"
+        );
+    }
+}
+
+#[test]
+fn the_contracts_say_the_shape_and_keep_free_json_as_it_is() {
+    let files = files();
+    let proto = files
+        .iter()
+        .find(|f| f.path.ends_with(".proto") && f.content.contains("message PurchaseOrderItem {"))
+        .expect("the proto of the API schemas");
+    for part in [
+        "SupplierRef supplier = ",
+        // (A message of proto3 is absent or there: `optional` is not written.)
+        "WarehouseRef warehouse = ",
+        "repeated PurchaseOrderLine lines = ",
+        "optional string conditions = ",
+        "repeated string tags = ",
+        "map<string, int64> by_status = ",
+        "PageInfo page = ",
+    ] {
+        assert!(proto.content.contains(part), "{part}\n{}", proto.content);
+    }
+    let build = text(&files, "contracts/build.rs");
+    assert!(
+        build.contains(r#".btree_map(".")"#) && build.contains("json_raw::value_opt"),
+        "{build}"
+    );
+    assert!(text(&files, "contracts/src/lib.rs").contains("pub mod json_raw;"));
+    // A project without free JSON nor dictionary has none of it.
+    let plain = generate(&sample::orders()).unwrap();
+    assert!(!plain.iter().any(|f| f.path == "contracts/src/json_raw.rs"));
+    assert!(!text(&plain, "contracts/build.rs").contains("btree_map"));
+}
+
+#[test]
+fn the_openapi_document_describes_the_nested_answer() {
+    let files = files();
+    let doc: serde_json::Value = serde_json::from_str(
+        &files
+            .iter()
+            .find(|f| {
+                f.path.ends_with("orders/openapi.json") || f.path.ends_with("orders.openapi.json")
+            })
+            .or_else(|| {
+                files.iter().find(|f| {
+                    f.path.ends_with("openapi.json") && f.content.contains("PurchaseOrdersPage")
+                })
+            })
+            .expect("the OpenAPI document of the service")
+            .content,
+    )
+    .unwrap();
+    let schemas = &doc["components"]["schemas"];
+    let reference =
+        |name: &str| serde_json::json!({"$ref": format!("#/components/schemas/{name}")});
+    let answer = &doc["paths"]["/tenant/purchase-orders"]["get"]["responses"]["200"]["content"]["application/json"]
+        ["schema"];
+    assert_eq!(*answer, reference("PurchaseOrdersPage"), "{answer}");
+    let page = &schemas["PurchaseOrdersPage"]["properties"];
+    assert_eq!(page["items"]["items"], reference("PurchaseOrderItem"));
+    assert_eq!(page["page"], reference("PageInfo"));
+    assert_eq!(page["by_status"]["type"], "object");
+    assert!(
+        page["by_status"]["additionalProperties"].is_object(),
+        "{page}"
+    );
+    assert_eq!(page["per_day"]["items"], reference("DayCount"));
+    for field in ["number", "size", "total_items", "total_pages"] {
+        assert!(
+            schemas["PageInfo"]["properties"][field].is_object(),
+            "{field}"
+        );
+    }
+    let item = &schemas["PurchaseOrderItem"]["properties"];
+    assert_eq!(item["supplier"], reference("SupplierRef"));
+    // An object that may be absent is `null`, said so.
+    assert_eq!(
+        item["warehouse"],
+        serde_json::json!({"anyOf": [reference("WarehouseRef"), {"type": "null"}]})
+    );
+    assert_eq!(item["lines"]["items"], reference("PurchaseOrderLine"));
+    assert_eq!(item["tags"]["items"]["type"], "string");
+    // Free JSON: any value.
+    assert_eq!(item["conditions"], serde_json::json!({}));
+    // The key is a number of JSON.
+    assert_eq!(item["id"]["type"], "integer");
+    for field in ["id", "code", "name"] {
+        assert_eq!(
+            schemas["SupplierRef"]["properties"][field]["type"], "string",
+            "{field}"
+        );
+    }
+    let detail = &schemas["PurchaseOrderDetail"]["properties"];
+    assert_eq!(detail["order"], reference("PurchaseOrderHead"));
+    assert_eq!(detail["lines"]["items"], reference("PurchaseOrderLine"));
+    assert_eq!(detail["stats"], reference("PurchaseOrderStats"));
+    assert_eq!(detail["pending"]["items"], reference("PendingLine"));
+}

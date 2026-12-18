@@ -18,7 +18,7 @@ fn internal<T>(msg: impl Into<String>) -> Result<T, CodegenError> {
 /// Rust type of a plain scalar (used by `Let`).
 pub fn rust_scalar(ty: &FieldType) -> &'static str {
     match ty {
-        FieldType::String | FieldType::Uuid => "String",
+        FieldType::String | FieldType::Uuid | FieldType::Json => "String",
         FieldType::Bool => "bool",
         FieldType::Int32 => "i32",
         FieldType::Int64 => "i64",
@@ -33,6 +33,9 @@ pub fn rust_scalar(ty: &FieldType) -> &'static str {
 pub fn rust_let_type(ty: &FieldType, optional: bool, repeated: bool) -> String {
     let base = match ty {
         FieldType::Message { name } => format!("pb::{name}"),
+        FieldType::Map { value } => {
+            format!("std::collections::BTreeMap<String, {}>", rust_scalar(value))
+        }
         other => rust_scalar(other).to_string(),
     };
     match (optional, repeated) {
@@ -213,6 +216,11 @@ pub fn lower(
         }
         Expr::Raw { code } => Ok(code.trim().to_string()),
         Expr::Now => internal("`now()` only exists in an SQL step"),
+        // The field of a schema that holds another one is an `Option` in the generated code.
+        Expr::Object { schema, fields } => Ok(format!(
+            "Some({})",
+            struct_literal(project, scope, schema, fields)?
+        )),
         Expr::Template { .. } | Expr::Call { .. } => {
             let got = expr_type(project, scope, expr, Some(to))
                 .map_err(CodegenError::Internal)?
@@ -226,6 +234,35 @@ pub fn lower(
                 internal(format!("a {got} cannot fill a {to}"))
             }
         }
+    }
+}
+
+/// Code for `expr` as the value of a variable of type `to`. A schema variable holds the schema itself, where a field
+/// of that type holds an `Option` of it: an object is written bare, a field read is its value or the default.
+pub fn lower_bare(
+    project: &Project,
+    scope: &Scope,
+    expr: &Expr,
+    to: &TypeRef,
+) -> Result<String, CodegenError> {
+    if !to.is_message() || to.repeated {
+        return lower(project, scope, expr, to);
+    }
+    match expr {
+        Expr::Object { schema, fields } => struct_literal(project, scope, schema, fields),
+        Expr::Path { path } => {
+            let rp = resolve_path(project, scope, path).map_err(CodegenError::Internal)?;
+            if rp.ty != *to {
+                return internal(format!("`{path}` ({}) cannot fill a {to}", rp.ty));
+            }
+            let code = path_code(&rp);
+            Ok(if rp.is_bare_message() {
+                code
+            } else {
+                format!("{code}.unwrap_or_default()")
+            })
+        }
+        _ => lower(project, scope, expr, to),
     }
 }
 
@@ -447,6 +484,14 @@ fn call_code(
             let from = typed(project, scope, &args[0])?;
             format!("{}.len() as i64", receiver(&arg(0, &from)?))
         }
+        PageCount => {
+            let int = TypeRef::scalar(FieldType::Int64);
+            format!(
+                "eda_runtime::logic::page_count({}, {})",
+                arg(0, &int)?,
+                arg(1, &int)?
+            )
+        }
     })
 }
 
@@ -567,7 +612,11 @@ pub fn condition_code(
                         lower(project, scope, e, &t)
                     }
                     (
-                        Expr::Path { .. } | Expr::Now | Expr::Call { .. } | Expr::Template { .. },
+                        Expr::Path { .. }
+                        | Expr::Now
+                        | Expr::Call { .. }
+                        | Expr::Template { .. }
+                        | Expr::Object { .. },
                         None,
                     ) => internal("unresolved comparison side"),
                 }

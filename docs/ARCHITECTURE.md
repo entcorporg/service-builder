@@ -43,6 +43,10 @@ vérité : le canvas, l'inspecteur et le code généré en sont des vues.
   protobuf ; chaque champ a un **numéro stable** (`tag`) : une fois des événements écrits dans Kafka,
   renuméroter casserait les consumers. L'éditeur attribue un numéro à la création et ne le réutilise pas tant que le
   champ existe ; le générateur numérote les champs sans `tag` dans l'ordre.
+  Deux types de champ servent aux réponses : **JSON libre** (`{"kind":"json"}` : n'importe quelle valeur JSON, rendue telle
+  quelle ; c'est un texte JSON en protobuf et dans les flux, et `{}` dans OpenAPI) et **dictionnaire**
+  (`{"kind":"map","value":<type simple>}` : `map<string, V>` en protobuf, un objet JSON aux clés triées, `additionalProperties`
+  dans OpenAPI ; ni optionnel ni liste).
 - **Topics** : un topic transporte exactement un type de message ; un champ clé optionnel donne la clé de partition
   (l'ordre est garanti par clé).
   Un topic déclare ses **producteurs** : les services propriétaires de l'événement. Une étape *Publier* dans un
@@ -105,6 +109,14 @@ la validation et la génération.
   `E_PRESENCE_TYPE`), `empty` (un texte ou une liste, `E_EMPTY_TYPE`), `in` (une valeur parmi une liste de
   valeurs du même type simple) et `test` (une valeur booléenne : une variable, ou `contains(...)`). Un groupe vide
   vaut vrai (`and`) ou faux (`or`) et donne `W_EMPTY_LOGIC`.
+- **Objet** : `{"kind":"object","schema":"PageInfo","fields":[{"field":"number","value":<expr>}, ...]}` construit une valeur
+  d'un schéma champ par champ, partout où ce schéma est attendu : un `let`, un champ de `respond` (donc un objet imbriqué
+  dans la réponse, sur plusieurs niveaux), un élément ajouté à une liste. Chaque champ est typé comme une affectation
+  (`E_UNKNOWN_FIELD`, `E_TYPE_MISMATCH`) ; un champ non cité prend sa valeur par défaut. `pageCount(total, taille)` donne le
+  nombre de pages (int64, 0 pour aucune ligne) : `{items, page: {number, size, total_items, total_pages}}` s'écrit ainsi.
+- **Liste qui grandit** : `{"type":"append","list":"lignes","value":<expr>}` ajoute un élément à une variable liste
+  **modifiable** (`let` avec `repeated` et `mutable`, littéral `[]` pour une liste de schémas), y compris dans un `forEach`
+  (`E_APPEND_LIST`, `E_ASSIGN_IMMUTABLE`, `E_TYPE_MISMATCH`).
 - **Réassignation** : un `let` avec `"mutable": true` peut recevoir une autre valeur par `{"type":"assign","name":"x","value":<expr>}`, y compris dans une condition ou une boucle (du même type ; sinon `E_ASSIGN_IMMUTABLE` ou `E_UNKNOWN_VAR`).
 - **Boucle** : `{"type":"forEach","item":"ligne","list":<expr>,"steps":[...]}` répète les étapes pour chaque élément
   d'une liste (un champ répété, une variable liste, les lignes d'un `sql` avec `many`). `item` est une variable du
@@ -115,6 +127,7 @@ la validation et la génération.
   une fois par élément ; la liste doit être typée (`E_FOREACH_LIST`). Génération : `for item in liste.clone() { .. }`.
 
 Syntaxe compacte (`sb_app::stepform`) : `add(input.qty, 1)`, `default(input.note, "-")`,
+`object(PageInfo, number = number, total_pages = pageCount(total, size))`,
 `template("Commande {input.id}")` ; conditions `a == 1 and not b is empty`, `x is present`, `x is absent`,
 `x in ["a", "b"]`, `contains(a, "x")`, avec parenthèses (`or` lie moins fort que `and`). Dans une opération, le Rust brut
 s'écrit `rust("code")`. Dans l'interface, tout se choisit (modes *Texte* et *Opération* de chaque valeur, éditeur de
@@ -618,7 +631,7 @@ tables, des listes), « Construire la réponse par la logique » ajoute une vari
 remplie en Rust avec `tx`, dont chaque champ alimente la réponse ; le bloc SQL le fait sans écrire de Rust. Une variable peut en effet porter un schéma entier,
 construit en Rust (`E_LET_VALUE` si on essaie autre chose). « ← Architecture » ramène au canvas.
 
-Pas encore : agrégats (`GROUP BY`, `SUM`) et jointure d'une table à elle-même dans le bloc SQL (une requête plus riche s'écrit en Rust avec `tx`) ; les appels d'une API externe ont leur propre étape (*Appeler une API HTTP*).
+Une réponse imbriquée ou agrégée (sous-objets, sous-listes, compteurs, `GROUP BY`, page) se compose avec le bloc SQL et l'étape « Répondre », sans Rust : voir [Tables et bloc SQL](#tables-et-bloc-sql). Pas encore : `HAVING` et jointure d'une table à elle-même (une requête plus riche s'écrit en Rust avec `tx`) ; les appels d'une API externe ont leur propre étape (*Appeler une API HTTP*).
 
 ### Tables et bloc SQL
 
@@ -729,7 +742,8 @@ Le bloc **SQL** est un bloc de logique à part entière. Il lit une table du ser
   cochées, donc `order.status` est proposé dans les étapes suivantes (et refusé si la colonne n'est plus cochée,
   `E_UNKNOWN_PATH`). Une colonne nullable donne un champ optionnel ; `timestamp` et `jsonb` se lisent en
   texte (ISO 8601 pour les dates), `uuid` comme un `uuid`. Une seule ligne (`404` si aucune ne correspond) ou **plusieurs** (liste, à convertir vers
-  un schéma avec « Vers un schéma » : les colonnes de même nom remplissent ses champs, `E_SQL_INTO_FIELD` sinon),
+  un schéma avec « Vers un schéma » : les colonnes de même nom remplissent ses champs, `E_SQL_INTO_FIELD` sinon ; pour des
+  sous-objets, des sous-listes et des agrégats, voir « Réponses imbriquées et agrégées » plus bas),
   avec tri et limite. À la création du bloc, la condition est déjà posée : la clé primaire est rapprochée de la
   valeur de même nom dans la requête (`order_id = input.order_id`).
 - **Insérer / Modifier / Supprimer** : les valeurs sont typées par leur colonne, une colonne obligatoire sans défaut
@@ -797,6 +811,57 @@ Le bloc **SQL** est un bloc de logique à part entière. Il lit une table du ser
   post reste), jointure interne, `IN`, décalage, tri `DESC` puis `ASC`, trois pages de curseur sans doublon ni trou avec total et
   « page suivante », jokers échappés, bornes (0 donne une ligne, une taille énorme donne `limit`), isolation de deux tenants.
   Non vérifié : de gros volumes (aucun index n'est créé pour un tri ou une jointure : c'est à l'auteur, dans la vue Tables).
+
+**Réponses imbriquées et agrégées** (une lecture `select` « vers un schéma », ou `op: aggregate`). Tout ce qui suit est
+typé de la colonne au champ, sans *Code Rust* ; la vitrine le montre (`sample::add_nested_reads` : `GET
+/tenant/purchase-orders` et `GET /tenant/purchase-orders/{id}`).
+
+- **Sous-objet par ligne** : le nom de champ d'une colonne (`columnAs`) peut être un **chemin** dans le schéma `into` :
+  `{"suppliers.code": "supplier.code"}` remplit le champ `code` du champ `supplier` (un schéma), sur autant de niveaux que le
+  schéma en a. Les colonnes viennent d'une table jointe ou de la table du bloc (un groupe de colonnes). Tous les champs du schéma
+  imbriqué sont à remplir (`E_SQL_INTO_FIELD` dit lequel manque, ou lequel n'a pas le type de sa colonne). Quand toutes les
+  colonnes d'un sous-objet viennent d'une même table **jointe à gauche**, le champ doit être optionnel et vaut `null` sans
+  correspondance (la présence est lue sur la colonne de la jointure, pas devinée d'après des colonnes nulles) ; sinon ce sont ses
+  champs qui doivent accepter l'absence. En JSON, un champ schéma absent s'écrit `null`, il n'est pas omis.
+- **Champs calculés** (`computed` : `[{field, expr}]`) : une expression SQL typée (`SqlExpr`, `kind`) : `column`, `value` (une
+  valeur du flux, passée en paramètre, ou `now`), `arith` (`add`, `sub`, `mul`, `div` sur deux nombres du même type), `compare`,
+  `and` (`all`), `or` (`any`), `not`, `isNull`, `case` (`cases: [{when, then}]`, `otherwise`), `coalesce` (`args`) et `bucket`
+  (une date ramenée au jour, à la semaine ou au mois d'un fuseau : `unit`, `timeZone`, texte `AAAA-MM-JJ`). Un littéral prend le
+  type de l'autre côté. Une expression qui peut être nulle demande un champ optionnel (`coalesce` l'évite). `E_SQL_EXPR` dit
+  ce qui ne se type pas ; le Rust brut y est refusé.
+- **Agrégats par ligne** (`aggregates` : `[{field, func, table, on, expr?, filter?, where?}]`) : `count`, `sum`, `min`, `max`,
+  `avg` sur les lignes d'**une autre table** rattachées à la ligne (`on` : colonne de la ligne, `refColumn` de la table comptée),
+  avec un filtre (`filter`, une `SqlExpr` booléenne sur la table comptée : `received_qty >= ordered_qty`) et une valeur
+  (`expr` : `ordered_qty * unit_price`). Ce sont des sous-requêtes corrélées dans la même requête : pas de produit cartésien
+  entre deux agrégats, pas de requête par ligne. `count` donne un int64 ; `sum` le type de sa valeur, 0 sans ligne ; `avg` un
+  double ; `min`, `max` et `avg` sont nuls sans ligne (champ optionnel). `E_SQL_AGG_TABLE` (la table est déjà dans la requête),
+  `E_SQL_AGG_ON`, `E_SQL_AGG_FUNC`.
+- **Sous-liste par ligne** (`children` : `[{field, table, on, columns, columnAs, joins, where, orderBy, descending, thenBy,
+  computed, aggregates, children}]`) : un champ liste d'un schéma, rempli par les lignes d'une table enfant, elles-mêmes avec
+  jointures, sous-objets, champs calculés, agrégats et sous-listes. Le générateur lit les enfants de **toute la page en une
+  requête** (`WHERE clé = ANY($1)`, puis distribution par clé en mémoire) : une liste de N lignes avec une sous-liste coûte deux
+  requêtes, pas N + 1 ; une page vide n'en lit aucune. Le lien est une seule paire de colonnes de type simple
+  (`E_SQL_CHILD_ON`). Pas de `limit` par parent : tous les enfants des lignes de la page sont lus.
+- **`op: aggregate`** : `measures` (`[{field, func, expr?, filter?}]`) sur les lignes du bloc (mêmes conditions et jointures
+  qu'un select). Sans `groupBy` : **une ligne** vers le schéma `into` (`count/sum/min/max/avg` globaux). Avec `groupBy`
+  (`[{field, expr}]`) : une **liste** (`many`, une ligne par groupe, triée par ses clés), ou, avec `dictionary: true`, un
+  **dictionnaire** clé → valeur (une clé, une mesure qui n'est jamais nulle) dans une variable `map<string, V>`. Un regroupement
+  par jour d'un fuseau est une clé `bucket`. `E_SQL_AGG_MEASURES`, `E_SQL_AGG_MANY`, `E_SQL_AGG_ROWS` (ni colonnes ni tri ni
+  page), `E_SQL_AGG_DICTIONARY`, `E_SQL_AGG_OP` (ces champs hors d'un `aggregate`).
+- **Types lus** : une colonne `jsonb` remplit un champ **JSON libre** (`{"kind":"json"}`, rendu tel quel dans la réponse) ou une
+  **liste de valeurs simples** (un tableau JSON ; autre chose donne une liste vide) ; une clé `bigint` reste un nombre JSON.
+- **Les règles de chaque table tiennent partout** : `tenantColumn` et `softDelete` sont posés par le générateur sur la table
+  du bloc, dans le `ON` de chaque jointure, dans chaque agrégat par ligne et dans la requête de chaque sous-liste (et ses propres
+  jointures). `E_TENANT_SCOPE` si la variable du tenant manque.
+- Codes d'usage : `E_SQL_SHAPE_INTO` (une lecture en forme remplit un schéma), `E_SQL_SHAPE_OP` (un `select` seulement).
+- Vérifié sur le code généré avec PostgreSQL 16 (`scripts/verify-nested-reads.sh`, 24 contrôles sur les requêtes telles que
+  le générateur les écrit) : sous-objet d'une jointure interne, `null` d'une jointure à gauche sans correspondance ou dont la
+  correspondance est d'un autre tenant, compteur, compteur filtré et somme d'un produit par ligne dans le tenant, booléen et
+  valeur par cas, JSON libre, liste depuis `jsonb`, page et total, enfants de toute la page en une requête et jamais ceux d'un
+  autre tenant, dictionnaire, jours de Paris (23 h 30 UTC est le lendemain), mesures sur aucune ligne (zéros, maximum nul).
+  Non vérifié : de gros volumes (un index sur la colonne du lien d'une table enfant est à l'auteur), et le service entier
+  lancé derrière HTTP sur ces deux routes (le code généré compile, ses requêtes sont celles vérifiées).
+- Pas encore : `HAVING`, jointure d'une table à elle-même, `limit` par parent dans une sous-liste, `count(distinct)`.
 
 Les requêtes sont paramétrées (`$1`, `$2`…) : aucune valeur n'est collée dans le SQL. Techniquement, la ligne lue par un
 bloc est un message dérivé (`OrdersRowH6`) que `Project::with_sql_rows` ajoute au projet avant la validation et la
@@ -1330,7 +1395,7 @@ flowchart LR
 - **Étape Code Rust** : `tx` est disponible pour écrire ses propres données. Un `return` anticipé doit appeler
   `tx.commit().await?` avant, sinon tout est annulé (événements compris).
 
-Ce qui n'est pas modélisé s'écrit à la main dans une étape *Code Rust* : un agrégat ou une jointure d'une table à elle-même, un corps JSON imbriqué pour un appel à une API externe.
+Ce qui n'est pas modélisé s'écrit à la main dans une étape *Code Rust* : un `HAVING` ou une jointure d'une table à elle-même, un corps JSON imbriqué pour un appel à une API externe.
 
 ### Pourquoi générer plutôt qu'interpréter ?
 
@@ -1573,6 +1638,16 @@ projet ouvert qu'aucune fenêtre n'affiche, puis les récents dans l'ordre. Enre
 remonte le projet dans les récents sans changer `state.last`, qui ne bouge qu'à l'ouverture d'un projet ou sur
 `sb use`. Un `sb use` écrit `state.used` (`seq`, `from`, `to`) ; `Store::follows` désigne l'unique fenêtre qui
 l'affiche : celle qui montrait `from`, sinon la dernière utilisée, et aucune si une fenêtre montre déjà `to`.
+
+**Tout champ d'une étape se règle dans la fenêtre.** Le formulaire d'une étape vient du schéma JSON du modèle
+(`stepform::specs`), donc tout champ y figure ; ceux qui portent une structure ont chacun leurs widgets, dans
+`stepjson.rs` (cookies, conditions, jointures, curseur…) et `stepshape.rs` : valeur calculée par la base (`SqlExpr`,
+éditée en arbre : colonne, valeur, calcul, comparaison, et/ou/non, est nul, selon le cas, premier non nul, période),
+champs calculés, clés de regroupement, mesures, agrégats et sous-listes lus d'une autre table (une sous-liste se règle
+comme une lecture, récursivement), disjoncteur d'un appel, événement et réponse d'un contrôle qui refuse, réponse à
+un autre émetteur, période d'un quota. `stepjson::has_editor` dit lesquels, et un test refuse qu'un champ structuré
+reste sans éditeur (il ne se réglerait alors que par `sb patch`). Une valeur pas encore choisie s'écrit `?` dans la
+forme texte d'une expression (`stepform`), pour qu'une opération se construise opérande par opérande.
 
 **Configurateur GraphQL** (`pages/graphql.rs`, `Page::Graphql`). Une page par service, ouverte depuis son inspecteur
 ou depuis un problème dont le pointeur passe par `graphql*` : à gauche la configuration (rôles des tables et des

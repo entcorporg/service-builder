@@ -79,7 +79,7 @@ fn steps(base: &str, list: &[Step], out: &mut Vec<Diagnostic>) {
         }
         match step {
             Step::Log { .. } | Step::Include { .. } => {}
-            Step::Let { value, .. } | Step::Assign { value, .. } => {
+            Step::Let { value, .. } | Step::Assign { value, .. } | Step::Append { value, .. } => {
                 expr(value, &format!("{path}/value"), out)
             }
             Step::Publish { payload, .. } => assignments(payload, &format!("{path}/payload"), out),
@@ -471,6 +471,7 @@ fn expr(e: &Expr, path: &str, out: &mut Vec<Diagnostic>) {
                 expr(a, &format!("{path}/args/{i}"), out);
             }
         }
+        Expr::Object { fields, .. } => assignments(fields, &format!("{path}/fields"), out),
         _ => {}
     }
 }

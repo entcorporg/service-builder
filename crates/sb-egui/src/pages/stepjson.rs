@@ -20,7 +20,7 @@ use crate::app::App;
 use crate::theme::*;
 use crate::widgets;
 
-const OPS: [(&str, CmpOp); 6] = [
+pub(super) const OPS: [(&str, CmpOp); 6] = [
     ("=", CmpOp::Eq),
     ("≠", CmpOp::Ne),
     (">", CmpOp::Gt),
@@ -29,7 +29,7 @@ const OPS: [(&str, CmpOp); 6] = [
     ("≤", CmpOp::Le),
 ];
 
-const STATUSES: [(u16, &str); 9] = [
+pub(super) const STATUSES: [(u16, &str); 9] = [
     (400, "requête invalide"),
     (401, "non authentifié"),
     (403, "interdit"),
@@ -41,16 +41,48 @@ const STATUSES: [(u16, &str); 9] = [
     (503, "indisponible"),
 ];
 
-fn small(ui: &mut Ui, text: &str) {
+pub(super) fn small(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(11.0).color(FAINT));
 }
 
 /// Gives the control the width left, minus `reserve` for what comes after it on the line.
-fn fill<R>(ui: &mut Ui, reserve: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub(super) fn fill<R>(ui: &mut Ui, reserve: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     let w = (ui.available_width() - reserve).max(60.0);
     let h = ui.spacing().interact_size.y;
     ui.allocate_ui_with_layout(Vec2::new(w, h), Layout::left_to_right(Align::Center), add)
         .inner
+}
+
+/// Whether a field of a step is edited with widgets of its own here. `table`: the step names a table of the service
+/// (the fields of a query are edited against its columns). A field that holds a structure and has none could only be
+/// set in the project file: a test keeps that from happening.
+pub fn has_editor(kind: &str, key: &str, spec_kind: &Kind, table: bool) -> bool {
+    match (kind, key) {
+        ("respond", "cookies")
+        | ("respond", "headers")
+        | ("sql", "where")
+        | ("sql", "missing")
+        | ("verifyJwt", "source")
+        | ("verifyJwt", "schema")
+        | ("cacheGet" | "cacheSet" | "cacheUpdate", "schema")
+        | ("sql", "into") => true,
+        ("hashPassword" | "verifyPassword", "weakness") => true,
+        ("httpCall", "auth" | "response" | "onError" | "bodyFormat") => true,
+        ("sql", "values") => table,
+        ("sql", "table") => true,
+        (
+            "sql",
+            "columns" | "conflict" | "columnAs" | "orderBy" | "joins" | "thenBy" | "cursor",
+        ) => table,
+        ("sql", "computed" | "groupBy" | "measures" | "aggregates" | "children") => table,
+        ("callRpc" | "httpCall", "circuit") => true,
+        ("checkQuota", "period") => true,
+        ("verifyPassword" | "totpVerify" | "recoveryCodeUse", "onFail") => true,
+        ("refreshRotate", "onReplay") => true,
+        ("passwordStrength", "inputs") => true,
+        ("verifyJwt", "otherIssuer") => true,
+        _ => matches!(spec_kind, Kind::Assignments),
+    }
 }
 
 /// The editor of a field that holds a structure, or nothing when the field is an ordinary one (`None`, nothing is
@@ -71,25 +103,7 @@ pub fn structured(
     let kind = v["type"].as_str()?;
     let table = table_of(app, service, &v);
     // What is drawn depends on the field: decide first whether there is an editor, then draw the name above it.
-    let known = match (kind, spec.key.as_str()) {
-        ("respond", "cookies")
-        | ("respond", "headers")
-        | ("sql", "where")
-        | ("sql", "missing")
-        | ("verifyJwt", "source")
-        | ("verifyJwt", "schema")
-        | ("cacheGet" | "cacheSet" | "cacheUpdate", "schema")
-        | ("sql", "into") => true,
-        ("hashPassword" | "verifyPassword", "weakness") => true,
-        ("httpCall", "auth" | "response" | "onError" | "bodyFormat") => true,
-        ("sql", "values") => table.is_some(),
-        ("sql", "table") => true,
-        (
-            "sql",
-            "columns" | "conflict" | "columnAs" | "orderBy" | "joins" | "thenBy" | "cursor",
-        ) => table.is_some(),
-        _ => matches!(spec.kind, Kind::Assignments),
-    };
+    let known = has_editor(kind, &spec.key, &spec.kind, table.is_some());
     if !known {
         return None;
     }
@@ -107,6 +121,32 @@ pub fn structured(
         ("sql", "cursor") => cursor(app, ui, id, &query?, &v, text, vars),
         ("sql", "where") => conditions(app, ui, id, query.as_ref(), text, vars),
         ("sql", "missing") => missing(ui, id, text),
+        ("sql", "computed") => {
+            let cols = query?.choices();
+            super::stepshape::computed(app, ui, id, &cols, text, vars, "un champ calculé")
+        }
+        ("sql", "groupBy") => {
+            let cols = query?.choices();
+            super::stepshape::computed(app, ui, id, &cols, text, vars, "une clé de regroupement")
+        }
+        ("sql", "measures") => {
+            let cols = query?.choices();
+            super::stepshape::measures(app, ui, id, &cols, text, vars)
+        }
+        ("sql", "aggregates") => {
+            super::stepshape::aggregates(app, ui, id, service, &query?, text, vars)
+        }
+        ("sql", "children") => super::stepshape::children(app, ui, id, service, &query?, text, vars),
+        ("callRpc" | "httpCall", "circuit") => super::stepshape::circuit(ui, id, text),
+        ("checkQuota", "period") => super::stepshape::period(ui, id, text),
+        ("verifyPassword" | "totpVerify" | "recoveryCodeUse", "onFail")
+        | ("refreshRotate", "onReplay") => {
+            super::stepshape::on_fail(app, ui, id, service, text, vars)
+        }
+        ("passwordStrength", "inputs") => {
+            super::stepshape::values(app, ui, id, text, vars, "+ Ajouter un texte")
+        }
+        ("verifyJwt", "otherIssuer") => super::stepshape::other_issuer(ui, id, text),
         ("sql", "values") => column_values(app, ui, id, &table?, text, vars),
         ("verifyJwt", "source") => jwks_source(ui, id, text),
         ("verifyJwt", "schema") => schema_pick(app, ui, id, text, false),
@@ -145,11 +185,11 @@ fn table_of(app: &App, service: usize, step: &Value) -> Option<Table> {
         .cloned()
 }
 
-fn parse<T: serde::de::DeserializeOwned + Default>(text: &str) -> T {
+pub(super) fn parse<T: serde::de::DeserializeOwned + Default>(text: &str) -> T {
     serde_json::from_str(text).unwrap_or_default()
 }
 
-fn push<T: serde::Serialize>(value: &T) -> String {
+pub(super) fn push<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
@@ -198,7 +238,7 @@ fn set_test(c: &mut SqlCondition, word: &str) {
     }
 }
 
-fn status_words() -> Vec<String> {
+pub(super) fn status_words() -> Vec<String> {
     STATUSES.iter().map(|(c, w)| format!("{c} · {w}")).collect()
 }
 
@@ -505,7 +545,7 @@ fn column_values(
 
 // ---- WHERE ----
 
-fn conditions(
+pub(super) fn conditions(
     app: &mut App,
     ui: &mut Ui,
     id: egui::Id,
@@ -954,9 +994,9 @@ fn jwks_source(ui: &mut Ui, id: egui::Id, text: &str) -> Option<String> {
 // ---- tables, columns and joins of a read ----
 
 /// The tables a select reads (the step's, then the joined ones), to pick columns by name.
-struct Query {
-    base: String,
-    tables: Vec<Table>,
+pub(super) struct Query {
+    pub(super) base: String,
+    pub(super) tables: Vec<Table>,
 }
 
 impl Query {
@@ -974,13 +1014,23 @@ impl Query {
         Some(Query { base, tables })
     }
 
+    /// The query of a list or of a number read from another table: that table, then the ones joined to it.
+    pub(super) fn for_table(
+        app: &App,
+        service: usize,
+        table: &str,
+        joins: &[SqlJoin],
+    ) -> Option<Query> {
+        Query::of(app, service, &serde_json::json!({ "table": table, "joins": joins }))
+    }
+
     fn column(&self, name: &str) -> Option<&Column> {
         let (t, c) = name.split_once('.').unwrap_or((&self.base, name));
         self.tables.iter().find(|x| x.name == t)?.column(c)
     }
 
     /// Every column, as the step writes it: bare for the table of the step, `table.column` for a joined one.
-    fn choices(&self) -> Vec<String> {
+    pub(super) fn choices(&self) -> Vec<String> {
         self.choices_of(self.tables.len())
     }
 
@@ -1025,7 +1075,7 @@ fn table_pick(
 }
 
 /// The columns to read, ticked table by table (the joined ones are prefixed by their table).
-fn columns_ticks(ui: &mut Ui, q: &Query, text: &str) -> Option<String> {
+pub(super) fn columns_ticks(ui: &mut Ui, q: &Query, text: &str) -> Option<String> {
     let now: Vec<String> = text
         .split(',')
         .map(|c| c.trim().to_string())
@@ -1062,7 +1112,7 @@ fn columns_ticks(ui: &mut Ui, q: &Query, text: &str) -> Option<String> {
 }
 
 /// The name each ticked column gives to its field in the row, when it is not the column's own name.
-fn column_as(ui: &mut Ui, id: egui::Id, step: &Value, text: &str) -> Option<String> {
+pub(super) fn column_as(ui: &mut Ui, id: egui::Id, step: &Value, text: &str) -> Option<String> {
     let map: std::collections::BTreeMap<String, String> = parse(text);
     let ticked: Vec<String> = serde_json::from_value(step["columns"].clone()).unwrap_or_default();
     if ticked.is_empty() {
@@ -1161,7 +1211,7 @@ fn foreign_key_pairs(q: &Query, before: usize, joined: &Table) -> Vec<(String, V
 }
 
 /// The tables joined to the one of the step, each matched along a foreign key (picked in a list) or by pairs of columns.
-fn joins(
+pub(super) fn joins(
     app: &mut App,
     ui: &mut Ui,
     id: egui::Id,
@@ -1327,7 +1377,7 @@ fn joins(
 }
 
 /// The sort keys after the first one.
-fn then_by(ui: &mut Ui, id: egui::Id, q: &Query, text: &str) -> Option<String> {
+pub(super) fn then_by(ui: &mut Ui, id: egui::Id, q: &Query, text: &str) -> Option<String> {
     let mut list = parse::<Vec<SqlSort>>(text);
     let choices = q.choices();
     let mut changed = false;
@@ -1430,4 +1480,24 @@ fn cursor(
         "Un champ de la requête absent (optionnel) donne la première page.",
     );
     changed.then(|| push(&list))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the `sb` commands can set in a step, the window can too: no field that holds a structure is left without
+    /// widgets.
+    #[test]
+    fn every_structured_field_of_a_step_has_an_editor() {
+        let mut missing = vec![];
+        for kind in stepform::kinds() {
+            for spec in stepform::specs(&kind) {
+                if matches!(spec.kind, Kind::Json) && !has_editor(&kind, &spec.key, &spec.kind, true) {
+                    missing.push(format!("{kind}.{}", spec.key));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "no editor for {missing:?}");
+    }
 }

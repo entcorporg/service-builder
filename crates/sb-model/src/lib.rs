@@ -9,6 +9,7 @@ pub mod names;
 pub mod pods;
 pub mod project;
 pub mod sample;
+pub mod sqlshape;
 pub mod typing;
 pub mod validate;
 

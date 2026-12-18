@@ -23,8 +23,10 @@ use sb_model::{
     sql_row_name,
 };
 
-use crate::expr::{condition_code, log_code, lower, rust_let_type, struct_literal};
+use crate::expr::{condition_code, log_code, lower, lower_bare, rust_let_type, struct_literal};
 use crate::writer::Code;
+
+mod sqlread;
 use crate::{CodegenError, GeneratedFile};
 
 const HEADER: &str =
@@ -2265,6 +2267,11 @@ fn claim_json(project: &Project, scope: &Scope, value: &Expr) -> Result<String, 
                 "`now()` only exists in an SQL step".into(),
             ));
         }
+        Expr::Object { .. } => {
+            return Err(CodegenError::Internal(
+                "a claim is a plain value, not an object".into(),
+            ));
+        }
         Expr::Template { .. } | Expr::Call { .. } => {
             let ty = sb_model::typing::expr_type(project, scope, value, None)
                 .map_err(CodegenError::Internal)?
@@ -2804,7 +2811,7 @@ fn steps(
                     repeated: *repeated,
                     optional: *optional && !*repeated,
                 };
-                let value = lower(project, scope, value, &ty)?;
+                let value = lower_bare(project, scope, value, &ty)?;
                 c.line(format!(
                     "let {}{name}: {} = {value};",
                     if *mutable { "mut " } else { "" },
@@ -2820,8 +2827,19 @@ fn steps(
                 let ty = scope.get(name).cloned().ok_or_else(|| {
                     CodegenError::Internal(format!("assign to unknown variable `{name}`"))
                 })?;
-                let value = lower(project, scope, value, &ty)?;
+                let value = lower_bare(project, scope, value, &ty)?;
                 c.line(format!("{name} = {value};"));
+            }
+            Step::Append { list, value, .. } => {
+                let ty = scope.get(list).cloned().ok_or_else(|| {
+                    CodegenError::Internal(format!("append to unknown variable `{list}`"))
+                })?;
+                let item = TypeRef {
+                    repeated: false,
+                    ..ty
+                };
+                let value = lower_bare(project, scope, value, &item)?;
+                c.line(format!("{list}.push({value});"));
             }
             Step::Publish { topic, payload, .. } => {
                 publish_lines(c, project, scope, topic, payload)?;
@@ -4361,7 +4379,7 @@ fn lower_int(project: &Project, scope: &Scope, expr: &Expr) -> Result<String, Co
             )),
         },
         Expr::Raw { code } => Ok(format!("Some(({}) as i64)", code.trim())),
-        Expr::Now => Err(CodegenError::Internal("`now()` is not a page size".into())),
+        Expr::Now | Expr::Object { .. } => Err(CodegenError::Internal("not a page size".into())),
     }
 }
 
@@ -4396,6 +4414,13 @@ fn sql_step(
         more_bind,
         last_bind,
         conflict,
+        // Read through `Step::sql_read` and by the `aggregate` step.
+        computed: _,
+        aggregates: _,
+        children: _,
+        group_by: _,
+        measures: _,
+        dictionary: _,
     } = step
     else {
         return Ok(());
@@ -4583,6 +4608,7 @@ fn sql_step(
         SqlOp::Update => "update",
         SqlOp::Delete => "delete",
         SqlOp::Count => "count",
+        SqlOp::Aggregate => "aggregate",
     });
     let query = |reference: &str, binds: &[String]| -> String {
         let mut q = format!("sqlx::query({reference})");
@@ -4610,6 +4636,29 @@ fn sql_step(
             }
         })
         .collect();
+
+    // Rows that are more than flat columns (nested fields, computed fields, aggregates, children): what they select.
+    let read = step
+        .sql_read()
+        .ok_or_else(|| CodegenError::Internal("not an SQL step".into()))?;
+    let shaped = into
+        .as_ref()
+        .and_then(|schema| project.message(schema))
+        .filter(|msg| read.is_shaped(Some(msg)));
+    let exprs = match shaped {
+        Some(msg) => sqlread::select_list(
+            &sqlread::Ctx {
+                project,
+                service,
+                scope,
+            },
+            &read,
+            msg,
+            &qual,
+            &mut binds,
+        )?,
+        None => exprs,
+    };
 
     // The page: a size and an offset asked by the flow, held to the bounds the author gave.
     let var = bind.as_deref();
@@ -4650,8 +4699,28 @@ fn sql_step(
         return Ok(());
     }
 
+    // Measures over the rows that match: one row, one per group, or a dictionary.
+    if *op == SqlOp::Aggregate {
+        let var =
+            var.ok_or_else(|| CodegenError::Internal("an aggregate needs a variable".into()))?;
+        let bound = sqlread::aggregate(
+            c,
+            &sqlread::Ctx {
+                project,
+                service,
+                scope,
+            },
+            step,
+            &from,
+            &where_clause,
+            &mut binds,
+        )?;
+        scope.bind(var, bound);
+        return Ok(());
+    }
+
     let mut sql = match op {
-        SqlOp::Count => unreachable!("a count returns above"),
+        SqlOp::Count | SqlOp::Aggregate => unreachable!("a count and an aggregate return above"),
         SqlOp::Insert => {
             let names: Vec<_> = set_sql.iter().map(|(n, _)| n.as_str()).collect();
             let params: Vec<_> = set_sql.iter().map(|(_, p)| p.as_str()).collect();
@@ -4783,6 +4852,44 @@ fn sql_step(
         ));
         scope.bind(total, TypeRef::scalar(sb_model::FieldType::Int64));
     }
+    if let (Some(msg), Some(schema)) = (shaped, into) {
+        let q = query(&c.sql_ref(&main_name, &sql), &binds);
+        sqlread::materialize(
+            c,
+            &sqlread::Ctx {
+                project,
+                service,
+                scope,
+            },
+            &read,
+            msg,
+            var,
+            id,
+            &q,
+            &sqlread::Page {
+                many: *many,
+                more_bind: more_bind.as_deref().filter(|_| *many),
+                last_bind: last_bind.as_deref().filter(|_| *many),
+                missing: &missing_error,
+            },
+        )?;
+        scope.bind(
+            var,
+            TypeRef {
+                repeated: *many,
+                ..TypeRef::message(schema)
+            },
+        );
+        if *many {
+            if let Some(more) = more_bind {
+                scope.bind(more, TypeRef::scalar(sb_model::FieldType::Bool));
+            }
+            if let Some(last) = last_bind {
+                scope.bind(last, TypeRef::message(schema));
+            }
+        }
+        return Ok(());
+    }
     match (into, many) {
         (Some(schema), true) => {
             let ty = format!("pb::{schema}");
@@ -4901,6 +5008,7 @@ fn needs_tx(step: &Step) -> bool {
         Step::Log { .. }
         | Step::Let { .. }
         | Step::Assign { .. }
+        | Step::Append { .. }
         | Step::VerifyJwt { .. }
         | Step::RateLimit { .. }
         | Step::RequirePermission { .. }
@@ -4964,6 +5072,7 @@ fn describe(step: &Step) -> String {
         Step::Log { .. } => "log".into(),
         Step::Let { name, .. } => format!("let {name}"),
         Step::Assign { name, .. } => format!("assign {name}"),
+        Step::Append { list, .. } => format!("append to {list}"),
         Step::Publish { topic, .. } => format!("publish to {topic}"),
         Step::PublishLive { event, .. } => format!("push `{event}` to the browsers"),
         Step::LiveGrants { .. } => "tell the browsers their rights changed".into(),
@@ -5046,6 +5155,7 @@ fn describe(step: &Step) -> String {
                 SqlOp::Update => "update",
                 SqlOp::Delete => "delete from",
                 SqlOp::Count => "count rows of",
+                SqlOp::Aggregate => "aggregate rows of",
             }
         ),
         Step::HttpCall {

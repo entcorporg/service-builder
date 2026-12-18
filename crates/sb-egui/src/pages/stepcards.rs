@@ -327,6 +327,13 @@ fn field_name(key: &str) -> String {
         "moreBind" => "Page suivante ? : variable (oui/non)",
         "lastBind" => "Dernière ligne : variable",
         "conflict" => "Clé en conflit (mise à jour si elle existe)",
+        "computed" => "Champs calculés par la base",
+        "aggregates" => "Agrégats par ligne (nombre, somme… d’une autre table)",
+        "children" => "Sous-listes (lignes d’une table enfant, lues en un lot)",
+        "groupBy" => "Regrouper par",
+        "measures" => "Mesures (count, sum, min, max, avg)",
+        "dictionary" => "Lier un dictionnaire (clé → valeur)",
+        "list" => "Liste (variable modifiable)",
         "fragment" => "Fragment à jouer",
         "code" => "Code Rust",
         _ => "",
@@ -520,7 +527,7 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
         // Joins, extra sorts and pages are for a read: an insert, an update or a delete does not show them.
         // A count keeps the joins (it counts what a select would read), nothing else of that.
         if matches!(step, Step::Sql { op, .. } if *op != sb_model::SqlOp::Select
-                && !(*op == sb_model::SqlOp::Count && spec.key == "joins"))
+                && !(matches!(op, sb_model::SqlOp::Count | sb_model::SqlOp::Aggregate) && spec.key == "joins"))
             && matches!(
                 spec.key.as_str(),
                 "joins"
@@ -534,6 +541,21 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
             )
         {
             continue;
+        }
+        // Computed fields, aggregates per row and children shape the rows of a select; groups and measures are an
+        // aggregate's.
+        if let Step::Sql { op, .. } = step {
+            let hidden = match spec.key.as_str() {
+                "computed" | "aggregates" | "children" => *op != sb_model::SqlOp::Select,
+                "groupBy" | "measures" | "dictionary" => *op != sb_model::SqlOp::Aggregate,
+                "columns" | "orderBy" | "limit" | "missing" | "columnAs" => {
+                    *op == sb_model::SqlOp::Aggregate
+                }
+                _ => false,
+            };
+            if hidden {
+                continue;
+            }
         }
         // The key to conflict on is for an upsert only.
         if spec.key == "conflict"

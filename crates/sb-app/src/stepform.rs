@@ -236,6 +236,18 @@ fn expr_text(expr: &Value, nested: bool) -> String {
             "template({})",
             json_text(expr["template"].as_str().unwrap_or_default())
         ),
+        // `object(Schema, field = value, ...)`
+        Some("object") => {
+            let mut parts = vec![expr["schema"].as_str().unwrap_or_default().to_string()];
+            parts.extend(expr["fields"].as_array().into_iter().flatten().map(|a| {
+                format!(
+                    "{} = {}",
+                    a["field"].as_str().unwrap_or_default(),
+                    expr_text(&a["value"], true)
+                )
+            }));
+            format!("object({})", parts.join(", "))
+        }
         Some("call") => {
             let args: Vec<String> = expr["args"]
                 .as_array()
@@ -351,6 +363,31 @@ pub fn parse_expr(text: &str) -> Result<Value, String> {
         match name {
             "rust" => return Ok(json!({"kind": "raw", "code": text_arg()?})),
             "template" => return Ok(json!({"kind": "template", "template": text_arg()?})),
+            "object" => {
+                let mut parts = split_top_commas(inner).into_iter();
+                let schema = parts.next().unwrap_or_default().trim();
+                if schema.is_empty()
+                    || !schema
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return Err(
+                        "`object(Schéma, champ = valeur, …)` attend d'abord le nom du schéma"
+                            .into(),
+                    );
+                }
+                let mut fields = vec![];
+                for part in parts {
+                    let (field, value) = part.split_once('=').ok_or_else(|| {
+                        format!(
+                            "« {} » : un champ d'objet s'écrit `champ = valeur`",
+                            part.trim()
+                        )
+                    })?;
+                    fields.push(json!({"field": field.trim(), "value": parse_expr(value)?}));
+                }
+                return Ok(json!({"kind": "object", "schema": schema, "fields": fields}));
+            }
             _ => {}
         }
         let func = sb_model::Func::from_name(name).ok_or_else(|| {
@@ -862,6 +899,26 @@ mod tests {
             }
         }
         assert!(n > 20, "the samples exercise many steps ({n})");
+    }
+
+    #[test]
+    fn an_object_is_written_as_its_schema_and_its_fields() {
+        let text = r#"object(PageInfo, number = number, total_pages = pageCount(total, size), label = template("p. {number}, {size}"))"#;
+        let expr = parse_expr(text).unwrap();
+        assert_eq!(expr["kind"], "object");
+        assert_eq!(expr["schema"], "PageInfo");
+        assert_eq!(expr["fields"][1]["field"], "total_pages");
+        assert_eq!(expr["fields"][1]["value"]["func"], "pageCount");
+        assert_eq!(
+            expr["fields"][2]["value"]["template"],
+            "p. {number}, {size}"
+        );
+        assert_eq!(expr_to_text(&expr), text);
+        // Nested, and empty.
+        let text = "object(Outer, inner = object(Inner, a = 1), other = object(Inner))";
+        assert_eq!(expr_to_text(&parse_expr(text).unwrap()), text);
+        assert!(parse_expr("object()").is_err());
+        assert!(parse_expr("object(PageInfo, number)").is_err());
     }
 
     #[test]

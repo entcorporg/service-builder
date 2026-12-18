@@ -265,3 +265,94 @@ fn grouped_edits_are_one_undo() {
     h.run_steps(1);
     assert_eq!(h.state().project().name, before);
 }
+
+/// Every field of a step is set with widgets: the ones that shape a query (a value of each kind the database computes,
+/// measures, numbers and lists read from other tables) and a refusal are given a value on every step that has them,
+/// then every route is drawn with its cards open.
+#[test]
+fn the_fields_that_shape_a_step_are_drawn() {
+    use serde_json::{Value, json};
+    let mut h = harness("showcase");
+    let column = json!({"kind": "column", "column": "id"});
+    let number = json!({"kind": "value", "value": {"kind": "literal", "value": 1}});
+    let compare = json!({"kind": "compare", "op": "gt", "left": column, "right": number});
+    let every_kind = json!([
+        {"field": "a", "expr": {"kind": "arith", "op": "mul", "left": column, "right": number}},
+        {"field": "b", "expr": {"kind": "and", "all": [compare, {"kind": "not", "expr": compare}]}},
+        {"field": "c", "expr": {"kind": "or", "any": [{"kind": "isNull", "expr": column}]}},
+        {"field": "d", "expr": {"kind": "case", "cases": [{"when": compare, "then": number}], "otherwise": column}},
+        {"field": "e", "expr": {"kind": "coalesce", "args": [column, number]}},
+        {"field": "f", "expr": {"kind": "bucket", "expr": column, "unit": "week", "timeZone": "Europe/Paris"}},
+    ]);
+    let on_fail = json!({
+        "publish": {"topic": "orders.created", "payload": []},
+        "fail": {"status": 401, "message": "no", "code": "REFUSE"}
+    });
+    fn walk(v: &mut Value, f: &dyn Fn(&mut serde_json::Map<String, Value>)) {
+        match v {
+            Value::Object(o) => {
+                if o.contains_key("type") && o.contains_key("id") {
+                    f(o);
+                }
+                o.values_mut().for_each(|x| walk(x, f));
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(x, f)),
+            _ => {}
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut project = serde_json::to_value(&*h.state().project()).unwrap();
+    let seen_cell = std::cell::RefCell::new(&mut seen);
+    walk(&mut project["services"], &|step| {
+        let kind = step["type"].as_str().unwrap_or_default().to_string();
+        let set: Vec<(&str, Value)> = match kind.as_str() {
+            "sql" if step.get("op").and_then(Value::as_str) == Some("aggregate") => vec![
+                ("groupBy", every_kind.clone()),
+                ("measures", json!([{"field": "n", "func": "sum", "expr": column, "filter": compare}])),
+            ],
+            "sql" if step.get("op").is_none_or(|op| op == "select") => {
+                let table = step["table"].clone();
+                vec![
+                    ("computed", every_kind.clone()),
+                    ("aggregates", json!([{"field": "n", "func": "avg", "table": table, "on": [{"column": "id", "refColumn": "id"}],
+                        "expr": column, "where": [], "filter": compare}])),
+                    ("children", json!([{"field": "rows", "table": table, "on": [{"column": "id", "refColumn": "id"}], "columns": ["id"],
+                        "orderBy": "id", "computed": every_kind, "children": [
+                            {"field": "more", "table": table, "on": [], "columns": []}
+                        ]}])),
+                ]
+            }
+            "callRpc" | "httpCall" => vec![("circuit", json!({"failures": 3, "windowSecs": 10, "openSecs": 20}))],
+            "checkQuota" => vec![("period", json!("day"))],
+            "verifyPassword" | "totpVerify" | "recoveryCodeUse" => vec![("onFail", on_fail.clone())],
+            "refreshRotate" => vec![("onReplay", on_fail.clone())],
+            "passwordStrength" => vec![("inputs", json!([{"kind": "path", "path": ""}]))],
+            "verifyJwt" => vec![("otherIssuer", json!({"issuer": "x", "status": 403, "message": "m"}))],
+            _ => vec![],
+        };
+        for (key, value) in set {
+            seen_cell.borrow_mut().insert(format!("{kind}.{key}"));
+            step.insert(key.to_string(), value);
+        }
+    });
+    // The example has a step for each of them: nothing here is drawn by chance.
+    for wanted in [
+        "sql.computed", "sql.aggregates", "sql.children", "sql.groupBy", "sql.measures", "callRpc.circuit",
+        "httpCall.circuit", "checkQuota.period", "verifyPassword.onFail", "totpVerify.onFail", "recoveryCodeUse.onFail",
+        "refreshRotate.onReplay", "passwordStrength.inputs", "verifyJwt.otherIssuer",
+    ] {
+        assert!(seen.contains(wanted), "no step of the example has {wanted}");
+    }
+    let project: sb_model::Project = serde_json::from_value(project).unwrap();
+    h.state_mut().edit(move |p| *p = project);
+    let p = h.state().project();
+    for svc in &p.services {
+        for r in &svc.routes {
+            sb_egui::pages::endpoint::open(h.state_mut(), &svc.name, &r.name);
+            h.run_steps(2);
+        }
+        select(h.state_mut(), Some(Sel::Service(svc.name.clone())));
+        h.state_mut().page = Page::Architecture;
+        h.run_steps(2);
+    }
+}

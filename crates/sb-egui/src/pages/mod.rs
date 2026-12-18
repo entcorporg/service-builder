@@ -20,4 +20,5 @@ pub mod schemas;
 pub mod stepcards;
 pub mod stepjson;
 pub mod steps;
+pub mod stepshape;
 pub mod tablesview;

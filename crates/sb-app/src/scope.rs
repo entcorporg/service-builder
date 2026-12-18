@@ -41,6 +41,10 @@ fn message(name: &str) -> Ty {
 fn type_label(t: &Ty) -> String {
     let base = match t.ty["kind"].as_str() {
         Some("message") => t.ty["name"].as_str().unwrap_or_default().to_string(),
+        Some("map") => format!(
+            "dictionnaire de {}",
+            t.ty["value"]["kind"].as_str().unwrap_or("?")
+        ),
         Some(k) => k.to_string(),
         None => "?".into(),
     };
@@ -145,6 +149,30 @@ fn bind(project: &Project, scope: &mut BTreeMap<String, Ty>, step: &Step) {
             repeated: true,
             ..message("AuditEntry")
         },
+        "sql" if text("op") == Some("count") => scalar("int64"),
+        // Measures: a dictionary (a count or a sum of whole numbers is an int64), or the schema they are converted into.
+        "sql" if text("op") == Some("aggregate") => {
+            if v["dictionary"].as_bool().unwrap_or(false) {
+                let whole = matches!(
+                    v["measures"][0]["func"].as_str(),
+                    Some("count") | Some("sum")
+                );
+                Ty {
+                    ty: serde_json::json!({
+                        "kind": "map",
+                        "value": { "kind": if whole { "int64" } else { "double" } }
+                    }),
+                    repeated: false,
+                    optional: false,
+                }
+            } else {
+                let Some(schema) = text("into") else { return };
+                Ty {
+                    repeated: v["many"].as_bool().unwrap_or(false),
+                    ..message(schema)
+                }
+            }
+        }
         "sql" => {
             let has_columns = v["columns"].as_array().is_some_and(|c| !c.is_empty());
             if !has_columns {
