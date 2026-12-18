@@ -387,6 +387,8 @@ fn as_expr(text: &str) -> Option<Expr> {
 
 fn hint_line(ui: &mut Ui, text: &str) {
     if !text.is_empty() {
+        // The help comes from the comments of the model, cut at their width: here the line breaks where the card ends.
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         ui.add(
             egui::Label::new(
                 RichText::new(text)

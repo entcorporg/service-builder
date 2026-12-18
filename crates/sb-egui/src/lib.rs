@@ -6,6 +6,7 @@ pub mod fonts;
 pub mod form;
 pub mod header;
 pub mod icons;
+pub mod locate;
 pub mod pages;
 pub mod problems;
 pub mod theme;

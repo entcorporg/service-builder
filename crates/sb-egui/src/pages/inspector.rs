@@ -388,6 +388,12 @@ fn graphql(app: &mut App, ui: &mut Ui, svc: &Service, sname: &str) {
             (on, path, tenant, roles)
         },
     );
+    if crate::widgets::button(ui, "publish", "Configurer le GraphQL")
+        .on_hover_text("Ouvre le configurateur : types, mutations, sources, requêtes racines et le schéma généré.")
+        .clicked()
+    {
+        super::graphql::open(app, sname);
+    }
     if set.is_some() || new_path.is_some() || new_tenant.is_some() || !new_roles.is_empty() {
         let sname = sname.to_string();
         app.edit(|p| {

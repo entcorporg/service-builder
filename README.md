@@ -124,6 +124,12 @@ ouvre celui qu'on lui donne. Ouvrir ou enregistrer un projet dans une fenêtre n
 déplace qu'une fenêtre : celle qui affichait le projet que l'agent quitte (à défaut, la dernière utilisée) ; avec
 plusieurs agents, donner à chacun son `-p`/`SB_PROJECT`.
 
+**Configurateur GraphQL.** Dans l'inspecteur d'un service, **Configurer le GraphQL** ouvre une page comme celle d'une
+route : à gauche ce que le service expose (les types lus de ses tables et leurs rôles, une mutation par route
+d'écriture et ses rôles ; pour une passerelle sans table, ses sources avec champs, relations et champs calculés, ses
+requêtes racines avec arguments, garde, blocs et totaux, les en-têtes transmis), à droite le schéma généré
+(`contracts/graphql/<service>.graphql`), à copier. Le chemin de l'endpoint et le claim du tenant sont dans l'en-tête.
+
 **Copier un service d'une fenêtre à l'autre.** Dans l'inspecteur d'un service, **Copier le service** le prend en
 entier (RPC, routes, tables, consumers, tâches) avec les topics qu'il produit ou consomme et les schémas dont tout cela
 a besoin. Les autres fenêtres le proposent alors dans la colonne de gauche (**Coller « … »**), autant de fois que

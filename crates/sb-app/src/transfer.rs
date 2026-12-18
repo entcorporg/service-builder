@@ -44,6 +44,16 @@ pub struct Pasted {
     pub renamed: Vec<(String, String)>,
 }
 
+/// The schemas a kind of step needs without naming them: the project must have one of that very name (`E_TOTP_SCHEMA`
+/// and the like), so it comes along with the step.
+const IMPLIED: [(&str, &str); 5] = [
+    ("jwks", "Jwks"),
+    ("totpGenerate", "TotpSetup"),
+    ("passkeyRegisterStart", "PasskeyChallenge"),
+    ("passkeyLoginStart", "PasskeyChallenge"),
+    ("auditRead", "AuditEntry"),
+];
+
 fn strings(value: &Value, out: &mut BTreeSet<String>) {
     match value {
         Value::String(s) => {
@@ -77,6 +87,13 @@ pub fn copy(project: &Project, service: &str) -> Option<Copied> {
     // The schemas named, and the ones their fields are made of.
     let mut wanted: Vec<&str> = topics.iter().map(|t| t.message.as_str()).collect();
     wanted.extend(named.iter().map(String::as_str));
+    // The type of a step is one of the texts of the service.
+    wanted.extend(
+        IMPLIED
+            .iter()
+            .filter(|(step, _)| named.contains(*step))
+            .map(|(_, schema)| *schema),
+    );
     let mut kept = BTreeSet::new();
     while let Some(name) = wanted.pop() {
         let Some(message) = project.message(name) else {
@@ -349,6 +366,30 @@ mod tests {
                 assert!(other.topic(&t.name).unwrap().producers.contains(&again.service));
             }
         }
+    }
+
+    /// Every service of the complete example, pasted alone: no schema it needs is left behind, the ones a step
+    /// needs by its kind (`TotpSetup`, `Jwks`…) included.
+    #[test]
+    fn no_schema_a_service_needs_is_left_behind() {
+        let source = sb_model::sample::showcase();
+        assert!(errors(&source).is_empty(), "{:?}", errors(&source));
+        let mut implied = 0;
+        for svc in &source.services {
+            let copied = copy(&source, &svc.name).unwrap();
+            implied += IMPLIED
+                .iter()
+                .filter(|(_, schema)| copied.messages.iter().any(|m| m.name == *schema))
+                .count();
+            let mut alone = Project::new("Alone");
+            paste(&mut alone, &copied);
+            let missing: Vec<String> = errors(&alone)
+                .into_iter()
+                .filter(|e| e.contains("unknown message") || e.contains("_SCHEMA"))
+                .collect();
+            assert!(missing.is_empty(), "{}: {missing:?}", svc.name);
+        }
+        assert!(implied > 0, "the example has no step that needs a schema by its kind");
     }
 
     #[test]

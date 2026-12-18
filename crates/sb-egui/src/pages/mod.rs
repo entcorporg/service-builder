@@ -9,6 +9,7 @@ pub mod conditions;
 pub mod editors;
 pub mod endpoint;
 pub mod graph;
+pub mod graphql;
 pub mod infra;
 pub mod inspector;
 pub mod mail;

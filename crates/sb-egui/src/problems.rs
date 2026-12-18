@@ -1,4 +1,5 @@
-//! The problems panel at the bottom: a chevron, the title and the counts; it opens on the list.
+//! The problems panel at the bottom: a chevron, the title and the counts; it opens on the list, whose height is
+//! dragged from the top edge. Each problem says where it is in words (`locate`), and a click goes there.
 
 use eframe::egui::{self, Frame, Margin, RichText, Sense, Stroke};
 use sb_model::Severity;
@@ -15,8 +16,18 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
         .filter(|d| d.severity == Severity::Error)
         .count();
     let warnings = a.diagnostics.len() - errors;
-    egui::Panel::bottom("problems")
-        .resizable(false)
+    let project = app.project();
+    let mut go = None;
+    // Open, it is as high as the user drags it; closed, as its title (another panel: a height of its own).
+    let panel = if app.problems_open {
+        egui::Panel::bottom("problems-open")
+            .resizable(true)
+            .default_size(240.0)
+            .size_range(110.0..=(ui.available_height() - 160.0).max(110.0))
+    } else {
+        egui::Panel::bottom("problems").resizable(false)
+    };
+    panel
         .frame(Frame::new().fill(PANEL).stroke(Stroke::new(1.0, BORDER)))
         .show(ui, |ui| {
             let head = Frame::new()
@@ -57,8 +68,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
             if app.problems_open {
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .max_height(200.0)
-                    .auto_shrink([false, true])
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
                         Frame::new()
                             .inner_margin(Margin::symmetric(16, 6))
@@ -77,6 +87,15 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
                                             .font(bold(BASE)),
                                     );
                                     ui.label(&d.message);
+                                    let place = crate::locate::place(&project, &d.path);
+                                    if place.target == crate::locate::Target::Nowhere {
+                                        ui.label(RichText::new(place.text()).color(MUTED));
+                                    } else if crate::pages::common::link(ui, &place.text())
+                                        .on_hover_text("Aller à cet élément")
+                                        .clicked()
+                                    {
+                                        go = Some(place.target);
+                                    }
                                     ui.label(
                                         RichText::new(&d.path).font(mono(XS + 1.0)).color(FAINT),
                                     );
@@ -86,4 +105,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
                     });
             }
         });
+    if let Some(target) = go {
+        crate::locate::go(app, &target);
+    }
 }

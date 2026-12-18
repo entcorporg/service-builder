@@ -216,7 +216,12 @@ fn json_text(s: &str) -> String {
 
 fn expr_text(expr: &Value, nested: bool) -> String {
     match expr["kind"].as_str() {
-        Some("path") => expr["path"].as_str().unwrap_or_default().to_string(),
+        // A field still to choose is written `?`: an empty text would not read back, and the editor could then
+        // never show an operation whose operands are not chosen yet.
+        Some("path") => match expr["path"].as_str().unwrap_or_default() {
+            "" => UNSET.to_string(),
+            path => path.to_string(),
+        },
         Some("literal") => expr["value"].to_string(),
         Some("raw") => {
             let code = expr["code"].as_str().unwrap_or_default();
@@ -315,10 +320,17 @@ fn as_call(t: &str) -> Option<(&str, &str)> {
     Some((name, inner))
 }
 
+/// How a field that is still to choose is written (see `expr_text`). The project then says which one is missing
+/// (`E_UNKNOWN_PATH`), instead of the edit being refused.
+const UNSET: &str = "?";
+
 pub fn parse_expr(text: &str) -> Result<Value, String> {
     let t = text.trim();
     if t.is_empty() {
         return Err("expression vide".into());
+    }
+    if t == UNSET {
+        return Ok(json!({"kind": "path", "path": ""}));
     }
     if let Some(code) = t.strip_prefix("rust:") {
         return Ok(json!({"kind": "raw", "code": code.trim()}));
@@ -914,6 +926,22 @@ mod tests {
         );
         assert!(parse_expr("").is_err());
         assert!(parse_expr("a b").is_err());
+        // An operation whose operands are not chosen yet is kept as it is: the editor builds it step by step.
+        let unset = json!({"kind": "path", "path": ""});
+        assert_eq!(expr_to_text(&unset), "?");
+        assert_eq!(parse_expr("?").unwrap(), unset);
+        let call = json!({"kind": "call", "func": "add", "args": [unset, {"kind": "literal", "value": 1}]});
+        assert_eq!(expr_to_text(&call), "add(?, 1)");
+        assert_eq!(parse_expr("add(?, 1)").unwrap(), call);
+        // Through the form of a step, as the window does: picking « Opération » on a value is kept, not refused.
+        let step = blank("let", "l1").unwrap();
+        let mut texts: Vec<String> = to_texts(&step).into_iter().map(|(_, t)| t).collect();
+        let at = specs("let").iter().position(|s| s.key == "value").unwrap();
+        texts[at] = expr_to_text(&call);
+        let built = from_texts(&step, &texts).unwrap();
+        assert_eq!(serde_json::to_value(&built).unwrap()["value"], call);
+        let again: Vec<String> = to_texts(&built).into_iter().map(|(_, t)| t).collect();
+        assert_eq!(from_texts(&built, &again).unwrap(), built);
     }
 
     #[test]

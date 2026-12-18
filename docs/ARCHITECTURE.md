@@ -131,6 +131,11 @@ validateur reste l'autorité.
 Chaque diagnostic porte un `code` stable (`E_UNKNOWN_TOPIC`…), un message et un **JSON pointer** vers l'élément
 (`/services/0/rpcs/1/steps/2/then/0`). L'UI s'en sert pour afficher le badge sur le bon nœud ou la bonne étape.
 
+Le panneau **Problèmes** (`problems.rs`, redimensionnable par son bord haut quand il est ouvert) dit aussi l'endroit en
+clair : `locate::place` suit le pointeur dans le JSON du projet et nomme chaque élément traversé
+(`Service Auth › Route POST /totp › Étape 6 · Répondre › Champ secret › value`). Un clic y mène (`locate::go`) : la
+page des étapes pour une route, sinon le service, le topic ou le schéma sélectionné sur le canvas, ou la page Infra.
+
 ## Le code généré
 
 ```mermaid
@@ -1568,6 +1573,13 @@ projet ouvert qu'aucune fenêtre n'affiche, puis les récents dans l'ordre. Enre
 remonte le projet dans les récents sans changer `state.last`, qui ne bouge qu'à l'ouverture d'un projet ou sur
 `sb use`. Un `sb use` écrit `state.used` (`seq`, `from`, `to`) ; `Store::follows` désigne l'unique fenêtre qui
 l'affiche : celle qui montrait `from`, sinon la dernière utilisée, et aucune si une fenêtre montre déjà `to`.
+
+**Configurateur GraphQL** (`pages/graphql.rs`, `Page::Graphql`). Une page par service, ouverte depuis son inspecteur
+ou depuis un problème dont le pointeur passe par `graphql*` : à gauche la configuration (rôles des tables et des
+mutations, ou sources et requêtes racines d'une passerelle), à droite le schéma lu dans les fichiers générés. Les
+contrôles ne modifient rien en dessinant : chacun pousse un changement (`Edit`) appliqué au service en une fois après
+le dessin. Les listes et dictionnaires (rôles, paramètres, valeurs d'énumération) se saisissent en texte
+(`a, b` et `clé=valeur, …`).
 
 **Copier un service entre les fenêtres** (`transfer.rs`). `copy` sort un service de son projet avec ses topics
 (ceux qu'il produit, et ceux que son JSON nomme : consumers, étapes `publish`…) et la fermeture des schémas nommés ;

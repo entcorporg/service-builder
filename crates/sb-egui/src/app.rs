@@ -44,6 +44,8 @@ pub enum Page {
     #[default]
     Architecture,
     Endpoint,
+    /// The GraphQL configurator of a service, reached from its inspector too.
+    Graphql,
     Mail,
     Tables,
     Agents,
@@ -141,6 +143,7 @@ pub struct App {
     pub canvas: pages::canvas::CanvasState,
     pub inspector: pages::inspector::InspectorState,
     pub endpoint: pages::endpoint::EndpointState,
+    pub graphql: pages::graphql::GraphqlState,
     pub tables: pages::tablesview::TablesState,
     pub code: pages::codeview::CodeState,
     pub agents: pages::agents::AgentsState,
@@ -208,6 +211,7 @@ impl App {
             canvas: Default::default(),
             inspector: Default::default(),
             endpoint: Default::default(),
+            graphql: Default::default(),
             tables: Default::default(),
             code: Default::default(),
             agents: Default::default(),
@@ -780,6 +784,7 @@ impl App {
             .show(ui, |ui| match self.page {
                 Page::Architecture => pages::canvas::page(self, ui),
                 Page::Endpoint => pages::endpoint::page(self, ui),
+                Page::Graphql => pages::graphql::page(self, ui),
                 Page::Mail => pages::mailcanvas::page(self, ui),
                 Page::Tables => pages::tablesview::page(self, ui),
                 Page::Agents => pages::agents::page(self, ui),

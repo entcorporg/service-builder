@@ -198,7 +198,7 @@ fn project_name(ui: &mut egui::Ui, current: &str, width: f32) -> Option<String> 
 fn tabs(app: &mut App, ui: &mut egui::Ui, room: Room) {
     // The API page is the architecture, zoomed on a route; the mail editor belongs to it too.
     let current = match app.page {
-        Page::Endpoint | Page::Mail => Page::Architecture,
+        Page::Endpoint | Page::Graphql | Page::Mail => Page::Architecture,
         p => p,
     };
     Frame::new()

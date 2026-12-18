@@ -10,8 +10,10 @@
 //! * `SB_SAMPLE=showcase`: the complete sample instead of the orders one. `SB_PROJECT=<file>`: a project file.
 //! * `SB_SELECT=<service>`, `<topic.name>` or `msg:<Message>`: selected on the canvas (inspector shown).
 //! * `SB_COPY=<service>`: copied, so that the left column offers to paste it; `SB_PASTE=1`: and pasted.
+//! * `SB_GRAPHQL=<service>`: the service open on the GraphQL page (`SB_PAGES=graphql`).
 //! * `SB_ROUTE=<Service>/<route>`: the route open on the API page.
 //! * `SB_MAIL=<Service>/<topic>`: the mail open on the Mail page (default: the first mail of the first mail service).
+//! * `SB_PROBLEMS=1`: the problems panel open.
 //! * `SB_OPEN_ALL=1`: every card open. `SB_SIZE=1480x920`: the window size.
 
 use std::path::PathBuf;
@@ -50,6 +52,7 @@ fn screens() {
         let page = match name {
             "architecture" => Page::Architecture,
             "endpoint" => Page::Endpoint,
+            "graphql" => Page::Graphql,
             "mail" => Page::Mail,
             "tables" => Page::Tables,
             "agents" => Page::Agents,
@@ -87,6 +90,9 @@ fn screens() {
                         app.paste_service();
                     }
                 }
+                if let Ok(service) = std::env::var("SB_GRAPHQL") {
+                    sb_egui::pages::graphql::open(&mut app, &service);
+                }
                 if let Ok(route) = std::env::var("SB_ROUTE")
                     && let Some((svc, r)) = route.split_once('/')
                 {
@@ -110,6 +116,7 @@ fn screens() {
                         sb_egui::pages::mailcanvas::open(&mut app, si, &topic);
                     }
                 }
+                app.problems_open = std::env::var_os("SB_PROBLEMS").is_some();
                 app.page = page;
                 app
             });

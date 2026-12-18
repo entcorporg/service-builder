@@ -78,6 +78,19 @@ fn sweep(sample: &'static str) {
             h.run_steps(2);
         }
     }
+    // The GraphQL page of each service: as it is, then exposed (a service without a table is a gateway).
+    for svc in &p.services {
+        sb_egui::pages::graphql::open(h.state_mut(), &svc.name);
+        h.run_steps(2);
+        let name = svc.name.clone();
+        h.state_mut().edit(move |p| {
+            if let Some(s) = p.services.iter_mut().find(|s| s.name == name) {
+                s.graphql = true;
+            }
+        });
+        h.run_steps(2);
+        h.state_mut().undo();
+    }
     for page in PAGES {
         h.state_mut().page = page;
         h.run_steps(2);

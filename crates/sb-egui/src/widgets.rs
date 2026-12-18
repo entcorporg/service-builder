@@ -418,13 +418,21 @@ pub fn choice(
 /// A checkbox; returns the new value when clicked.
 pub fn check(ui: &mut Ui, current: bool, label: impl Into<WidgetText>) -> Option<bool> {
     let mut v = current;
-    // The label wraps in a narrow panel rather than running out of it.
-    ui.scope(|ui| {
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-        ui.checkbox(&mut v, label).changed()
-    })
-    .inner
-    .then_some(v)
+    // The label wraps in a narrow panel rather than running out of it. In a line that wraps (boxes side by side) it
+    // stays whole and the box goes to the next line: wrapped there, it would be squeezed into what is left of the
+    // line, a letter per line.
+    let wrap = if ui.layout().main_wrap() {
+        egui::TextWrapMode::Extend
+    } else {
+        egui::TextWrapMode::Wrap
+    };
+    // Set on this `ui` and put back, not in a `scope`: a scope is a child of the width left on the line, in which
+    // the box is the first widget and so never goes to the next line.
+    let before = ui.style().wrap_mode;
+    ui.style_mut().wrap_mode = Some(wrap);
+    let changed = ui.checkbox(&mut v, label).changed();
+    ui.style_mut().wrap_mode = before;
+    changed.then_some(v)
 }
 
 /// A switch (the toggles of the Agents page and of the options).
