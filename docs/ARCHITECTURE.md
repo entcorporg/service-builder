@@ -1522,6 +1522,7 @@ enregistrement en est une **version**, et l'application rouvre toute seule le de
 bucket                                         cette machine
 <id>/meta.json     nom, version, sha256        <id>/versions/000001.json …                    ~/.local/share/service-builder/state.json   derniers projets, dernier ouvert
                                                ~/.local/share/service-builder/projects/<id>.sb.json   copie de travail
+                                               ~/.local/share/service-builder/open/<id>.lock   verrouillé par chaque fenêtre qui affiche le projet
                                                ~/.local/share/service-builder/garage/   le nœud Garage (données, secrets, journal)
 ```
 
@@ -1553,12 +1554,20 @@ bucket                                         cette machine
 
 **Dans la fenêtre.** Un enregistrement écrit la copie de travail, puis envoie une version sur un fil (`App::push`) ; un
 échec réseau n'empêche pas d'enregistrer, il passe la pastille en « S3 · échec » et le fichier reste « à enregistrer ». Au
-lancement, `App::with_context` rouvre `state.last` (sauf `SB_NO_RESTORE`) ; une copie qui a changé pendant que
+lancement, `App::with_context` rouvre `state.last`, ou le projet d'avant si une autre fenêtre l'affiche déjà (sauf `SB_NO_RESTORE`) ; une copie qui a changé pendant que
 l'application était fermée est envoyée aussitôt. Quand un agent modifie le fichier, l'application le recharge et l'envoie
 une fois qu'il n'a plus écrit depuis 20 secondes : une rafale de patchs fait une version. Quand un agent charge un autre
-projet (`load_project`), `state.last` change et la fenêtre l'ouvre à son tour, sauf s'il y a des modifications non
+projet (`sb use`), `state.used` change et la fenêtre concernée l'ouvre à son tour, sauf s'il y a des modifications non
 enregistrées. L'onglet **Projets** (`pages/projects.rs`, sans réglage : il dit seulement si le stockage est prêt) montre les versions du projet ouvert (Restaurer), les derniers
 projets ouverts et ceux du bucket (Ouvrir).
+
+**Plusieurs fenêtres, chacune son projet.** Les fenêtres partagent `state.json` mais aucune ne suit `state.last` :
+chacune tient un verrou partagé sur `open/<id>.lock` tant qu'elle affiche le projet (`Local::hold`, relâché par le
+système à la fermeture ou au plantage ; `Local::shown` le sonde). Au démarrage, `State::to_restore` prend le dernier
+projet ouvert qu'aucune fenêtre n'affiche, puis les récents dans l'ordre. Enregistrer ou stocker (`Store::worked_on`)
+remonte le projet dans les récents sans changer `state.last`, qui ne bouge qu'à l'ouverture d'un projet ou sur
+`sb use`. Un `sb use` écrit `state.used` (`seq`, `from`, `to`) ; `Store::follows` désigne l'unique fenêtre qui
+l'affiche : celle qui montrait `from`, sinon la dernière utilisée, et aucune si une fenêtre montre déjà `to`.
 
 **Pour les agents** (`agent.rs`). Une commande sans `-p` travaille sur le dernier projet ouvert ; sans aucun, elle
 répond par une erreur qui dit quoi faire. `sb projects` cherche dans le bucket et sur la machine (id, nom, dernière

@@ -36,7 +36,7 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "use",
         args: "<id|name> [--version N] [--discard-local]",
-        about: "Makes a project the one the other commands work on, and the one the window shows. Refuses to overwrite changes that were not stored, unless --discard-local.",
+        about: "Makes a project the one the other commands work on, and the one the window shows (with several windows, the one that showed the project left). Refuses to overwrite changes that were not stored, unless --discard-local.",
     },
     Command {
         name: "describe",

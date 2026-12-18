@@ -31,6 +31,8 @@ sb use orders-demo     # load it: later commands work on it, and the app window 
 
 `sb use` refuses to overwrite changes that were not stored; store them (`sb save`) or pass `--discard-local`.
 Several agents on different projects at once: give each its own `SB_PROJECT` instead of `sb use`.
+Several app windows may be open, each on its own project: `sb use` moves one window only (the one that showed the
+project you leave), and `-p`/`SB_PROJECT` move none.
 
 ## Workflow
 

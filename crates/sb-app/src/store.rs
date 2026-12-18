@@ -3,9 +3,13 @@
 //!
 //! ```text
 //! bucket                                   this machine ($XDG_DATA_HOME/service-builder)
-//! <id>/meta.json     name, version, sha    state.json         the last projects opened (the app opens the last one at start)
+//! <id>/meta.json     name, version, sha    state.json         the last projects opened (a window opens the last one at start)
 //! <id>/versions/000001.json …              projects/<id>.sb.json   the working copy of a project made in the app
+//!                                          open/<id>.lock     locked by each window that shows the project
 //! ```
+//!
+//! Several windows run at once, each on its own project: a window locks `open/<id>.lock` for as long as it shows
+//! the project, so that a new window opens another one and that an `sb use` moves one window only.
 //!
 //! The working copy is what the editor and the `sb` commands read and write; the bucket is where it
 //! is kept and where its history lives. A project is identified by `<id>`: the name it had when it was first seen
@@ -64,6 +68,43 @@ impl Local {
 
     pub fn working_copy(&self, id: &str) -> PathBuf {
         self.projects_dir().join(format!("{id}.sb.json"))
+    }
+
+    // ---- the projects the windows show ----
+
+    fn open_lock(&self, id: &str) -> PathBuf {
+        self.data.join("open").join(format!("{id}.lock"))
+    }
+
+    /// Marks the project as shown by a window, until what is returned is dropped (or the program dies). Several
+    /// windows may show the same one.
+    pub fn hold(&self, id: &str) -> Option<fs::File> {
+        let path = self.open_lock(id);
+        fs::create_dir_all(path.parent()?).ok()?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .ok()?;
+        // Waits for a window that is only looking (`shown`): an instant.
+        file.lock_shared().ok()?;
+        Some(file)
+    }
+
+    /// Whether a window shows the project.
+    pub fn shown(&self, id: &str) -> bool {
+        let Ok(file) = fs::File::open(self.open_lock(id)) else {
+            return false;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(fs::TryLockError::WouldBlock) => true,
+            Err(fs::TryLockError::Error(_)) => false,
+        }
     }
 
     // ---- the state ----
@@ -126,13 +167,28 @@ pub struct Recent {
     pub synced_version: Option<u32>,
 }
 
+/// An `sb use`: the project an agent loaded, for a window to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Used {
+    /// Grows with each one: how a window tells a new one.
+    pub seq: u64,
+    /// The project the commands worked on before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    pub to: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct State {
-    /// The id of the project open in the app: the next start opens it again, and an `sb` command given no
-    /// project works on it.
+    /// The id of the project opened last, in a window or by `sb use`: an `sb` command given no project works on
+    /// it, and the first window started opens it again.
     #[serde(default)]
     pub last: Option<String>,
+    /// The last `sb use`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<Used>,
     /// The last ones opened, the most recent first.
     #[serde(default)]
     pub recent: Vec<Recent>,
@@ -156,8 +212,33 @@ impl State {
             .filter(|r| Path::new(&r.path).is_file())
     }
 
+    /// The project a window opens at start: the one opened last, else the most recent one, that no other window
+    /// shows (`taken`). When they all are, the last one.
+    pub fn to_restore(&self, taken: impl Fn(&str) -> bool) -> Option<&Recent> {
+        let last = self.last.as_deref().and_then(|id| self.find(id));
+        last.into_iter()
+            .chain(&self.recent)
+            .find(|r| Path::new(&r.path).is_file() && !taken(&r.id))
+            .or_else(|| self.last_open())
+    }
+
+    /// Notes that an agent loaded the project `to` (`sb use`) while the commands worked on `from`.
+    pub fn switched(&mut self, from: Option<String>, to: &str) {
+        self.used = Some(Used {
+            seq: self.used.as_ref().map_or(0, |u| u.seq) + 1,
+            from,
+            to: to.to_string(),
+        });
+    }
+
     /// Puts the project first, and makes it the last one. What it knows about the bucket is kept unless given.
     pub fn touch(&mut self, id: &str, name: &str, path: &Path) {
+        self.note(id, name, path);
+        self.last = Some(id.to_string());
+    }
+
+    /// Puts the project first: it was worked on. What it knows about the bucket is kept unless given.
+    pub fn note(&mut self, id: &str, name: &str, path: &Path) {
         let before = self.find(id).cloned();
         self.recent.retain(|r| r.id != id);
         self.recent.insert(
@@ -172,7 +253,6 @@ impl State {
             },
         );
         self.recent.truncate(MAX_RECENT);
-        self.last = Some(id.to_string());
     }
 
     pub fn synced(&mut self, id: &str, sha: Option<String>, version: Option<u32>) {
@@ -485,11 +565,47 @@ impl Store {
             .map_or_else(|| slug(name), |r| r.id.clone())
     }
 
-    /// Notes that the app opened this file.
+    /// Notes that the app opened this file: it is the last one opened.
     pub fn opened(&self, path: &Path, name: &str) -> Result<String, String> {
         let id = self.id_of(path, name);
         self.local.update_state(|s| s.touch(&id, name, path))?;
         Ok(id)
+    }
+
+    /// Notes that this file was worked on (saved, stored), without making it the last one opened: with several
+    /// windows, saving in one does not change the project the `sb` commands work on.
+    pub fn worked_on(&self, path: &Path, name: &str) -> Result<String, String> {
+        let id = self.id_of(path, name);
+        self.local.update_state(|s| {
+            s.note(&id, name, path);
+            if s.last.is_none() {
+                s.last = Some(id.clone());
+            }
+        })?;
+        Ok(id)
+    }
+
+    /// Whether the window that shows `mine` (`None`: a project without a file) is the one that shows the project
+    /// an agent just loaded. One window moves: the one that showed the project the agent left; when none did, the
+    /// one used last. None moves when a window already shows the project.
+    pub fn follows(&self, state: &State, used: &Used, mine: Option<&str>) -> bool {
+        if mine == Some(used.to.as_str()) || self.local.shown(&used.to) {
+            return false;
+        }
+        if let Some(from) = used.from.as_deref() {
+            if mine == Some(from) {
+                return true;
+            }
+            if self.local.shown(from) {
+                return false;
+            }
+        }
+        let front = state
+            .recent
+            .iter()
+            .map(|r| r.id.as_str())
+            .find(|id| *id != used.to && self.local.shown(id));
+        front.is_none() || front == mine
     }
 
     /// Whether the file holds something the bucket does not have: it was never stored, or changed since.
@@ -508,7 +624,7 @@ impl Store {
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let project: sb_model::Project = serde_json::from_slice(&bytes)
             .map_err(|e| format!("{} is not a valid project: {e}", path.display()))?;
-        let id = self.opened(path, &project.name)?;
+        let id = self.worked_on(path, &project.name)?;
         let pushed = self.remote()?.push(&id, &project.name, &bytes)?;
         self.local.update_state(|s| {
             s.synced(&id, Some(sha256_hex(&bytes)), Some(pushed.version));
@@ -806,6 +922,53 @@ mod tests {
             store.opened(&path, &name).unwrap();
         }
         assert_eq!(store.local.state().recent.len(), MAX_RECENT);
+    }
+
+    #[test]
+    fn each_window_has_its_project_and_an_agent_moves_one_window() {
+        let store = store("windows");
+        for name in ["One", "Two", "Three"] {
+            let path = write(&store, &slug(name), &Project::new(name));
+            store.opened(&path, name).unwrap();
+        }
+        let shown = |id: &str| store.local.shown(id);
+        // The first window opens the last project, the second the one before it.
+        assert!(!shown("three"));
+        assert_eq!(store.local.state().to_restore(shown).unwrap().id, "three");
+        let first = store.local.hold("three").unwrap();
+        assert!(shown("three"));
+        assert_eq!(store.local.state().to_restore(shown).unwrap().id, "two");
+        let second = store.local.hold("two").unwrap();
+        // Storing a project from a window does not change the one the commands work on.
+        store
+            .worked_on(&store.local.working_copy("two"), "Two")
+            .unwrap();
+        let state = store.local.state();
+        assert_eq!(state.last.as_deref(), Some("three"));
+        assert_eq!(state.recent[0].id, "two");
+
+        // An agent leaves `three` for `one`: the window that shows `three` moves, not the other.
+        store
+            .local
+            .update_state(|s| s.switched(Some("three".into()), "one"))
+            .unwrap();
+        let state = store.local.state();
+        let used = state.used.clone().unwrap();
+        assert!(store.follows(&state, &used, Some("three")));
+        assert!(!store.follows(&state, &used, Some("two")));
+        // It left a project no window shows: the window used last moves.
+        let used = Used {
+            from: Some("elsewhere".into()),
+            ..used
+        };
+        assert!(store.follows(&state, &used, Some("two")));
+        assert!(!store.follows(&state, &used, Some("three")));
+        // A window already shows the project: none moves.
+        let third = store.local.hold("one").unwrap();
+        assert!(!store.follows(&state, &used, Some("two")));
+        // A window that closed frees its project.
+        drop((first, second, third));
+        assert!(!shown("three") && !shown("two") && !shown("one"));
     }
 
     #[test]

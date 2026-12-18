@@ -141,7 +141,10 @@ fn resolve(store: &crate::store::Store, text: &str) -> Result<String, String> {
 pub fn use_project(wanted: &str, version: Option<u32>, discard: bool) -> Result<String, String> {
     let store = crate::store::Store::system();
     let id = resolve(&store, wanted)?;
+    let from = store.local.state().last;
     let pulled = store.pull(&id, version, discard)?;
+    // One window shows it: the one that showed the project left (`Store::follows`).
+    store.local.update_state(|s| s.switched(from, &pulled.id))?;
     // Whoever reads the file next gets it checked, and the answer tells what the agent now works on.
     let project = load_project(&pulled.path)?;
     let version = match pulled.version {

@@ -1,5 +1,5 @@
-//! The app opens the last project again at start, remembers the ones it opens, and gives a project that has no file its
-//! working copy on the first save. Its own test binary: it sets the folders of the application for the whole process.
+//! The app opens the last project again at start (a second window, a project of its own), remembers the ones it
+//! opens, and gives a project that has no file its working copy on the first save. Its own test binary: it sets the folders of the application for the whole process.
 
 use sb_egui::app::{App, SyncState};
 use sb_model::Project;
@@ -66,16 +66,46 @@ fn the_last_project_comes_back_and_a_new_one_gets_its_working_copy() {
     );
 
     // The next start opens it again, as it was saved.
-    let second = app();
-    assert_eq!(second.state.path.as_deref(), Some(path.as_path()));
-    assert_eq!(second.state.project.name, "Billing 2");
-    assert!(!second.state.dirty);
+    drop(first);
+    let mut first = app();
+    assert_eq!(first.state.path.as_deref(), Some(path.as_path()));
+    assert_eq!(first.state.project.name, "Billing 2");
+    assert!(!first.state.dirty);
 
-    // A last project whose file is gone is not an error: the example is shown.
-    std::fs::remove_file(&path).unwrap();
+    // A second window while that one is open: it gets a project of its own, the one before.
+    let mut second = app();
+    assert_eq!(second.state.path.as_deref(), Some(copy.as_path()));
+    assert_eq!(store.local.state().last.as_deref(), Some("orders-demo"));
+    // Saving in the first one leaves the second where it is, and the project the `sb` commands work on too.
+    first.edit(|p| p.name = "Billing 3".into());
+    first.save();
+    second.watch_use();
+    assert_eq!(second.state.path.as_deref(), Some(copy.as_path()));
+    assert_eq!(store.local.state().last.as_deref(), Some("orders-demo"));
+
+    // An agent loads a third project (`sb use`) while its commands worked on the one of the second window: that
+    // window shows it, the first keeps its own.
+    let shipping = store.local.working_copy("shipping");
+    sb_app::save_project(&shipping, &Project::new("Shipping")).unwrap();
+    store
+        .local
+        .update_state(|s| {
+            let from = s.last.clone();
+            s.touch("shipping", "Shipping", &shipping);
+            s.switched(from, "shipping");
+        })
+        .unwrap();
+    first.watch_use();
+    second.watch_use();
+    assert_eq!(first.state.path.as_deref(), Some(path.as_path()));
+    assert_eq!(second.state.path.as_deref(), Some(shipping.as_path()));
+
+    // A last project whose file is gone is not an error: the one before it is opened.
+    drop((first, second));
+    std::fs::remove_file(&shipping).unwrap();
     let third = app();
-    assert!(third.state.path.is_none());
-    assert_eq!(third.state.project.name, "Orders Demo");
+    assert_eq!(third.state.path.as_deref(), Some(path.as_path()));
+    drop(third);
 
     // Opened by hand, a file keeps the id it already had, and is a recent project from then on.
     let mut fourth = app();

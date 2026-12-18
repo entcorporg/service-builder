@@ -125,8 +125,10 @@ pub struct App {
     pub store: Store,
     /// The working copy is stored once this moment has passed.
     sync_due: Option<Instant>,
-    /// The project the app last saw in `state.json`: a change means an agent loaded another one.
-    seen_last: Option<String>,
+    /// The last `sb use` the window saw in `state.json`: a newer one means an agent loaded another project.
+    seen_use: u64,
+    /// The project this window shows, marked as such for the other windows for as long as this is held.
+    shown: Option<(String, std::fs::File)>,
     /// The window may close for real (the user answered the unsaved-changes question).
     closing: bool,
     /// The cards that are open, by id (`common::card`), so that an edit does not close them.
@@ -194,7 +196,8 @@ impl App {
             problems_open: false,
             store: Store::system(),
             sync_due: None,
-            seen_last: None,
+            seen_use: 0,
+            shown: None,
             closing: false,
             open: Default::default(),
             canvas: Default::default(),
@@ -208,15 +211,18 @@ impl App {
             mail_editor: None,
             group: None,
         };
-        app.seen_last = app.store.local.state().last;
+        let at_start = app.store.local.state();
+        app.seen_use = at_start.used.as_ref().map_or(0, |u| u.seq);
         match open {
             Some(path) => match sb_app::load_project(&path) {
                 Ok(project) => app.set_project(project, Some(path)),
                 Err(e) => app.fail(&e),
             },
-            // The project that was open when the app closed.
+            // The project that was open when the app closed; in a second window, the one before it, and so on:
+            // each window has its own.
             None if std::env::var_os("SB_NO_RESTORE").is_none() => {
-                if let Some(recent) = app.store.local.state().last_open().cloned() {
+                let local = &app.store.local;
+                if let Some(recent) = at_start.to_restore(|id| local.shown(id)).cloned() {
                     let path = PathBuf::from(&recent.path);
                     match sb_app::load_project(&path) {
                         Ok(project) => {
@@ -343,10 +349,17 @@ impl App {
     fn remember(&mut self) {
         let Some(path) = self.state.path.clone() else {
             self.state.sync = SyncState::Off;
+            self.shown = None;
             return;
         };
-        if let Ok(id) = self.store.opened(&path, &self.state.project.name) {
-            self.seen_last = Some(id);
+        let name = &self.state.project.name;
+        let id = self.store.id_of(&path, name);
+        if self.shown.as_ref().is_some_and(|(shown, _)| *shown == id) {
+            // Saved again: the project the `sb` commands work on stays the one opened last, in any window.
+            let _ = self.store.worked_on(&path, name);
+        } else {
+            let _ = self.store.opened(&path, name);
+            self.shown = self.store.local.hold(&id).map(|file| (id, file));
         }
         self.read_sync();
         self.projects.stale = true;
@@ -582,7 +595,7 @@ impl App {
         if self.last_watch.elapsed() >= Duration::from_secs(2) {
             self.last_watch = Instant::now();
             self.watch_file();
-            self.watch_last();
+            self.watch_use();
         }
         if let Some(due) = self.sync_due
             && Instant::now() >= due
@@ -621,22 +634,25 @@ impl App {
         }
     }
 
-    /// An agent loaded another project (`sb use`): the window shows it, unless there are
-    /// unsaved edits here.
-    fn watch_last(&mut self) {
-        let last = self.store.local.state().last;
-        if last == self.seen_last || self.state.dirty {
+    /// An agent loaded another project (`sb use`): this window shows it if it is the one concerned
+    /// (`Store::follows`: the other windows keep their project), unless there are unsaved edits here.
+    pub fn watch_use(&mut self) {
+        let state = self.store.local.state();
+        let Some(used) = state.used.clone() else {
+            return;
+        };
+        if used.seq == self.seen_use || self.state.dirty {
             return;
         }
-        self.seen_last = last.clone();
-        let state = self.store.local.state();
-        let Some(recent) = last.as_deref().and_then(|id| state.find(id)).cloned() else {
+        self.seen_use = used.seq;
+        let mine = self.shown.as_ref().map(|(id, _)| id.as_str());
+        if !self.store.follows(&state, &used, mine) {
+            return;
+        }
+        let Some(recent) = state.find(&used.to).cloned() else {
             return;
         };
         let path = PathBuf::from(&recent.path);
-        if Some(&path) == self.state.path.as_ref() {
-            return;
-        }
         if let Ok(project) = sb_app::load_project(&path) {
             self.set_project(project, Some(path));
             self.say(&format!("Projet « {} » ouvert par un agent.", recent.name));

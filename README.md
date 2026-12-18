@@ -116,7 +116,13 @@ sb save ; sb versions     # l'historique dans le stockage
 ```
 
 Sans `-p <fichier>` (ou `SB_PROJECT`), une commande travaille sur le dernier projet chargé par `sb use` ou ouvert dans
-l'application. `sb help` liste tout ; l'onglet **Agents** aussi.
+l'application.
+
+**Plusieurs fenêtres, chacune son projet.** L'application peut être lancée N fois : la première fenêtre rouvre le
+dernier projet, la suivante celui d'avant (un projet déjà affiché n'est pas repris), et `service-builder <fichier>`
+ouvre celui qu'on lui donne. Ouvrir ou enregistrer un projet dans une fenêtre ne touche pas les autres. Un `sb use` ne
+déplace qu'une fenêtre : celle qui affichait le projet que l'agent quitte (à défaut, la dernière utilisée) ; avec
+plusieurs agents, donner à chacun son `-p`/`SB_PROJECT`. `sb help` liste tout ; l'onglet **Agents** aussi.
 
 **Les markdowns (`sb kit`).** Ils sont dans le binaire, donc toujours à la version des commandes : deux agents
 (`service-builder-architect` qui conçoit et modifie, `service-builder-reviewer` qui relit sans modifier), trois skills
