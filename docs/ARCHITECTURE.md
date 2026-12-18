@@ -1569,6 +1569,16 @@ remonte le projet dans les récents sans changer `state.last`, qui ne bouge qu'�
 `sb use`. Un `sb use` écrit `state.used` (`seq`, `from`, `to`) ; `Store::follows` désigne l'unique fenêtre qui
 l'affiche : celle qui montrait `from`, sinon la dernière utilisée, et aucune si une fenêtre montre déjà `to`.
 
+**Copier un service entre les fenêtres** (`transfer.rs`). `copy` sort un service de son projet avec ses topics
+(ceux qu'il produit, et ceux que son JSON nomme : consumers, étapes `publish`…) et la fermeture des schémas nommés ;
+les références sont lues dans le JSON du service (tout texte égal au nom d'un topic ou d'un schéma), donc un nouveau
+type d'étape est suivi sans rien changer, au prix parfois d'un schéma de trop. La copie est écrite dans
+`copied.json` du dossier de l'application ; chaque fenêtre en surveille la date (`App::watch_copied`, toutes les 2 s)
+et propose de la coller. `paste` monte la copie en un mini-projet, y renomme avec `rename::*` ce qui porte le nom
+d'un élément différent du projet d'arrivée (schémas jusqu'au point fixe, topics, service), réutilise ce qui est
+identique (le service est ajouté aux producteurs d'un topic partagé), donne des ports libres et pose le tout sous le
+graphe existant.
+
 **Pour les agents** (`agent.rs`). Une commande sans `-p` travaille sur le dernier projet ouvert ; sans aucun, elle
 répond par une erreur qui dit quoi faire. `sb projects` cherche dans le bucket et sur la machine (id, nom, dernière
 version, où), `sb use` choisit un projet par id, nom exact ou texte que lui seul contient (et une `--version`) : il

@@ -268,6 +268,26 @@ pub fn tiles(app: &mut App, ui: &mut Ui) {
     if tile(ui, true, "topic", "Topic", "Flux d’événements Kafka") {
         add_topic(app);
     }
+    // A service copied in a window (this one or another): pasted here with its topics and schemas.
+    if let Some((name, from)) = app
+        .copied
+        .as_ref()
+        .map(|c| (c.service.name.clone(), c.from.clone()))
+    {
+        heading(ui, "Copié");
+        if tile(
+            ui,
+            false,
+            "copy",
+            &format!("Coller « {name} »"),
+            &format!("Service copié de « {from} », avec ses topics et schémas"),
+        ) {
+            app.paste_service();
+        }
+        if super::common::link(ui, "Oublier la copie").clicked() {
+            app.forget_copied();
+        }
+    }
     heading(ui, "Structure");
     ui.add_space(4.0);
 }

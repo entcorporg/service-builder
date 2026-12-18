@@ -127,6 +127,9 @@ pub struct App {
     sync_due: Option<Instant>,
     /// The last `sb use` the window saw in `state.json`: a newer one means an agent loaded another project.
     seen_use: u64,
+    /// The service copied in a window (this one or another), there to paste, and when it was copied.
+    pub copied: Option<sb_app::transfer::Copied>,
+    copied_stamp: u64,
     /// The project this window shows, marked as such for the other windows for as long as this is held.
     shown: Option<(String, std::fs::File)>,
     /// The window may close for real (the user answered the unsaved-changes question).
@@ -197,6 +200,8 @@ impl App {
             store: Store::system(),
             sync_due: None,
             seen_use: 0,
+            copied: None,
+            copied_stamp: 0,
             shown: None,
             closing: false,
             open: Default::default(),
@@ -211,6 +216,7 @@ impl App {
             mail_editor: None,
             group: None,
         };
+        app.watch_copied();
         let at_start = app.store.local.state();
         app.seen_use = at_start.used.as_ref().map_or(0, |u| u.seq);
         match open {
@@ -596,6 +602,7 @@ impl App {
             self.last_watch = Instant::now();
             self.watch_file();
             self.watch_use();
+            self.watch_copied();
         }
         if let Some(due) = self.sync_due
             && Instant::now() >= due
@@ -632,6 +639,65 @@ impl App {
                 self.sync_due = Some(Instant::now() + QUIET);
             }
         }
+    }
+
+    /// A service was copied in another window, or the copy forgotten there.
+    pub fn watch_copied(&mut self) {
+        let stamp = sb_app::transfer::stamp(&self.store.local);
+        if stamp != self.copied_stamp {
+            self.copied_stamp = stamp;
+            self.copied = sb_app::transfer::get(&self.store.local);
+        }
+    }
+
+    /// Copies a service with its topics and schemas, for any window to paste.
+    pub fn copy_service(&mut self, name: &str) {
+        let Some(copied) = sb_app::transfer::copy(&self.state.project, name) else {
+            return;
+        };
+        match sb_app::transfer::put(&self.store.local, &copied) {
+            Ok(()) => {
+                self.say(&format!(
+                    "Service « {name} » copié avec {} topic(s) et {} schéma(s) : collez-le depuis la colonne de gauche, ici ou dans une autre fenêtre.",
+                    copied.topics.len(),
+                    copied.messages.len()
+                ));
+                self.watch_copied();
+            }
+            Err(e) => self.fail(&e),
+        }
+    }
+
+    /// Adds the copied service to this project, and selects it.
+    pub fn paste_service(&mut self) {
+        let Some(copied) = self.copied.clone() else {
+            return;
+        };
+        let mut pasted = None;
+        self.edit(|p| pasted = Some(sb_app::transfer::paste(p, &copied)));
+        let Some(pasted) = pasted else {
+            return;
+        };
+        let mut text = format!(
+            "Service « {} » collé avec {} topic(s) et {} schéma(s) ajoutés.",
+            pasted.service, pasted.topics, pasted.messages
+        );
+        if !pasted.renamed.is_empty() {
+            let names: Vec<String> = pasted
+                .renamed
+                .iter()
+                .map(|(from, to)| format!("{from} → {to}"))
+                .collect();
+            text += &format!(" Renommés car différents de ceux du projet : {}.", names.join(", "));
+        }
+        self.say(&text);
+        pages::canvas::select(self, Some(pages::canvas::Sel::Service(pasted.service)));
+    }
+
+    /// Nothing is left to paste, in any window.
+    pub fn forget_copied(&mut self) {
+        sb_app::transfer::forget(&self.store.local);
+        self.watch_copied();
     }
 
     /// An agent loaded another project (`sb use`): this window shows it if it is the one concerned

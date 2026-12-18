@@ -531,6 +531,18 @@ fn challenge(app: &mut App, ui: &mut Ui, svc: &Service, sname: &str) {
 }
 
 fn delete_service_button(app: &mut App, ui: &mut Ui, si: usize) {
+    // To another project (another window), or twice in this one: pasted from the left column.
+    separator(ui);
+    if crate::widgets::button(ui, "copy", "Copier le service")
+        .on_hover_text(
+            "Copie le service avec ses RPC, routes, tables, consumers, ses topics et leurs schémas. \
+             Il se colle depuis la colonne de gauche, dans cette fenêtre ou dans une autre.",
+        )
+        .clicked()
+        && let Some(name) = app.project().services.get(si).map(|s| s.name.clone())
+    {
+        app.copy_service(&name);
+    }
     if danger_button(ui, "Supprimer le service").clicked() {
         delete_service(app, si);
         select(app, None);

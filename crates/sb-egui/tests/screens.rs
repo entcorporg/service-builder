@@ -9,6 +9,7 @@
 //!   (default: all).
 //! * `SB_SAMPLE=showcase`: the complete sample instead of the orders one. `SB_PROJECT=<file>`: a project file.
 //! * `SB_SELECT=<service>`, `<topic.name>` or `msg:<Message>`: selected on the canvas (inspector shown).
+//! * `SB_COPY=<service>`: copied, so that the left column offers to paste it; `SB_PASTE=1`: and pasted.
 //! * `SB_ROUTE=<Service>/<route>`: the route open on the API page.
 //! * `SB_MAIL=<Service>/<topic>`: the mail open on the Mail page (default: the first mail of the first mail service).
 //! * `SB_OPEN_ALL=1`: every card open. `SB_SIZE=1480x920`: the window size.
@@ -79,6 +80,12 @@ fn screens() {
                         Sel::Service(name)
                     };
                     select(&mut app, Some(sel));
+                }
+                if let Ok(name) = std::env::var("SB_COPY") {
+                    app.copy_service(&name);
+                    if std::env::var_os("SB_PASTE").is_some() {
+                        app.paste_service();
+                    }
                 }
                 if let Ok(route) = std::env::var("SB_ROUTE")
                     && let Some((svc, r)) = route.split_once('/')

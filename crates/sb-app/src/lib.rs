@@ -12,6 +12,7 @@ pub mod s3;
 pub mod scope;
 pub mod stepform;
 pub mod store;
+pub mod transfer;
 
 use std::fs;
 use std::path::Path;

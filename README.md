@@ -122,7 +122,15 @@ l'application.
 dernier projet, la suivante celui d'avant (un projet déjà affiché n'est pas repris), et `service-builder <fichier>`
 ouvre celui qu'on lui donne. Ouvrir ou enregistrer un projet dans une fenêtre ne touche pas les autres. Un `sb use` ne
 déplace qu'une fenêtre : celle qui affichait le projet que l'agent quitte (à défaut, la dernière utilisée) ; avec
-plusieurs agents, donner à chacun son `-p`/`SB_PROJECT`. `sb help` liste tout ; l'onglet **Agents** aussi.
+plusieurs agents, donner à chacun son `-p`/`SB_PROJECT`.
+
+**Copier un service d'une fenêtre à l'autre.** Dans l'inspecteur d'un service, **Copier le service** le prend en
+entier (RPC, routes, tables, consumers, tâches) avec les topics qu'il produit ou consomme et les schémas dont tout cela
+a besoin. Les autres fenêtres le proposent alors dans la colonne de gauche (**Coller « … »**), autant de fois que
+voulu, y compris dans le projet d'origine pour le dupliquer. Le collage ne modifie rien de ce que le projet a déjà :
+un schéma ou un topic de même nom est réutilisé s'il est identique et renommé (`Nom2`) s'il diffère, le service est
+renommé et prend des ports libres si les siens sont pris. Un appel vers un service qui n'a pas été copié reste tel
+quel et apparaît dans les problèmes. `sb help` liste tout ; l'onglet **Agents** aussi.
 
 **Les markdowns (`sb kit`).** Ils sont dans le binaire, donc toujours à la version des commandes : deux agents
 (`service-builder-architect` qui conçoit et modifie, `service-builder-reviewer` qui relit sans modifier), trois skills

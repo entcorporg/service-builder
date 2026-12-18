@@ -134,7 +134,7 @@ fn pretty(value: &impl Serialize) -> String {
 }
 
 /// Atomic, and private: a crash leaves the old file, and nobody else reads it.
-fn write_private(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(fail)?;
