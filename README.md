@@ -254,6 +254,10 @@ La CI le fait.
   (pas d'objet imbriqué) et la réponse est lue en JSON seulement.
 - L'aperçu de l'éditeur de mails est dessiné par l'interface, pas par un client de messagerie : il ne charge pas les
   images et ne dit pas ce que Gmail ou Outlook feront du HTML (le bouton « Ouvrir dans le navigateur » s'en approche).
+- L'aperçu de l'éditeur PDF est mis en page par le module que le service exécute (mêmes coupures de ligne, mêmes sauts
+  de page), mais dessiné par l'interface avec sa propre police, pas Helvetica, et avec des valeurs d'exemple (le
+  bouton « Ouvrir le PDF » écrit le vrai fichier). Le texte d'un PDF est en Helvetica, alphabet latin d'Europe de
+  l'Ouest ; pas de PDF/A ni de Factur-X.
 - Les tables se conçoivent dans la vue **Tables** et se lisent avec le bloc SQL. Les migrations renomment et suppriment
   (colonnes, tables), convertissent le type et changent le caractère nul d'une colonne, d'après un historique gardé dans
   le projet ; ce qui est retiré de l'historique avant que toutes les bases l'aient reçu n'est plus rejoué.

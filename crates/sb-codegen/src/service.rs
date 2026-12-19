@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sb_model::names::route_params;
 use sb_model::names::{shouty, snake, topic_const};
 use sb_model::typing::{Scope, TypeRef};
-use sb_model::{Assignment, OnFail, Weakness};
+use sb_model::{Assignment, OnFail, PdfAlign, PdfFormat, PdfSeparatorKind, Weakness};
 use sb_model::{
     BodyFormat, CSV_MAX_BODY_BYTES, Column, ColumnType, CsvMode, DEFAULT_HTTP_PORT, Expr,
     FieldType, HttpMethod, Message, Project, RequestSource, Rule, Service, SqlOp, Step, csv_list,
@@ -289,6 +289,9 @@ fn cargo_toml(service: &Service) -> String {
     }
     if service.uses_time_zones() {
         features.push("\"time-zones\"");
+    }
+    if service.uses_pdf() {
+        features.push("\"pdf\"");
     }
     let passkeys = if features.is_empty() {
         String::new()
@@ -4003,6 +4006,190 @@ fn steps(
                 ));
                 scope.bind(bind.clone(), text);
             }
+            Step::PdfDocument {
+                bind,
+                format,
+                landscape,
+                margin_mm,
+                title,
+                footer,
+                page_numbers,
+                ..
+            } => {
+                let text = TypeRef::scalar(FieldType::String);
+                let optional = |e: &Option<Expr>| -> Result<String, CodegenError> {
+                    Ok(match e {
+                        Some(e) => crate::expr::by_ref(&lower(project, scope, e, &text)?),
+                        None => "\"\"".to_string(),
+                    })
+                };
+                let format = match format {
+                    PdfFormat::A4 => "A4",
+                    PdfFormat::A5 => "A5",
+                    PdfFormat::Letter => "Letter",
+                };
+                // A document that is only rendered is never changed.
+                c.line("#[allow(unused_mut)]");
+                c.line(format!(
+                    "let mut {doc} = eda_runtime::pdf::Document::new(eda_runtime::pdf::Format::{format}, {landscape}, {margin_mm}, {title}, {footer}, {page_numbers});",
+                    doc = pdf_var(bind),
+                    title = optional(title)?,
+                    footer = optional(footer)?,
+                ));
+                scope.bind_document(bind.clone());
+            }
+            Step::PdfText {
+                doc,
+                text,
+                size,
+                bold,
+                italic,
+                align,
+                color,
+                ..
+            } => {
+                let string = TypeRef::scalar(FieldType::String);
+                let text = lower(project, scope, text, &string)?;
+                let color = match color {
+                    Some(c) => format!("Some({c:?})"),
+                    None => "None".to_string(),
+                };
+                c.line(format!(
+                    "{doc}.text({text_ref}, eda_runtime::pdf::Style {{ size: {size}.0, bold: {bold}, italic: {italic}, align: {align}, color: {color} }})?;",
+                    doc = pdf_var(doc),
+                    text_ref = crate::expr::by_ref(&text),
+                    align = pdf_align(*align),
+                ));
+            }
+            Step::PdfColumns {
+                doc,
+                left,
+                right,
+                right_align,
+                size,
+                bold,
+                ..
+            } => {
+                let text = TypeRef::scalar(FieldType::String);
+                let left = lower(project, scope, left, &text)?;
+                let right = lower(project, scope, right, &text)?;
+                c.line(format!(
+                    "{doc}.columns({left_ref}, {right_ref}, {align}, {size}.0, {bold})?;",
+                    doc = pdf_var(doc),
+                    left_ref = crate::expr::by_ref(&left),
+                    right_ref = crate::expr::by_ref(&right),
+                    align = pdf_align(*right_align),
+                ));
+            }
+            Step::PdfTable {
+                doc,
+                rows,
+                item,
+                columns,
+                size,
+                ..
+            } => {
+                let ty = sb_model::typing::expr_type(project, scope, rows, None)
+                    .map_err(CodegenError::Internal)?
+                    .filter(|t| t.repeated)
+                    .ok_or_else(|| CodegenError::Internal("a PDF table needs a list".into()))?;
+                let list = lower(project, scope, rows, &ty)?;
+                let mut inner = scope.clone();
+                inner.bind(
+                    item.clone(),
+                    TypeRef {
+                        repeated: false,
+                        ..ty
+                    },
+                );
+                let cells = columns
+                    .iter()
+                    .map(|col| pdf_value(project, &inner, &col.value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let heads: Vec<String> = columns
+                    .iter()
+                    .map(|col| {
+                        format!(
+                            "eda_runtime::pdf::Column {{ header: {:?}, weight: {}, align: {} }}",
+                            col.header,
+                            col.weight,
+                            pdf_align(col.align)
+                        )
+                    })
+                    .collect();
+                c.line("let mut __pdf_rows: Vec<Vec<String>> = Vec::new();");
+                // The rows only read the list: no copy of it.
+                c.open(format!(
+                    "for {item} in {}.iter()",
+                    crate::expr::receiver(&list)
+                ));
+                c.line(format!("__pdf_rows.push(vec![{}]);", cells.join(", ")));
+                c.close();
+                c.line(format!(
+                    "{doc}.table(&[{}], &__pdf_rows, {size}.0)?;",
+                    heads.join(", "),
+                    doc = pdf_var(doc),
+                ));
+            }
+            Step::PdfFields {
+                doc,
+                lines,
+                align,
+                width_mm,
+                bold_last,
+                size,
+                ..
+            } => {
+                let rows = lines
+                    .iter()
+                    .map(|l| {
+                        Ok(format!(
+                            "({:?}, {})",
+                            l.field.trim(),
+                            pdf_value(project, scope, &l.value)?
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, CodegenError>>()?;
+                c.line(format!(
+                    "{doc}.fields(&[{}], {align}, {width_mm}, {bold_last}, {size}.0)?;",
+                    rows.join(", "),
+                    doc = pdf_var(doc),
+                    align = pdf_align(*align),
+                ));
+            }
+            Step::PdfImage {
+                doc,
+                image,
+                width_mm,
+                align,
+                ..
+            } => {
+                let text = TypeRef::scalar(FieldType::String);
+                let image = lower(project, scope, image, &text)?;
+                c.line(format!(
+                    "{doc}.image({image_ref}, {width_mm}, {align})?;",
+                    doc = pdf_var(doc),
+                    image_ref = crate::expr::by_ref(&image),
+                    align = pdf_align(*align),
+                ));
+            }
+            Step::PdfSeparator {
+                doc,
+                kind,
+                height_mm,
+                ..
+            } => {
+                let doc = pdf_var(doc);
+                c.line(match kind {
+                    PdfSeparatorKind::Space => format!("{doc}.space({height_mm})?;"),
+                    PdfSeparatorKind::Line => format!("{doc}.rule({height_mm})?;"),
+                    PdfSeparatorKind::PageBreak => format!("{doc}.page_break()?;"),
+                });
+            }
+            Step::PdfRender { doc, bind, .. } => {
+                c.line(format!("let {bind}: String = {}.render()?;", pdf_var(doc)));
+                scope.bind(bind.clone(), TypeRef::scalar(FieldType::String));
+            }
             Step::ImageSniff {
                 input,
                 allow,
@@ -5029,11 +5216,53 @@ fn needs_tx(step: &Step) -> bool {
         | Step::ObjectDelete { .. }
         | Step::ObjectPresignGet { .. }
         | Step::ObjectPresignPut { .. }
+        | Step::PdfDocument { .. }
+        | Step::PdfText { .. }
+        | Step::PdfColumns { .. }
+        | Step::PdfTable { .. }
+        | Step::PdfFields { .. }
+        | Step::PdfImage { .. }
+        | Step::PdfSeparator { .. }
+        | Step::PdfRender { .. }
         // An outbound call above all: a connection of the pool is not held while another service answers.
         | Step::HttpCall { .. }
         | Step::Respond { .. }
         | Step::Include { .. } => has_raw(step),
         _ => true,
+    }
+}
+
+/// The Rust variable that holds a PDF document: a name no variable of a flow can have, so that a document and a
+/// variable of the same name do not hide each other.
+fn pdf_var(doc: &str) -> String {
+    format!("__pdf_{doc}")
+}
+
+fn pdf_align(align: PdfAlign) -> &'static str {
+    match align {
+        PdfAlign::Left => "eda_runtime::pdf::Align::Left",
+        PdfAlign::Center => "eda_runtime::pdf::Align::Center",
+        PdfAlign::Right => "eda_runtime::pdf::Align::Right",
+    }
+}
+
+/// A plain value as the text a PDF block writes: a text as it is, a number or a boolean through `to_string`.
+fn pdf_value(project: &Project, scope: &Scope, value: &Expr) -> Result<String, CodegenError> {
+    let ty =
+        sb_model::typing::expr_type(project, scope, value, None).map_err(CodegenError::Internal)?;
+    match ty {
+        Some(t) if matches!(t.ty, FieldType::String | FieldType::Uuid) => {
+            lower(project, scope, value, &TypeRef::scalar(FieldType::String))
+        }
+        Some(t) => Ok(format!(
+            "{}.to_string()",
+            crate::expr::receiver(&lower(project, scope, value, &t)?)
+        )),
+        // Rust written by hand: whatever it is, it is asked for its text.
+        None => Ok(format!(
+            "({}).to_string()",
+            lower(project, scope, value, &TypeRef::scalar(FieldType::String))?
+        )),
     }
 }
 
@@ -5136,6 +5365,16 @@ fn describe(step: &Step) -> String {
         Step::PasskeyRegisterFinish { .. } => "finish a passkey registration".into(),
         Step::PasskeyLoginStart { bind, .. } => format!("start a passkey login into {bind}"),
         Step::PasskeyLoginFinish { bind, .. } => format!("finish a passkey login into {bind}"),
+        Step::PdfDocument { bind, .. } => format!("start the PDF document {bind}"),
+        Step::PdfText { doc, .. } => format!("add a text to the PDF document {doc}"),
+        Step::PdfColumns { doc, .. } => format!("add two columns to the PDF document {doc}"),
+        Step::PdfTable { doc, .. } => format!("add a table to the PDF document {doc}"),
+        Step::PdfFields { doc, .. } => format!("add labelled values to the PDF document {doc}"),
+        Step::PdfImage { doc, .. } => format!("add an image to the PDF document {doc}"),
+        Step::PdfSeparator { doc, .. } => format!("separate two blocks of the PDF document {doc}"),
+        Step::PdfRender { doc, bind, .. } => {
+            format!("render the PDF document {doc} into {bind}")
+        }
         Step::ImageSniff { bind, .. } => format!("recognise the image into {bind}"),
         Step::ObjectPut { .. } => "store an object".into(),
         Step::ObjectGet { bind, .. } => format!("read an object into {bind}"),

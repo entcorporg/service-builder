@@ -132,6 +132,8 @@ fn bind(project: &Project, scope: &mut BTreeMap<String, Ty>, step: &Step) {
         "hashPassword" | "randomToken" | "sha256" | "encrypt" | "decrypt" | "signJwt"
         | "apiKeyCreate" | "apiKeyVerify" | "refreshRotate" | "passkeyLoginFinish"
         | "imageSniff" | "objectPresignGet" | "objectPresignPut" => scalar("string"),
+        // The file, in base64. (`pdfDocument` names a document, which is not a value: nothing reads it.)
+        "pdfRender" => scalar("string"),
         "verifyJwt" | "cacheGet" => message(text("schema").unwrap_or_default()),
         "totpGenerate" => message("TotpSetup"),
         "recoveryCodes" => Ty {
@@ -288,6 +290,23 @@ mod tests {
                 .any(|v| v.path == "order_id" && v.ty == "string"),
             "{after:?}"
         );
+    }
+
+    #[test]
+    fn a_rendered_pdf_is_a_text_and_the_document_itself_is_not_offered() {
+        let mut p = sample::orders();
+        sample::add_invoice_pdf(&mut p);
+        let route = p.services[0]
+            .routes
+            .iter()
+            .find(|r| r.name == "invoice_pdf")
+            .unwrap();
+        let vars = variables(&p, Some(&route.request), &route.steps);
+        assert!(
+            vars.iter().any(|v| v.path == "pdf" && v.ty == "string"),
+            "{vars:?}"
+        );
+        assert!(!vars.iter().any(|v| v.path == "doc"), "{vars:?}");
     }
 
     #[test]

@@ -47,6 +47,8 @@ pub enum Page {
     /// The GraphQL configurator of a service, reached from its inspector too.
     Graphql,
     Mail,
+    /// The editor of a PDF document of a flow, reached from its `pdfDocument` step.
+    Pdf,
     Tables,
     Agents,
     Infra,
@@ -151,6 +153,7 @@ pub struct App {
     pub projects: pages::projects::ProjectsState,
     /// The mail open on the Mail page, and the working copy of its design.
     pub mail_editor: Option<pages::mailcanvas::MailEditor>,
+    pub pdf_editor: Option<pages::pdfcanvas::PdfEditor>,
     /// The group of the last edit and when it was made (`edit_grouped`).
     group: Option<(String, Instant)>,
 }
@@ -218,6 +221,7 @@ impl App {
             infra: Default::default(),
             projects: Default::default(),
             mail_editor: None,
+            pdf_editor: None,
             group: None,
         };
         app.watch_copied();
@@ -786,6 +790,7 @@ impl App {
                 Page::Endpoint => pages::endpoint::page(self, ui),
                 Page::Graphql => pages::graphql::page(self, ui),
                 Page::Mail => pages::mailcanvas::page(self, ui),
+                Page::Pdf => pages::pdfcanvas::page(self, ui),
                 Page::Tables => pages::tablesview::page(self, ui),
                 Page::Agents => pages::agents::page(self, ui),
                 Page::Infra => pages::infra::page(self, ui),
@@ -802,6 +807,9 @@ impl App {
         // Left the Mail page (a tab, a link): what was changed last in the editor is written, then the editor closes.
         if self.page != Page::Mail && self.mail_editor.is_some() {
             pages::mailcanvas::close(self);
+        }
+        if self.page != Page::Pdf {
+            self.pdf_editor = None;
         }
     }
 }

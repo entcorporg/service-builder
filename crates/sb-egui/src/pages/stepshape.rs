@@ -7,7 +7,8 @@
 use eframe::egui::{self, Frame, Margin, RichText, Stroke, Ui};
 use sb_app::scope::Var;
 use sb_model::{
-    CircuitConfig, CmpOp, Expr, FailAs, FailPublish, OnFail, OtherIssuer, SqlAggFunc,
+    CircuitConfig, CmpOp, Expr, FailAs, FailPublish, OnFail, OtherIssuer, PdfAlign, PdfColumn,
+    SqlAggFunc,
     SqlAggregate, SqlArith, SqlBucket, SqlCase, SqlChild, SqlComputed, SqlCondition, SqlExpr,
     SqlJoin, SqlJoinOn, SqlMeasure, SqlSort, Table, UsagePeriod,
 };
@@ -16,7 +17,7 @@ use serde_json::{Value, json};
 use super::assignments::{assignments, expr_editor, pick, sql_expr_editor};
 use super::common::{commit_entry, icon_btn, link};
 use super::stepjson::{
-    OPS, Query, STATUSES, column_as, columns_ticks, conditions, fill, joins, parse, push, small,
+    OPS, PDF_ALIGNS, Query, STATUSES, column_as, columns_ticks, conditions, fill, joins, parse, push, small,
     status_words, then_by,
 };
 use crate::app::App;
@@ -246,6 +247,154 @@ pub fn values(
     if link(ui, add).clicked() {
         list.push(Expr::Path {
             path: String::new(),
+        });
+        changed = true;
+    }
+    changed.then(|| push(&list))
+}
+
+// ---- the columns of a PDF table ----
+
+/// What a column value can read besides the variables of the flow: the element of the list the rows come from, under
+/// the name the step gives it, with its fields when it is a schema.
+fn with_row_item(app: &App, vars: &[Var], step: &Value) -> Vec<Var> {
+    let mut out = vars.to_vec();
+    let item = step["item"].as_str().unwrap_or_default();
+    if item.is_empty() {
+        return out;
+    }
+    let element = match step["rows"]["kind"].as_str() {
+        Some("path") => vars
+            .iter()
+            .find(|v| Some(v.path.as_str()) == step["rows"]["path"].as_str())
+            .and_then(|v| v.ty.strip_prefix("liste de "))
+            .map(str::to_string),
+        // `split` and the like give texts.
+        _ => Some("string".to_string()),
+    };
+    match element.as_deref() {
+        Some(
+            scalar @ ("string" | "bool" | "int32" | "int64" | "float" | "double" | "uuid"),
+        ) => out.push(Var {
+            path: item.to_string(),
+            ty: scalar.to_string(),
+        }),
+        // A schema: its fields, as the scope lists those of `input`.
+        Some(schema) => {
+            for v in sb_app::scope::variables(&app.project(), Some(schema), &[]) {
+                if let Some(rest) = v.path.strip_prefix("input") {
+                    out.push(Var {
+                        path: format!("{item}{rest}"),
+                        ty: v.ty,
+                    });
+                }
+            }
+        }
+        None => {}
+    }
+    out
+}
+
+/// The columns of a PDF table, one frame each: the title, the value of a cell, where it sits and the share of the
+/// width the column takes.
+pub fn pdf_columns(
+    app: &mut App,
+    ui: &mut Ui,
+    id: egui::Id,
+    step: &Value,
+    text: &str,
+    vars: &[Var],
+) -> Option<String> {
+    let mut list = parse::<Vec<PdfColumn>>(text);
+    let vars = with_row_item(app, vars, step);
+    let mut changed = false;
+    let mut remove = None;
+    let mut swap = None;
+    let count = list.len();
+    for (i, column) in list.iter_mut().enumerate() {
+        boxed(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let buttons = 32.0 + if count > 1 { 64.0 } else { 0.0 };
+                if let Some(v) = entry(
+                    ui,
+                    id.with(("header", i)),
+                    &column.header,
+                    0.0,
+                    buttons,
+                    "titre de la colonne",
+                ) {
+                    column.header = v;
+                    changed = true;
+                }
+                if count > 1 {
+                    if icon_btn(ui, "up", "Vers la gauche du tableau", false).clicked() && i > 0 {
+                        swap = Some((i, i - 1));
+                    }
+                    if icon_btn(ui, "down", "Vers la droite du tableau", false).clicked()
+                        && i + 1 < count
+                    {
+                        swap = Some((i, i + 1));
+                    }
+                }
+                if icon_btn(ui, "trash", "Retirer la colonne", true).clicked() {
+                    remove = Some(i);
+                }
+            });
+            nested(ui, "Valeur d’une cellule", |ui| {
+                if let Some(Some(e)) = expr_editor(
+                    app,
+                    ui,
+                    (id, "value", i),
+                    None,
+                    false,
+                    Some(&column.value),
+                    &vars,
+                ) {
+                    column.value = e;
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                small(ui, "Alignement");
+                let words: Vec<String> = PDF_ALIGNS.iter().map(|(_, l)| (*l).to_string()).collect();
+                let word = serde_json::to_value(column.align).unwrap_or_default();
+                let now = PDF_ALIGNS
+                    .iter()
+                    .find(|(w, _)| Some(*w) == word.as_str())
+                    .map_or("", |(_, l)| *l);
+                if let Some(v) = pick(ui, id.with(("align", i)), now, &words, 120.0)
+                    && let Some((w, _)) = PDF_ALIGNS.iter().find(|(_, l)| *l == v)
+                    && let Ok(align) = serde_json::from_value::<PdfAlign>(json!(w))
+                {
+                    column.align = align;
+                    changed = true;
+                }
+                if let Some(v) = number(ui, id.with(("weight", i)), "Part de la largeur", column.weight)
+                {
+                    column.weight = v;
+                    changed = true;
+                }
+            });
+        });
+    }
+    if let Some((a, b)) = swap {
+        list.swap(a, b);
+        changed = true;
+    }
+    if let Some(i) = remove {
+        list.remove(i);
+        changed = true;
+    }
+    if link(ui, "+ Ajouter une colonne").clicked() {
+        list.push(PdfColumn {
+            header: String::new(),
+            value: Expr::Path {
+                path: String::new(),
+            },
+            align: PdfAlign::Left,
+            weight: 1,
         });
         changed = true;
     }

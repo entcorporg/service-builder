@@ -37,6 +37,12 @@ pub struct Diagnostic {
     pub path: String,
 }
 
+/// Whether a text is a colour as the PDF steps take it: `#rrggbb`.
+pub fn is_hex_color(text: &str) -> bool {
+    text.strip_prefix('#')
+        .is_some_and(|hex| hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// Why a text is not a machine error code (`E_ERROR_CODE`): letters, digits and `_`, starting with a letter.
 pub fn error_code_problem(code: &str) -> Option<String> {
     let ok = code.len() <= 64
@@ -4142,6 +4148,220 @@ impl<'a> Checker<'a> {
                 scope.bind(bind.clone(), text);
                 false
             }
+            Step::PdfDocument {
+                bind,
+                margin_mm,
+                title,
+                footer,
+                ..
+            } => {
+                self.check_var_name(bind, &format!("{path}/bind"));
+                if scope.is_document(bind) {
+                    self.error(
+                        "E_PDF_DOC",
+                        format!("{path}/bind"),
+                        format!("a document named `{bind}` is already started: give this one another name"),
+                    );
+                }
+                if *margin_mm > MAX_PDF_MARGIN_MM {
+                    self.error(
+                        "E_PDF_SIZE",
+                        format!("{path}/marginMm"),
+                        format!("the margin is at most {MAX_PDF_MARGIN_MM} mm"),
+                    );
+                }
+                let text = TypeRef::scalar(FieldType::String);
+                for (name, e) in [("title", title), ("footer", footer)] {
+                    if let Some(e) = e {
+                        self.check_expr(scope, e, Some(&text), &format!("{path}/{name}"));
+                    }
+                }
+                scope.bind_document(bind.clone());
+                false
+            }
+            Step::PdfText {
+                doc,
+                text,
+                size,
+                color,
+                ..
+            } => {
+                self.pdf_doc(scope, doc, path);
+                self.pdf_text_size(*size, path);
+                // An empty colour is none (what a cleared field holds): black.
+                if let Some(c) = color
+                    && !c.trim().is_empty()
+                    && !is_hex_color(c)
+                {
+                    self.error(
+                        "E_PDF_COLOR",
+                        format!("{path}/color"),
+                        format!("`{c}` is not a colour: write it `#rrggbb` (`#1a3c6e`)"),
+                    );
+                }
+                let string = TypeRef::scalar(FieldType::String);
+                self.check_expr(scope, text, Some(&string), &format!("{path}/text"));
+                false
+            }
+            Step::PdfColumns {
+                doc,
+                left,
+                right,
+                size,
+                ..
+            } => {
+                self.pdf_doc(scope, doc, path);
+                self.pdf_text_size(*size, path);
+                let text = TypeRef::scalar(FieldType::String);
+                for (name, e) in [("left", left), ("right", right)] {
+                    self.check_expr(scope, e, Some(&text), &format!("{path}/{name}"));
+                }
+                false
+            }
+            Step::PdfTable {
+                doc,
+                rows,
+                item,
+                columns,
+                size,
+                ..
+            } => {
+                self.pdf_doc(scope, doc, path);
+                self.pdf_text_size(*size, path);
+                self.check_var_name(item, &format!("{path}/item"));
+                let at = format!("{path}/rows");
+                let mut inner = scope.clone();
+                match self.check_expr(scope, rows, None, &at) {
+                    Some(t) if t.repeated => {
+                        inner.bind(
+                            item.clone(),
+                            TypeRef {
+                                repeated: false,
+                                ..t
+                            },
+                        );
+                    }
+                    Some(t) => self.error(
+                        "E_PDF_ROWS",
+                        &at,
+                        format!("the rows of a table come from a list, found a {t}"),
+                    ),
+                    None => {
+                        if matches!(rows, Expr::Raw { .. }) {
+                            self.error(
+                                "E_PDF_ROWS",
+                                &at,
+                                "the editor cannot tell the type of Rust code: take the rows from a list variable",
+                            );
+                        }
+                    }
+                }
+                if scope.get(item).is_some() {
+                    self.error(
+                        "E_VAR_SHADOW",
+                        format!("{path}/item"),
+                        format!("`{item}` already names a variable of the flow"),
+                    );
+                }
+                if columns.is_empty() || columns.len() > MAX_PDF_COLUMNS {
+                    self.error(
+                        "E_PDF_COLUMNS",
+                        format!("{path}/columns"),
+                        format!("a table has 1 to {MAX_PDF_COLUMNS} columns"),
+                    );
+                }
+                for (i, column) in columns.iter().enumerate() {
+                    let at = format!("{path}/columns/{i}");
+                    if !(1..=100).contains(&column.weight) {
+                        self.error(
+                            "E_PDF_COLUMNS",
+                            format!("{at}/weight"),
+                            "the share of the width a column takes is between 1 and 100",
+                        );
+                    }
+                    if column.header.contains('\n') {
+                        self.error(
+                            "E_PDF_COLUMNS",
+                            format!("{at}/header"),
+                            "the title of a column is one line",
+                        );
+                    }
+                    self.pdf_value(&inner, &column.value, &format!("{at}/value"));
+                }
+                false
+            }
+            Step::PdfFields {
+                doc,
+                lines,
+                width_mm,
+                size,
+                ..
+            } => {
+                self.pdf_doc(scope, doc, path);
+                self.pdf_text_size(*size, path);
+                if !(10..=MAX_PDF_LENGTH_MM).contains(width_mm) {
+                    self.error(
+                        "E_PDF_SIZE",
+                        format!("{path}/widthMm"),
+                        format!("the block is 10 to {MAX_PDF_LENGTH_MM} mm wide"),
+                    );
+                }
+                if lines.is_empty() {
+                    self.error(
+                        "E_PDF_LINES",
+                        format!("{path}/lines"),
+                        "give at least one line: a label and its value",
+                    );
+                }
+                for (i, line) in lines.iter().enumerate() {
+                    let at = format!("{path}/lines/{i}");
+                    let label = line.field.trim();
+                    if label.is_empty() || label.contains(['=', '\n']) {
+                        self.error(
+                            "E_PDF_LINES",
+                            &at,
+                            "a label is a text of one line, without `=`",
+                        );
+                    }
+                    self.pdf_value(scope, &line.value, &format!("{at}/value"));
+                }
+                false
+            }
+            Step::PdfImage {
+                doc,
+                image,
+                width_mm,
+                ..
+            } => {
+                self.pdf_doc(scope, doc, path);
+                if !(1..=MAX_PDF_LENGTH_MM).contains(width_mm) {
+                    self.error(
+                        "E_PDF_SIZE",
+                        format!("{path}/widthMm"),
+                        format!("an image is 1 to {MAX_PDF_LENGTH_MM} mm wide"),
+                    );
+                }
+                let text = TypeRef::scalar(FieldType::String);
+                self.check_expr(scope, image, Some(&text), &format!("{path}/image"));
+                false
+            }
+            Step::PdfSeparator { doc, height_mm, .. } => {
+                self.pdf_doc(scope, doc, path);
+                if *height_mm > MAX_PDF_LENGTH_MM {
+                    self.error(
+                        "E_PDF_SIZE",
+                        format!("{path}/heightMm"),
+                        format!("a separator is at most {MAX_PDF_LENGTH_MM} mm high"),
+                    );
+                }
+                false
+            }
+            Step::PdfRender { doc, bind, .. } => {
+                self.pdf_doc(scope, doc, path);
+                self.check_var_name(bind, &format!("{path}/bind"));
+                scope.bind(bind.clone(), TypeRef::scalar(FieldType::String));
+                false
+            }
             Step::ImageSniff {
                 input,
                 allow,
@@ -6282,6 +6502,48 @@ impl<'a> Checker<'a> {
         scope.bind(weak.bind.clone(), TypeRef::scalar(FieldType::Bool));
     }
 
+    /// A PDF step names a document a `pdfDocument` step started above it, in this list of steps or around it.
+    fn pdf_doc(&mut self, scope: &Scope, doc: &str, path: &str) {
+        if !scope.is_document(doc) {
+            self.error(
+                "E_PDF_DOC",
+                format!("{path}/doc"),
+                format!(
+                    "no document named `{doc}` is started here: put a `pdfDocument` step above, with this name"
+                ),
+            );
+        }
+    }
+
+    fn pdf_text_size(&mut self, size: u32, path: &str) {
+        if !PDF_TEXT_SIZES.contains(&size) {
+            self.error(
+                "E_PDF_SIZE",
+                format!("{path}/size"),
+                format!(
+                    "a text is written in {} to {} points",
+                    PDF_TEXT_SIZES.start(),
+                    PDF_TEXT_SIZES.end()
+                ),
+            );
+        }
+    }
+
+    /// What a cell of a PDF table or the value of a line holds: a plain value, written as a text.
+    fn pdf_value(&mut self, scope: &Scope, value: &Expr, path: &str) {
+        if let Some(t) = self.check_expr(scope, value, None, path)
+            && !t.is_simple_scalar()
+        {
+            self.error(
+                "E_PDF_VALUE",
+                path,
+                format!(
+                    "a {t} cannot be written as it is: give a text or a number (`default(x, \"\")` for an optional value)"
+                ),
+            );
+        }
+    }
+
     fn check_var_name(&mut self, name: &str, path: &str) {
         if !is_snake_ident(name) {
             self.error(
@@ -6974,6 +7236,250 @@ mod tests {
             .filter(|d| d.severity == Severity::Error)
             .map(|d| d.code)
             .collect()
+    }
+
+    /// The invoice route of the sample, changed by `change`: the codes of the errors it then has.
+    fn pdf_errors(change: impl FnOnce(&mut Vec<Step>)) -> Vec<String> {
+        let mut p = sample::orders();
+        sample::add_invoice_pdf(&mut p);
+        let route = p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "invoice_pdf")
+            .unwrap();
+        change(&mut route.steps);
+        errors(&p)
+    }
+
+    #[test]
+    fn a_pdf_document_is_started_before_it_is_filled_and_rendered() {
+        assert_eq!(pdf_errors(|_| {}), Vec::<String>::new());
+        // Without the step that starts it, every block names a document that is not there.
+        let missing = pdf_errors(|steps| {
+            steps.remove(0);
+        });
+        assert!(
+            !missing.is_empty() && missing.iter().all(|c| c == "E_PDF_DOC"),
+            "{missing:?}"
+        );
+        // A typo in the name of the document, on one block.
+        let typo = pdf_errors(|steps| {
+            if let Step::PdfRender { doc, .. } = &mut steps[12] {
+                *doc = "docu".into()
+            }
+        });
+        assert_eq!(typo, ["E_PDF_DOC"]);
+        // Two documents can live side by side, under two names; the same name twice is refused.
+        let twice = pdf_errors(|steps| {
+            let again = steps[0].clone();
+            steps.insert(1, again);
+        });
+        assert_eq!(twice, ["E_PDF_DOC"]);
+        let two = pdf_errors(|steps| {
+            let mut other = steps[0].clone();
+            if let Step::PdfDocument { bind, .. } = &mut other {
+                *bind = "credit_note".into()
+            }
+            steps.insert(1, other);
+            steps.insert(
+                2,
+                Step::PdfSeparator {
+                    id: "x".into(),
+                    doc: "credit_note".into(),
+                    kind: PdfSeparatorKind::PageBreak,
+                    height_mm: 0,
+                },
+            );
+        });
+        assert_eq!(two, Vec::<String>::new());
+        // A document started in a branch does not exist after it.
+        let scoped = pdf_errors(|steps| {
+            let start = steps.remove(0);
+            if let Step::Branch { then, .. } = &mut steps[0] {
+                then.insert(0, start)
+            }
+        });
+        assert!(
+            scoped.iter().all(|c| c == "E_PDF_DOC") && scoped.len() > 5,
+            "{scoped:?}"
+        );
+        // A document is not a value: no expression reads it, and it hides no variable.
+        let read = pdf_errors(|steps| {
+            if let Step::PdfText { text, .. } = &mut steps[2] {
+                *text = Expr::Path { path: "doc".into() }
+            }
+        });
+        assert_eq!(read, ["E_UNKNOWN_PATH"]);
+        // The file is a text for the steps after `pdfRender`.
+        let p = {
+            let mut p = sample::orders();
+            sample::add_invoice_pdf(&mut p);
+            p
+        };
+        assert!(p.services[0].uses_pdf() && !sample::orders().services[0].uses_pdf());
+    }
+
+    #[test]
+    fn the_blocks_of_a_pdf_document_are_checked() {
+        let step = |steps: &mut Vec<Step>, id: &str| -> usize {
+            steps.iter().position(|s| s.id() == id).unwrap()
+        };
+        type Change<'a> = &'a dyn Fn(&mut Vec<Step>);
+        let cases: [(&str, Change); 16] = [
+            ("E_PDF_SIZE", &|s| {
+                if let Step::PdfDocument { margin_mm, .. } = &mut s[0] {
+                    *margin_mm = 41
+                }
+            }),
+            ("E_TYPE_MISMATCH", &|s| {
+                if let Step::PdfDocument { footer, .. } = &mut s[0] {
+                    *footer = Some(Expr::Path {
+                        path: "input.total_cents".into(),
+                    })
+                }
+            }),
+            ("E_PDF_SIZE", &|s| {
+                let i = step(s, "pd5");
+                if let Step::PdfText { size, .. } = &mut s[i] {
+                    *size = 3
+                }
+            }),
+            ("E_PDF_COLOR", &|s| {
+                let i = step(s, "pd5");
+                if let Step::PdfText { color, .. } = &mut s[i] {
+                    *color = Some("blue".into())
+                }
+            }),
+            ("E_TYPE_MISMATCH", &|s| {
+                let i = step(s, "pd5");
+                if let Step::PdfText { text, .. } = &mut s[i] {
+                    *text = Expr::Path {
+                        path: "input.lines".into(),
+                    }
+                }
+            }),
+            ("E_UNKNOWN_PATH", &|s| {
+                let i = step(s, "pd8");
+                if let Step::PdfColumns { right, .. } = &mut s[i] {
+                    *right = Expr::Path {
+                        path: "input.nobody".into(),
+                    }
+                }
+            }),
+            ("E_PDF_ROWS", &|s| {
+                let i = step(s, "pd10");
+                if let Step::PdfTable { rows, columns, .. } = &mut s[i] {
+                    *rows = Expr::Path {
+                        path: "input.number".into(),
+                    };
+                    columns.clear();
+                    columns.push(PdfColumn {
+                        header: "N°".into(),
+                        value: Expr::Path {
+                            path: "input.number".into(),
+                        },
+                        align: PdfAlign::Left,
+                        weight: 1,
+                    });
+                }
+            }),
+            ("E_PDF_COLUMNS", &|s| {
+                let i = step(s, "pd10");
+                if let Step::PdfTable { columns, .. } = &mut s[i] {
+                    columns.clear()
+                }
+            }),
+            ("E_PDF_COLUMNS", &|s| {
+                let i = step(s, "pd10");
+                if let Step::PdfTable { columns, .. } = &mut s[i] {
+                    columns[0].weight = 0
+                }
+            }),
+            ("E_PDF_COLUMNS", &|s| {
+                let i = step(s, "pd10");
+                if let Step::PdfTable { columns, .. } = &mut s[i] {
+                    let one = columns[0].clone();
+                    columns.extend(std::iter::repeat_n(one, MAX_PDF_COLUMNS))
+                }
+            }),
+            // A cell holds a plain value: not the row itself, nor a list.
+            ("E_PDF_VALUE", &|s| {
+                let i = step(s, "pd10");
+                if let Step::PdfTable { columns, .. } = &mut s[i] {
+                    columns[0].value = Expr::Path {
+                        path: "line".into(),
+                    }
+                }
+            }),
+            // The element of a row is only known to the columns of its table.
+            ("E_UNKNOWN_PATH", &|s| {
+                let i = step(s, "pd12");
+                if let Step::PdfFields { lines, .. } = &mut s[i] {
+                    lines[0].value = Expr::Path {
+                        path: "line.label".into(),
+                    }
+                }
+            }),
+            ("E_PDF_LINES", &|s| {
+                let i = step(s, "pd12");
+                if let Step::PdfFields { lines, .. } = &mut s[i] {
+                    lines.clear()
+                }
+            }),
+            ("E_PDF_LINES", &|s| {
+                let i = step(s, "pd12");
+                if let Step::PdfFields { lines, .. } = &mut s[i] {
+                    lines[0].field = "a = b".into()
+                }
+            }),
+            ("E_PDF_SIZE", &|s| {
+                let i = step(s, "pd12");
+                if let Step::PdfFields { width_mm, .. } = &mut s[i] {
+                    *width_mm = 5
+                }
+            }),
+            ("E_PDF_SIZE", &|s| {
+                let i = step(s, "pd13");
+                if let Step::PdfSeparator { height_mm, .. } = &mut s[i] {
+                    *height_mm = 400
+                }
+            }),
+        ];
+        for (n, (code, change)) in cases.iter().enumerate() {
+            assert_eq!(pdf_errors(|s| change(s)), [*code], "case {n}");
+        }
+        // The element of a row cannot take the name of a variable of the flow.
+        let shadow = pdf_errors(|s| {
+            s.insert(
+                0,
+                Step::Let {
+                    id: "l".into(),
+                    name: "line".into(),
+                    value_type: FieldType::String,
+                    optional: false,
+                    repeated: false,
+                    mutable: false,
+                    value: Expr::Literal { value: "x".into() },
+                },
+            );
+        });
+        assert_eq!(shadow, ["E_VAR_SHADOW"]);
+        // The image of the branch: a width, and a text in base64.
+        let image = pdf_errors(|s| {
+            if let Step::Branch { then, .. } = &mut s[1]
+                && let Step::PdfImage {
+                    width_mm, image, ..
+                } = &mut then[0]
+            {
+                *width_mm = 0;
+                *image = Expr::Path {
+                    path: "input.total_cents".into(),
+                };
+            }
+        });
+        assert_eq!(image, ["E_PDF_SIZE", "E_TYPE_MISMATCH"]);
+        assert!(is_hex_color("#1a3C6e") && !is_hex_color("1a3c6e") && !is_hex_color("#1a3c6"));
+        assert!(!is_hex_color("#1a3c6g") && !is_hex_color("#ééé"));
     }
 
     #[test]

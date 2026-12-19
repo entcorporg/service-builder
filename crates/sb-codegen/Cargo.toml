@@ -12,4 +12,9 @@ thiserror.workspace = true
 syn = { version = "3", features = ["full"] }
 # Only to check the syntax of the mails; the generated service renders them with all the built-ins.
 tera = { version = "1", default-features = false }
+# What the PDF module of the generated runtime needs: it is compiled here too, for the preview of the editor.
+anyhow = "1"
+base64 = "0.22"
+flate2 = "1"
+png = "0.18"
 

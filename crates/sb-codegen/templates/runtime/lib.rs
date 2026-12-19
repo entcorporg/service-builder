@@ -26,6 +26,8 @@ pub mod live;
 pub mod outbox;
 #[cfg(feature = "password-strength")]
 pub mod password;
+#[cfg(feature = "pdf")]
+pub mod pdf;
 pub mod rate_limit;
 pub mod refresh;
 pub mod sequence;

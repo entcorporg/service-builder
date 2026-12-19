@@ -22,6 +22,7 @@ const RUNTIME_TOTP: &str = include_str!("../templates/runtime/totp.rs");
 const RUNTIME_LIVE: &str = include_str!("../templates/runtime/live.rs");
 const RUNTIME_HTTP_CLIENT: &str = include_str!("../templates/runtime/http_client.rs");
 const RUNTIME_S3: &str = include_str!("../templates/runtime/s3.rs");
+const RUNTIME_PDF: &str = include_str!("../templates/runtime/pdf.rs");
 const RUNTIME_WEBAUTHN: &str = include_str!("../templates/runtime/webauthn.rs");
 const RUNTIME_WEBHOOK: &str = include_str!("../templates/runtime/webhook.rs");
 const RUNTIME_CHALLENGE: &str = include_str!("../templates/runtime/challenge.rs");
@@ -71,6 +72,7 @@ pub fn files(project: &Project) -> Vec<GeneratedFile> {
         GeneratedFile::new("runtime/src/rate_limit.rs", RUNTIME_RATE_LIMIT),
         GeneratedFile::new("runtime/src/live.rs", RUNTIME_LIVE),
         GeneratedFile::new("runtime/src/s3.rs", RUNTIME_S3),
+        GeneratedFile::new("runtime/src/pdf.rs", RUNTIME_PDF),
         GeneratedFile::new("runtime/src/http_client.rs", RUNTIME_HTTP_CLIENT),
         GeneratedFile::new("runtime/src/totp.rs", RUNTIME_TOTP),
         GeneratedFile::new("runtime/src/usage.rs", RUNTIME_USAGE),
@@ -303,6 +305,8 @@ sqids = "0.4"
 jiff = {{ version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }}
 aws-config = "1"
 aws-sdk-s3 = "1"
+png = "0.18"
+flate2 = "1"
 async-trait = "0.1"
 chrono = "0.4"
 dotenvy = "0.15"

@@ -3500,6 +3500,7 @@ dependencies = [
 name = "sb-app"
 version = "3.15.7"
 dependencies = [
+ "base64 0.22.1",
  "hmac",
  "sb-codegen",
  "sb-model",
@@ -3513,6 +3514,10 @@ dependencies = [
 name = "sb-codegen"
 version = "3.15.7"
 dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "flate2",
+ "png 0.18.1",
  "sb-model",
  "serde",
  "serde_json",

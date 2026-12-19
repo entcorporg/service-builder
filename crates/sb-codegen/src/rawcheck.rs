@@ -325,6 +325,30 @@ fn steps(base: &str, list: &[Step], out: &mut Vec<Diagnostic>) {
                 app_url_expr(app_url, &path, out);
             }
             Step::ImageSniff { input, .. } => expr(input, &format!("{path}/input"), out),
+            Step::PdfDocument { title, footer, .. } => {
+                for (value, name) in [(title, "title"), (footer, "footer")] {
+                    if let Some(value) = value {
+                        expr(value, &format!("{path}/{name}"), out);
+                    }
+                }
+            }
+            Step::PdfText { text, .. } => expr(text, &format!("{path}/text"), out),
+            Step::PdfColumns { left, right, .. } => {
+                expr(left, &format!("{path}/left"), out);
+                expr(right, &format!("{path}/right"), out);
+            }
+            Step::PdfTable { rows, columns, .. } => {
+                expr(rows, &format!("{path}/rows"), out);
+                for (i, column) in columns.iter().enumerate() {
+                    expr(&column.value, &format!("{path}/columns/{i}/value"), out);
+                }
+            }
+            Step::PdfFields { lines, .. } => {
+                for (i, line) in lines.iter().enumerate() {
+                    expr(&line.value, &format!("{path}/lines/{i}/value"), out);
+                }
+            }
+            Step::PdfImage { image, .. } => expr(image, &format!("{path}/image"), out),
             Step::ObjectPut {
                 key,
                 body,
@@ -372,7 +396,7 @@ fn steps(base: &str, list: &[Step], out: &mut Vec<Diagnostic>) {
                 expr(stored, &format!("{path}/stored"), out);
                 weak_exprs(weakness, &path, out);
             }
-            Step::RandomToken { .. } => {}
+            Step::RandomToken { .. } | Step::PdfSeparator { .. } | Step::PdfRender { .. } => {}
             Step::HttpCall {
                 query,
                 headers,

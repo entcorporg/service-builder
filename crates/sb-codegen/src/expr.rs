@@ -492,6 +492,25 @@ fn call_code(
                 arg(1, &int)?
             )
         }
+        FormatNumber => {
+            let from = typed(project, scope, &args[0])?;
+            let value = arg(0, &from)?;
+            format!(
+                "eda_runtime::logic::format_number({}, {}, {})",
+                if from.ty == FieldType::Double {
+                    value
+                } else {
+                    format!("{} as f64", grouped(&value))
+                },
+                arg(1, &TypeRef::scalar(FieldType::Int64))?,
+                by_ref(&arg(2, &text)?)
+            )
+        }
+        FormatCents => format!(
+            "eda_runtime::logic::format_cents({}, {})",
+            arg(0, &TypeRef::scalar(FieldType::Int64))?,
+            by_ref(&arg(1, &text)?)
+        ),
     })
 }
 

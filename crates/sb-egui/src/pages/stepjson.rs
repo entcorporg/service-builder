@@ -81,6 +81,9 @@ pub fn has_editor(kind: &str, key: &str, spec_kind: &Kind, table: bool) -> bool 
         ("refreshRotate", "onReplay") => true,
         ("passwordStrength", "inputs") => true,
         ("verifyJwt", "otherIssuer") => true,
+        ("pdfTable", "columns") => true,
+        ("pdfDocument", "format") | ("pdfSeparator", "kind") => true,
+        (k, "align" | "rightAlign") if k.starts_with("pdf") => true,
         _ => matches!(spec_kind, Kind::Assignments),
     }
 }
@@ -147,6 +150,10 @@ pub fn structured(
             super::stepshape::values(app, ui, id, text, vars, "+ Ajouter un texte")
         }
         ("verifyJwt", "otherIssuer") => super::stepshape::other_issuer(ui, id, text),
+        ("pdfTable", "columns") => super::stepshape::pdf_columns(app, ui, id, &v, text, vars),
+        ("pdfDocument", "format") => labelled(ui, id, text, &PDF_FORMATS),
+        ("pdfSeparator", "kind") => labelled(ui, id, text, &PDF_SEPARATORS),
+        (k, "align" | "rightAlign") if k.starts_with("pdf") => labelled(ui, id, text, &PDF_ALIGNS),
         ("sql", "values") => column_values(app, ui, id, &table?, text, vars),
         ("verifyJwt", "source") => jwks_source(ui, id, text),
         ("verifyJwt", "schema") => schema_pick(app, ui, id, text, false),
@@ -166,6 +173,7 @@ pub fn structured(
                 "headers" => "un en-tête",
                 "query" => "un paramètre",
                 "body" => "un champ du corps",
+                "lines" => "une ligne",
                 _ => "un champ",
             };
             pairs(app, ui, id, noun, text, vars)
@@ -356,6 +364,25 @@ fn schema_pick(
 }
 
 // ---- outbound HTTP calls ----
+
+/// Where a block of a PDF document sits (the word of the model, then what the person reads).
+pub(super) const PDF_ALIGNS: [(&str, &str); 3] = [
+    ("left", "à gauche"),
+    ("center", "au centre"),
+    ("right", "à droite"),
+];
+
+const PDF_FORMATS: [(&str, &str); 3] = [
+    ("a4", "A4 (210 × 297 mm)"),
+    ("a5", "A5 (148 × 210 mm)"),
+    ("letter", "Letter (8,5 × 11 pouces)"),
+];
+
+const PDF_SEPARATORS: [(&str, &str); 3] = [
+    ("space", "un espace"),
+    ("line", "un trait sur la largeur de la page"),
+    ("pageBreak", "un saut de page"),
+];
 
 /// How the secret of a call is sent (the word of the model, then what the person reads).
 const HTTP_AUTH: [(&str, &str); 4] = [

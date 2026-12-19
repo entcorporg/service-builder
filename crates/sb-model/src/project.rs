@@ -277,6 +277,101 @@ impl ImageKind {
     }
 }
 
+/// The size of the pages of a PDF document.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum PdfFormat {
+    // 210 x 297 mm. (Plain comments: a doc comment on a variant would turn the schema of the enum into a `oneOf` the
+    // forms cannot read.)
+    #[default]
+    A4,
+    // 148 x 210 mm.
+    A5,
+    // 8.5 x 11 in.
+    Letter,
+}
+
+/// Where a text, a cell or an image sits in the width it is given.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum PdfAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// What a `pdfSeparator` step puts between two blocks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum PdfSeparatorKind {
+    // A blank space of the height given.
+    #[default]
+    Space,
+    // A line over the width of the page, in the middle of a space of the height given.
+    Line,
+    // What follows starts at the top of a new page.
+    PageBreak,
+}
+
+/// A column of a `pdfTable` step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfColumn {
+    /// The title of the column, written in bold at the top of the table and of every page it reaches.
+    pub header: String,
+    /// What the cell of a row holds: a plain value (a text, a number, a boolean, a uuid) read from the element of the
+    /// row (`line.label`) or computed from it (`formatCents(line.total_cents, "fr")`).
+    pub value: Expr,
+    #[serde(default)]
+    pub align: PdfAlign,
+    /// The share of the width the column takes, against the sum of the columns: `3` next to `1` and `1` is three
+    /// fifths of the table.
+    #[serde(default = "default_pdf_weight")]
+    pub weight: u32,
+}
+
+fn default_pdf_weight() -> u32 {
+    1
+}
+
+fn default_pdf_margin() -> u32 {
+    18
+}
+
+fn default_pdf_size() -> u32 {
+    10
+}
+
+fn default_pdf_table_size() -> u32 {
+    9
+}
+
+fn default_pdf_fields_width() -> u32 {
+    70
+}
+
+fn default_pdf_image_width() -> u32 {
+    40
+}
+
+fn default_pdf_separator_height() -> u32 {
+    5
+}
+
+fn default_pdf_fields_align() -> PdfAlign {
+    PdfAlign::Right
+}
+
+/// The margin of a PDF page is at most this, in millimetres: more leaves no room on an A5 page.
+pub const MAX_PDF_MARGIN_MM: u32 = 40;
+/// The sizes a PDF text can be written in, in points.
+pub const PDF_TEXT_SIZES: std::ops::RangeInclusive<u32> = 4..=72;
+/// The most columns a PDF table can have: more are unreadable on a page.
+pub const MAX_PDF_COLUMNS: usize = 12;
+/// The largest length of a PDF block, in millimetres: the long side of an A4 page.
+pub const MAX_PDF_LENGTH_MM: u32 = 297;
+
 /// A rule on a text field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "rule", rename_all = "camelCase")]
@@ -2254,6 +2349,149 @@ pub enum Step {
         expires_secs: u32,
         bind: String,
     },
+    /// Starts a PDF document (an invoice, a credit note, a quote, a delivery note): the PDF steps that follow add their
+    /// blocks to it from top to bottom, and `pdfRender` gives the file. The pages break by themselves. The text is set
+    /// in Helvetica and can hold the Latin alphabet of Western Europe (accents, `€`); a `\n` in a text is a line break.
+    /// The document lives in the flow where it is started: a step nested in a condition or a loop below can add to it.
+    #[serde(rename_all = "camelCase")]
+    PdfDocument {
+        id: String,
+        /// The name of the document: the other PDF steps give it in `doc`.
+        bind: String,
+        #[serde(default)]
+        format: PdfFormat,
+        /// The long side across.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        landscape: bool,
+        /// The margin on the four sides, in millimetres.
+        #[serde(default = "default_pdf_margin")]
+        margin_mm: u32,
+        /// What the reader shows as the name of the document (`Facture F-2026-0042`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<Expr>,
+        /// A text written at the foot of every page, centred, in small grey letters: the legal mentions of the seller.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        footer: Option<Expr>,
+        /// Writes the number of the page and how many there are (`1 / 3`) at the foot of every page.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        page_numbers: bool,
+    },
+    /// Adds a paragraph to a PDF document, over the width of the page: a title, an address, a sentence. It is cut into
+    /// lines between its words, and at each `\n`. An empty text adds nothing.
+    #[serde(rename_all = "camelCase")]
+    PdfText {
+        id: String,
+        /// The document, as `pdfDocument` named it.
+        doc: String,
+        text: Expr,
+        /// The size of the letters, in points.
+        #[serde(default = "default_pdf_size")]
+        size: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bold: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        italic: bool,
+        #[serde(default)]
+        align: PdfAlign,
+        /// `#rrggbb`; absent: black.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+    },
+    /// Adds two texts side by side to a PDF document, each in its half of the page: the seller and the buyer of an
+    /// invoice, the references and the address. Each is cut into lines in its own half.
+    #[serde(rename_all = "camelCase")]
+    PdfColumns {
+        id: String,
+        /// The document, as `pdfDocument` named it.
+        doc: String,
+        left: Expr,
+        right: Expr,
+        /// Where the text of the right half sits: against the middle of the page (`left`) or against the right margin.
+        #[serde(default)]
+        right_align: PdfAlign,
+        /// The size of the letters, in points.
+        #[serde(default = "default_pdf_size")]
+        size: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bold: bool,
+    },
+    /// Adds a table to a PDF document: one row per element of a list (the lines of an invoice, read by a `sql` step
+    /// or received in the request). `item` names the element in the values of the `columns`. The header is written
+    /// again at the top of every page the table reaches, and a row is never cut between two pages.
+    #[serde(rename_all = "camelCase")]
+    PdfTable {
+        id: String,
+        /// The document, as `pdfDocument` named it.
+        doc: String,
+        /// The list the rows come from.
+        rows: Expr,
+        /// The name of one element of the list, in the values of the columns.
+        item: String,
+        #[serde(default)]
+        columns: Vec<PdfColumn>,
+        /// The size of the letters, in points.
+        #[serde(default = "default_pdf_table_size")]
+        size: u32,
+    },
+    /// Adds lines of a label and its value to a PDF document, in a block on one side of the page: the totals of an
+    /// invoice (`Total HT`, `TVA 20 %`, `Total TTC`), the references of a quote. The label is on the left of the block,
+    /// the value against its right edge.
+    #[serde(rename_all = "camelCase")]
+    PdfFields {
+        id: String,
+        /// The document, as `pdfDocument` named it.
+        doc: String,
+        /// `label = value`, one per line; a value is a plain value (a text, a number).
+        lines: Vec<Assignment>,
+        /// The side of the page the block is on.
+        #[serde(default = "default_pdf_fields_align")]
+        align: PdfAlign,
+        /// The width of the block, in millimetres.
+        #[serde(default = "default_pdf_fields_width")]
+        width_mm: u32,
+        /// The last line in bold, under a rule: the amount to pay.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bold_last: bool,
+        /// The size of the letters, in points.
+        #[serde(default = "default_pdf_size")]
+        size: u32,
+    },
+    /// Adds an image to a PDF document: a logo, a signature. `image` is a PNG or a JPEG in base64 (what `objectGet`
+    /// reads, what a client sends); the transparency of a PNG is kept. It is `width_mm` wide and as high as its
+    /// proportions make it. An image that cannot be read fails the flow.
+    #[serde(rename_all = "camelCase")]
+    PdfImage {
+        id: String,
+        /// The document, as `pdfDocument` named it.
+        doc: String,
+        image: Expr,
+        /// The width of the image on the page, in millimetres.
+        #[serde(default = "default_pdf_image_width")]
+        width_mm: u32,
+        #[serde(default)]
+        align: PdfAlign,
+    },
+    /// Separates two blocks of a PDF document: a blank space, a line over the width of the page, or a page break.
+    #[serde(rename_all = "camelCase")]
+    PdfSeparator {
+        id: String,
+        /// The document, as `pdfDocument` named it.
+        doc: String,
+        #[serde(default)]
+        kind: PdfSeparatorKind,
+        /// The height of the space, or of the space the line is in the middle of, in millimetres. A page break has none.
+        #[serde(default = "default_pdf_separator_height")]
+        height_mm: u32,
+    },
+    /// Gives the PDF file of a document as it is now: `bind` receives it in base64 (a text), the form `objectPut` stores
+    /// (with the type `application/pdf`) and a response carries. The document can still be added to and rendered again.
+    #[serde(rename_all = "camelCase")]
+    PdfRender {
+        id: String,
+        /// The document, as `pdfDocument` named it.
+        doc: String,
+        bind: String,
+    },
     /// Authenticates a webhook by its signature, before the body is read as JSON: an HMAC-SHA256 of
     /// `"{timestamp}.{raw body}"`, sent in `header` as `t=<unix seconds>,v1=<hex>` (Stripe's scheme). A
     /// wrong, missing or stale signature (past `tolerance_secs`, which stops a replay) is a 401. It has
@@ -3012,6 +3250,21 @@ impl Step {
         }
     }
 
+    /// The PDF document a step starts (`pdfDocument`) or works on, for the PDF steps.
+    pub fn pdf_doc(&self) -> Option<&str> {
+        match self {
+            Step::PdfDocument { bind: doc, .. }
+            | Step::PdfText { doc, .. }
+            | Step::PdfColumns { doc, .. }
+            | Step::PdfTable { doc, .. }
+            | Step::PdfFields { doc, .. }
+            | Step::PdfImage { doc, .. }
+            | Step::PdfSeparator { doc, .. }
+            | Step::PdfRender { doc, .. } => Some(doc),
+            _ => None,
+        }
+    }
+
     pub fn id(&self) -> &str {
         match self {
             Step::Log { id, .. }
@@ -3072,6 +3325,14 @@ impl Step {
             | Step::CacheUpdate { id, .. }
             | Step::CacheDelete { id, .. }
             | Step::Sha256 { id, .. }
+            | Step::PdfDocument { id, .. }
+            | Step::PdfText { id, .. }
+            | Step::PdfColumns { id, .. }
+            | Step::PdfTable { id, .. }
+            | Step::PdfFields { id, .. }
+            | Step::PdfImage { id, .. }
+            | Step::PdfSeparator { id, .. }
+            | Step::PdfRender { id, .. }
             | Step::ForEach { id, .. }
             | Step::Include { id, .. }
             | Step::Code { id, .. } => id,
@@ -3404,6 +3665,13 @@ pub enum Func {
     /// `pageCount(total, size)`: how many pages of `size` rows `total` rows make (int64, rounded up; 0 when `size` is
     /// not positive).
     PageCount,
+    /// `formatNumber(number, decimals, language)`: a number as a person reads it, with `decimals` digits after the
+    /// separator (0 to 6, rounded) and its thousands grouped the way the language does: `formatNumber(1234.5, 2, "fr")`
+    /// is `1 234,50` (a no-break space, so the number is never cut), `"en"` gives `1,234.50`, `"de"` `1.234,50`.
+    FormatNumber,
+    /// `formatCents(cents, language)`: an amount kept as a whole number of cents (int64, the exact way to keep money),
+    /// written with two decimals: `formatCents(123450, "fr")` is `1 234,50`. Nothing is rounded.
+    FormatCents,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -3811,6 +4079,15 @@ impl Service {
         let mut used = false;
         for step in self.handler_steps() {
             step.walk(&mut |s| used |= matches!(s, Step::NextNumber { .. }));
+        }
+        used
+    }
+
+    /// Whether a step of the service builds a PDF document: the runtime then brings the PDF module in (`pdf`).
+    pub fn uses_pdf(&self) -> bool {
+        let mut used = false;
+        for step in self.handler_steps() {
+            step.walk(&mut |s| used |= s.pdf_doc().is_some());
         }
         used
     }

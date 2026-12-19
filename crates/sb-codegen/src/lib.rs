@@ -23,6 +23,10 @@ mod realtime;
 #[allow(dead_code)]
 #[path = "../templates/runtime/csv.rs"]
 mod runtime_csv;
+/// The PDF module of the generated runtime, compiled here too: its own tests run with the generator's, and the editor
+/// lays out the preview of a document with the very code the service will run.
+#[path = "../templates/runtime/pdf.rs"]
+pub mod runtime_pdf;
 mod service;
 mod workspace;
 mod writer;
@@ -385,6 +389,7 @@ mod tests {
                 "runtime/src/logic.rs",
                 "runtime/src/outbox.rs",
                 "runtime/src/password.rs",
+                "runtime/src/pdf.rs",
                 "runtime/src/rate_limit.rs",
                 "runtime/src/refresh.rs",
                 "runtime/src/resilience.rs",
@@ -2798,6 +2803,130 @@ mod tests {
         assert!(!file(&plain, "services/orders/src/app/config.rs").contains("s3::"));
         assert!(
             file(&files, "runtime/src/lib.rs").contains("#[cfg(feature = \"s3\")]\npub mod s3;")
+        );
+    }
+
+    #[test]
+    fn a_pdf_document_is_built_block_after_block_and_its_module_only_where_it_is_used() {
+        let mut p = sample::orders();
+        sample::add_invoice_pdf(&mut p);
+        assert_eq!(
+            sb_model::validate(&p),
+            vec![],
+            "{:?}",
+            sb_model::validate(&p)
+        );
+        let files = generate(&p).unwrap();
+        let api = file(&files, "services/orders/src/flows/api.rs");
+        let flat = api.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            // The document: a name no variable can have, its title read from the request.
+            "#[allow(unused_mut)] let mut __pdf_doc = eda_runtime::pdf::Document::new(eda_runtime::pdf::Format::A4, false, 18, &format!(\"Facture {}\", input.number),",
+            // A block in a branch adds to the document started above it.
+            "if !input.logo.is_empty() { // add an image to the PDF document doc __pdf_doc.image(&input.logo, 35, eda_runtime::pdf::Align::Left)?; // separate two blocks of the PDF document doc __pdf_doc.space(4)?; }",
+            "eda_runtime::pdf::Style { size: 20.0, bold: true, italic: false, align: eda_runtime::pdf::Align::Right, color: Some(\"#1a3c6e\") })?;",
+            "__pdf_doc.text(&format!(\"N° {} du {}\", input.number, input.issued_on), eda_runtime::pdf::Style { size: 10.0, bold: false, italic: false, align: eda_runtime::pdf::Align::Right, color: None })?;",
+            "__pdf_doc.columns(&input.seller, &input.buyer, eda_runtime::pdf::Align::Left, 10.0, false)?;",
+            // The table: the list is read, not copied; a text as it is, a number through its text, an amount formatted.
+            "let mut __pdf_rows: Vec<Vec<String>> = Vec::new(); for line in input.lines.iter() { __pdf_rows.push(vec![line.label.clone(), line.quantity.to_string(), [eda_runtime::logic::format_cents(line.unit_cents, &\"fr\".to_string()), \"\\u{a0}€\".to_string()].concat(),",
+            "__pdf_doc.table(&[eda_runtime::pdf::Column { header: \"Désignation\", weight: 5, align: eda_runtime::pdf::Align::Left }, eda_runtime::pdf::Column { header: \"Qté\", weight: 1, align: eda_runtime::pdf::Align::Right },",
+            "&__pdf_rows, 9.0)?;",
+            "__pdf_doc.fields(&[(\"Total HT\", [eda_runtime::logic::format_cents(input.total_excl_cents,",
+            "eda_runtime::pdf::Align::Right, 70, true, 10.0)?;",
+            "__pdf_doc.rule(8)?;",
+            "let pdf: String = __pdf_doc.render()?;",
+            "pdf: pdf.clone(),",
+        ] {
+            assert!(flat.contains(expected), "missing `{expected}` in\n{flat}");
+        }
+        // Building a document needs no transaction.
+        let route = file(
+            &files,
+            "services/orders/src/flows/api/invoices/invoice_pdf.rs",
+        );
+        assert!(
+            !route.contains("db.begin") && !route.contains("commit"),
+            "{route}"
+        );
+        assert!(file(&files, "services/orders/Cargo.toml").contains("\"pdf\""));
+        let runtime = file(&files, "runtime/Cargo.toml");
+        assert!(runtime.contains("pdf = [\"dep:png\", \"dep:flate2\"]"));
+        assert!(file(&files, "Cargo.toml").contains("png = \"0.18\"\nflate2 = \"1\"\n"));
+        assert!(
+            file(&files, "runtime/src/lib.rs").contains("#[cfg(feature = \"pdf\")]\npub mod pdf;")
+        );
+        assert!(file(&files, "runtime/src/pdf.rs").contains("pub fn render(&self)"));
+        // A service without a PDF step does not build the module.
+        let plain = generate(&sample::orders()).unwrap();
+        assert!(!file(&plain, "services/orders/Cargo.toml").contains("pdf"));
+    }
+
+    #[test]
+    fn a_page_break_a_number_and_raw_rust_in_a_pdf_document() {
+        use sb_model::{Expr, Func, PdfAlign, PdfColumn, PdfSeparatorKind, Step};
+        let mut p = sample::orders();
+        sample::add_invoice_pdf(&mut p);
+        let route = p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "invoice_pdf")
+            .unwrap();
+        let at = route.steps.iter().position(|s| s.id() == "pd10").unwrap();
+        let Step::PdfTable { columns, .. } = &mut route.steps[at] else {
+            panic!("sample layout changed")
+        };
+        columns.push(PdfColumn {
+            header: "Moyenne".into(),
+            value: Expr::Call {
+                func: Func::FormatNumber,
+                args: vec![
+                    Expr::Path {
+                        path: "line.quantity".into(),
+                    },
+                    Expr::Literal { value: 1.into() },
+                    Expr::Literal { value: "en".into() },
+                ],
+            },
+            align: PdfAlign::Center,
+            weight: 1,
+        });
+        columns.push(PdfColumn {
+            header: "Brut".into(),
+            value: Expr::Raw {
+                code: "line.quantity * 2".into(),
+            },
+            align: PdfAlign::Left,
+            weight: 1,
+        });
+        route.steps.insert(
+            at,
+            Step::PdfSeparator {
+                id: "pb".into(),
+                doc: "doc".into(),
+                kind: PdfSeparatorKind::PageBreak,
+                height_mm: 0,
+            },
+        );
+        assert_eq!(
+            sb_model::validate(&p),
+            vec![],
+            "{:?}",
+            sb_model::validate(&p)
+        );
+        let files = generate(&p).unwrap();
+        let api = file(&files, "services/orders/src/flows/api.rs");
+        let flat = api.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("__pdf_doc.page_break()?;"), "{flat}");
+        assert!(
+            flat.contains(
+                "eda_runtime::logic::format_number(line.quantity as f64, 1, &\"en\".to_string())"
+            ),
+            "{flat}"
+        );
+        assert!(flat.contains("(line.quantity * 2).to_string()"), "{flat}");
+        assert!(
+            flat.contains("align: eda_runtime::pdf::Align::Center }"),
+            "{flat}"
         );
     }
 

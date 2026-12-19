@@ -1122,6 +1122,7 @@ pub fn showcase() -> Project {
     add_schema_changes(&mut p);
     add_receipts(&mut p);
     add_http_calls(&mut p);
+    add_invoice_pdf(&mut p);
     // The JSON of the API goes out compressed to the clients that accept it.
     p.services[0].compression = true;
     add_fragments(&mut p);
@@ -4825,6 +4826,207 @@ pub fn add_receipts(p: &mut Project) {
                 },
             ],
         }],
+    });
+}
+
+/// Adds to the first service a route that builds the PDF of an invoice from what it is sent, block after block: the logo
+/// when there is one, the title, the seller and the buyer side by side, the table of the lines (its header repeated on
+/// every page), the totals with the amount to pay in bold, the legal mentions at the foot of every page. The amounts are
+/// whole cents, written `1 234,50 €`. The file is answered in base64; `objectPut` would store it the same way.
+pub fn add_invoice_pdf(p: &mut Project) {
+    let string = || FieldType::String;
+    let cents = || FieldType::Int64;
+    p.messages.push(api(
+        "InvoicePdfLine",
+        vec![
+            field("label", string()),
+            field("quantity", FieldType::Int32),
+            field("unit_cents", cents()),
+            field("total_cents", cents()),
+        ],
+    ));
+    let mut lines = msg_field("lines", "InvoicePdfLine");
+    lines.repeated = true;
+    // A PNG or a JPEG in base64; left out, the invoice has no logo.
+    let mut logo = field("logo", string());
+    logo.lenient = true;
+    p.messages.push(api(
+        "InvoicePdfBody",
+        vec![
+            field("number", string()),
+            field("issued_on", string()),
+            field("seller", string()),
+            field("buyer", string()),
+            lines,
+            field("total_excl_cents", cents()),
+            field("vat_cents", cents()),
+            field("total_cents", cents()),
+            logo,
+        ],
+    ));
+    p.messages.push(api(
+        "InvoicePdfFile",
+        vec![
+            field("file_name", string()),
+            field("content_type", string()),
+            field("pdf", string()),
+        ],
+    ));
+    // `1 234,50 €`: the amount and its currency held together by a no-break space.
+    let euros = |cents: &str| {
+        call(
+            Func::Concat,
+            vec![
+                call(Func::FormatCents, vec![path(cents), lit("fr")]),
+                lit("\u{a0}€"),
+            ],
+        )
+    };
+    let space = |id: &str, height_mm: u32| Step::PdfSeparator {
+        id: id.into(),
+        doc: "doc".into(),
+        kind: PdfSeparatorKind::Space,
+        height_mm,
+    };
+    let column = |header: &str, value: Expr, align: PdfAlign, weight: u32| PdfColumn {
+        header: header.into(),
+        value,
+        align,
+        weight,
+    };
+    p.services[0].routes.push(Route {
+        response_format: Default::default(),
+        body_format: Default::default(),
+        csv_mode: Default::default(),
+        name: "invoice_pdf".into(),
+        method: HttpMethod::Post,
+        path: "/invoices/pdf".into(),
+        request: "InvoicePdfBody".into(),
+        response: "InvoicePdfFile".into(),
+        status: 200,
+        steps: vec![
+            Step::PdfDocument {
+                id: "pd1".into(),
+                bind: "doc".into(),
+                format: PdfFormat::A4,
+                landscape: false,
+                margin_mm: 18,
+                title: Some(template("Facture {input.number}")),
+                footer: Some(lit(
+                    "Exemple SAS au capital de 10 000 € · SIRET 123 456 789 00012 · TVA FR12 123456789\nPénalités de retard : trois fois le taux d’intérêt légal. Indemnité forfaitaire de recouvrement : 40 €.",
+                )),
+                page_numbers: true,
+            },
+            Step::Branch {
+                id: "pd2".into(),
+                condition: Condition::Not {
+                    condition: Box::new(Condition::Empty {
+                        value: path("input.logo"),
+                    }),
+                },
+                then: vec![
+                    Step::PdfImage {
+                        id: "pd3".into(),
+                        doc: "doc".into(),
+                        image: path("input.logo"),
+                        width_mm: 35,
+                        align: PdfAlign::Left,
+                    },
+                    space("pd4", 4),
+                ],
+                otherwise: vec![],
+            },
+            Step::PdfText {
+                id: "pd5".into(),
+                doc: "doc".into(),
+                text: lit("FACTURE"),
+                size: 20,
+                bold: true,
+                italic: false,
+                align: PdfAlign::Right,
+                color: Some("#1a3c6e".into()),
+            },
+            Step::PdfText {
+                id: "pd6".into(),
+                doc: "doc".into(),
+                text: template("N° {input.number} du {input.issued_on}"),
+                size: 10,
+                bold: false,
+                italic: false,
+                align: PdfAlign::Right,
+                color: None,
+            },
+            space("pd7", 8),
+            Step::PdfColumns {
+                id: "pd8".into(),
+                doc: "doc".into(),
+                left: path("input.seller"),
+                right: path("input.buyer"),
+                right_align: PdfAlign::Left,
+                size: 10,
+                bold: false,
+            },
+            space("pd9", 8),
+            Step::PdfTable {
+                id: "pd10".into(),
+                doc: "doc".into(),
+                rows: path("input.lines"),
+                item: "line".into(),
+                columns: vec![
+                    column("Désignation", path("line.label"), PdfAlign::Left, 5),
+                    column("Qté", path("line.quantity"), PdfAlign::Right, 1),
+                    column("PU HT", euros("line.unit_cents"), PdfAlign::Right, 2),
+                    column("Total HT", euros("line.total_cents"), PdfAlign::Right, 2),
+                ],
+                size: 9,
+            },
+            space("pd11", 6),
+            Step::PdfFields {
+                id: "pd12".into(),
+                doc: "doc".into(),
+                lines: vec![
+                    set("Total HT", euros("input.total_excl_cents")),
+                    set("TVA 20 %", euros("input.vat_cents")),
+                    set("Total TTC", euros("input.total_cents")),
+                ],
+                align: PdfAlign::Right,
+                width_mm: 70,
+                bold_last: true,
+                size: 10,
+            },
+            Step::PdfSeparator {
+                id: "pd13".into(),
+                doc: "doc".into(),
+                kind: PdfSeparatorKind::Line,
+                height_mm: 8,
+            },
+            Step::PdfText {
+                id: "pd14".into(),
+                doc: "doc".into(),
+                text: lit("Conditions de paiement : 30 jours fin de mois, par virement."),
+                size: 9,
+                bold: false,
+                italic: true,
+                align: PdfAlign::Left,
+                color: None,
+            },
+            Step::PdfRender {
+                id: "pd15".into(),
+                doc: "doc".into(),
+                bind: "pdf".into(),
+            },
+            Step::Respond {
+                id: "pd16".into(),
+                fields: vec![
+                    set("file_name", template("facture-{input.number}.pdf")),
+                    set("content_type", lit("application/pdf")),
+                    set("pdf", path("pdf")),
+                ],
+                status: None,
+                cookies: vec![],
+                headers: vec![],
+            },
+        ],
     });
 }
 

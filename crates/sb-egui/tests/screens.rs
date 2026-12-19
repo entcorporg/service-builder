@@ -12,6 +12,8 @@
 //! * `SB_COPY=<service>`: copied, so that the left column offers to paste it; `SB_PASTE=1`: and pasted.
 //! * `SB_GRAPHQL=<service>`: the service open on the GraphQL page (`SB_PAGES=graphql`).
 //! * `SB_ROUTE=<Service>/<route>`: the route open on the API page.
+//! * `SB_PDF=<Service>/<route>`: the first PDF document of the route open on the PDF page (`SB_PAGES=pdf`);
+//!   `SB_PDF_SELECT=<step id>`: the block selected; `SB_PDF_SAMPLE=<file>`: the example data (JSON) of `input`.
 //! * `SB_MAIL=<Service>/<topic>`: the mail open on the Mail page (default: the first mail of the first mail service).
 //! * `SB_PROBLEMS=1`: the problems panel open.
 //! * `SB_OPEN_ALL=1`: every card open. `SB_SIZE=1480x920`: the window size.
@@ -54,6 +56,7 @@ fn screens() {
             "endpoint" => Page::Endpoint,
             "graphql" => Page::Graphql,
             "mail" => Page::Mail,
+            "pdf" => Page::Pdf,
             "tables" => Page::Tables,
             "agents" => Page::Agents,
             "infra" => Page::Infra,
@@ -114,6 +117,32 @@ fn screens() {
                     });
                     if let Some((si, topic)) = found {
                         sb_egui::pages::mailcanvas::open(&mut app, si, &topic);
+                    }
+                }
+                if page == Page::Pdf
+                    && let Ok(route) = std::env::var("SB_PDF")
+                    && let Some((svc, r)) = route.split_once('/')
+                {
+                    let p = app.project();
+                    let found = p
+                        .services
+                        .iter()
+                        .position(|s| s.name == svc)
+                        .and_then(|si| {
+                            let ri = p.services[si].routes.iter().position(|x| x.name == r)?;
+                            let flow = sb_egui::pages::steps::Flow::Route(ri);
+                            let doc = sb_egui::pages::pdfcanvas::first_document(&p, si, flow)?;
+                            Some((si, flow, doc))
+                        });
+                    if let Some((si, flow, doc)) = found {
+                        sb_egui::pages::pdfcanvas::open(&mut app, si, flow, &doc);
+                        if let Ok(id) = std::env::var("SB_PDF_SELECT") {
+                            sb_egui::pages::pdfcanvas::select(&mut app, &id);
+                        }
+                        if let Ok(file) = std::env::var("SB_PDF_SAMPLE") {
+                            let text = std::fs::read_to_string(file).expect("the example data");
+                            sb_egui::pages::pdfcanvas::set_sample(&mut app, &text);
+                        }
                     }
                 }
                 app.problems_open = std::env::var_os("SB_PROBLEMS").is_some();

@@ -13,6 +13,8 @@ serde_json.workspace = true
 ureq = "3"
 sha2 = "0.10"
 hmac = "0.12"
+# The image of a PDF block, read for the preview.
+base64 = "0.22"
 
 [[bin]]
 name = "sb"

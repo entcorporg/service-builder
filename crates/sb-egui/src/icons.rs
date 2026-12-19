@@ -81,6 +81,14 @@ pub fn path(name: &str) -> &'static str {
         "verifyPassword" => "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6zM8.5 12l2.5 2.5L15.5 10",
         "randomToken" => "M3 8h18v8H3zM7 12h.01M12 12h.01M17 12h.01",
         "sha256" => "M4 9h16M4 15h16M10 3L8 21M16 3l-2 18",
+        "pdfDocument" => "M6 3h9l4 4v14H6zM14 3v5h5M12 11v6M9 14h6",
+        "pdfText" => "M5 6h14M5 10h14M5 14h14M5 18h8",
+        "pdfColumns" => "M4 6h7M4 10h7M4 14h7M4 18h5M13 6h7M13 10h7M13 14h7M13 18h5",
+        "pdfTable" => "M4 5h16v14H4zM4 10h16M4 14.500h16M10 5v14",
+        "pdfFields" => "M4 7h6M4 12h6M4 17h6M14 7h6M16 12h4M13 17h7",
+        "pdfImage" => "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M9 9.5a1 1 0 100-2 1 1 0 000 2z",
+        "pdfSeparator" => "M4 12h16M8 5h8M8 19h8",
+        "pdfRender" => "M6 3h9l4 4v14H6zM14 3v5h5M12 10v7M9 14l3 3 3-3",
         "fail" | "requirePermission" => "M12 22a10 10 0 100-20 10 10 0 000 20zM5 5l14 14",
         "httpCall" => {
             "M12 22a10 10 0 100-20 10 10 0 000 20zM2 12h20M12 2c3 3 4.500 6.500 4.500 10S15 19 12 22M12 2C9 5 7.500 8.500 7.500 12S9 19 12 22"

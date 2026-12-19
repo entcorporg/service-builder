@@ -55,7 +55,7 @@ vérité : le canvas, l'inspecteur et le code généré en sont des vues.
   Un producteur sans étape *Publier* donne un avertissement. Les projets enregistrés avant (`schemaVersion` 1) sont
   migrés à l'ouverture : tout service qui publiait sur un topic en devient producteur.
 - **Services** : des RPC (gRPC), des routes HTTP, des consumers (Kafka) et des tâches planifiées. Chacun contient une **liste d'étapes**.
-- **Étapes** : `log`, `let`, `publish`, `publishLive`, `liveGrants`, `sessionTrace`, `sessionRevoke`, `callRpc`, `include` (rejoue un fragment du service), `branch` (étapes imbriquées), `forEach` (une boucle, étapes imbriquées), `respond`, `fail`, `requirePermission` (403 si la liste de permissions du jeton ne contient pas la permission), `rateLimit`, `checkQuota`, `verifyChallenge`, `passwordStrength`, `apiKeyVerify`, `apiKeyRevoke`, `refreshRotate`, `refreshRevoke` et `verifyHmac` (routes HTTP), `cacheGet`, `cacheSet`, `cacheUpdate`, `cacheDelete`, `meter`, `nextNumber`, `audit`, `auditRead`, `flag`, `apiKeyCreate`, `sql`, `httpCall`, `hashPassword`, `verifyPassword`, `randomToken`, `sha256`, `encrypt`, `decrypt`, `signJwt`, `verifyJwt`, `jwks`, `code`.
+- **Étapes** : `log`, `let`, `publish`, `publishLive`, `liveGrants`, `sessionTrace`, `sessionRevoke`, `callRpc`, `include` (rejoue un fragment du service), `branch` (étapes imbriquées), `forEach` (une boucle, étapes imbriquées), `respond`, `fail`, `requirePermission` (403 si la liste de permissions du jeton ne contient pas la permission), `rateLimit`, `checkQuota`, `verifyChallenge`, `passwordStrength`, `apiKeyVerify`, `apiKeyRevoke`, `refreshRotate`, `refreshRevoke` et `verifyHmac` (routes HTTP), `cacheGet`, `cacheSet`, `cacheUpdate`, `cacheDelete`, `meter`, `nextNumber`, `audit`, `auditRead`, `flag`, `apiKeyCreate`, `sql`, `httpCall`, `hashPassword`, `verifyPassword`, `randomToken`, `sha256`, `encrypt`, `decrypt`, `signJwt`, `verifyJwt`, `jwks`, `pdfDocument`, `pdfText`, `pdfColumns`, `pdfTable`, `pdfFields`, `pdfImage`, `pdfSeparator`, `pdfRender` (voir [Documents PDF](#documents-pdf)), `code`.
   Une liste d'étapes est un arbre (pas un graphe arbitraire) : cela se génère en Rust structuré et s'édite comme
   une pile de blocs, comme dans un page builder.
 
@@ -98,7 +98,12 @@ la validation et la génération.
     type de l'autre côté, ou celui que le contexte attend) ; `round`, `floor`, `ceil` (float/double vers int64) ;
     `toInt32`, `toInt64`, `toDouble`, `toText` ; `parseInt64` et `parseDouble` donnent un nombre **optionnel**
     (absent si le texte n'en est pas un). Aucune conversion n'est implicite ;
-  - valeurs : `default(optionnel, repli)` (le repli a le type de la valeur), `newUuid`, `listLength` (int64).
+  - valeurs : `default(optionnel, repli)` (le repli a le type de la valeur), `newUuid`, `listLength` (int64) ;
+  - écriture des nombres : `formatNumber(nombre, décimales, langue)` donne le texte qu'une personne lit, avec 0 à 6
+    décimales (arrondi au plus proche) et les milliers groupés à la façon de la langue (`formatNumber(1234.5, 2, "fr")` :
+    `1 234,50`, avec une espace insécable ; `"en"` : `1,234.50` ; `"de"` : `1.234,50` ; une langue inconnue s'écrit comme
+    l'anglais) ; `formatCents(centimes, langue)` écrit un montant gardé en centimes entiers (int64), sans passer par un
+    flottant : `formatCents(123450, "fr")` est `1 234,50`.
 
   **Comportement défini** : l'arithmétique entière est vérifiée (`checked_*`) : un dépassement ou une division par zéro
   est une erreur interne (500, journalisée), jamais un retour à zéro silencieux ; `round`, `toInt32` et `toInt64`
@@ -1002,6 +1007,67 @@ workspace généré (avec ses propres tests : `cargo test -p eda-runtime`), et v
   reconnus chacun pour son compte, défi à usage unique, réponse refusée contre un autre défi, `userHandle` d'un autre
   compte, clé d'un autre compte revendiquée avec une signature qui n'est pas la sienne, passkey inconnue, JSON invalide :
   401 chaque fois ; le test échoue si le recoupement du `userHandle` est retiré. **Pas essayé avec un vrai navigateur.**
+
+<a id="documents-pdf"></a>
+- **Documents PDF** : une facture, un avoir, un devis ou un bon de livraison se construit **bloc après bloc**, de haut en
+  bas, comme le flux se lit. Les pages se coupent toutes seules.
+  - `pdfDocument` commence un document et lui donne un nom (`bind`, par exemple `doc`) : format (`a4`, `a5`, `letter`),
+    `landscape`, marges (`marginMm`, 40 au plus), `title` (le nom que le lecteur PDF affiche), `footer` (un texte au pied
+    de **chaque** page, centré, en petit : les mentions légales) et `pageNumbers` (`1 / 3`). Les autres étapes nomment ce
+    document dans `doc`. Un document n'est pas une valeur : aucune expression ne le lit, il ne masque aucune variable
+    et vit dans la liste d'étapes où il commence (une étape d'une condition ou d'une boucle placée dessous peut y ajouter ;
+    un document commencé dans une branche n'existe plus après elle). Plusieurs documents peuvent coexister sous des noms
+    différents.
+  - `pdfText` : un paragraphe sur la largeur de la page (`size` en points, `bold`, `italic`, `align`, `color` en
+    `#rrggbb`), coupé entre ses mots et à chaque `\n`. Un texte vide n'ajoute rien.
+  - `pdfColumns` : deux textes côte à côte, chacun dans sa moitié de page (le vendeur et le client).
+  - `pdfTable` : une ligne par élément d'une liste (`rows` ; `item` nomme l'élément dans les valeurs des colonnes). Chaque
+    colonne a un titre, une valeur simple (`line.label`, `formatCents(line.total_cents, "fr")`), un alignement et une part
+    de la largeur (`weight`). L'en-tête est **répété en haut de chaque page**, une ligne n'est jamais coupée entre deux
+    pages, et l'en-tête ne reste jamais seul en bas d'une page.
+  - `pdfFields` : des lignes `libellé = valeur` dans un bloc d'un côté de la page (`Total HT`, `TVA 20 %`, `Total TTC`) ;
+    `boldLast` met la dernière en gras sous un trait.
+  - `pdfImage` : un logo ou une signature, **PNG ou JPEG en base64** (ce que lit `objectGet`), large de `widthMm` ; la
+    transparence d'un PNG est gardée. Une image illisible fait échouer le flux (500, journalisé).
+  - `pdfSeparator` : un espace, un trait sur la largeur, ou un saut de page.
+  - `pdfRender` : la variable reçoit le fichier en **base64**, la forme que `objectPut` stocke (type `application/pdf`) et
+    qu'une réponse porte. Le document peut encore recevoir des blocs et être rendu de nouveau.
+  - **Erreurs à l'édition** : `E_PDF_DOC` (aucun document de ce nom n'est commencé au-dessus, ou le nom est pris),
+    `E_PDF_SIZE` (taille de texte hors de 4 à 72 points, longueur ou marge hors limites), `E_PDF_COLOR`, `E_PDF_ROWS` (les
+    lignes d'un tableau viennent d'une liste), `E_PDF_COLUMNS` (1 à 12 colonnes, part de 1 à 100), `E_PDF_LINES`,
+    `E_PDF_VALUE` (une cellule tient une valeur simple : `default(x, "")` pour une valeur optionnelle).
+  - **Limites, dites telles quelles.** Le texte est en Helvetica (normal, gras, oblique), une des polices que tout
+    lecteur PDF possède : rien n'est embarqué, et ce qui s'écrit est l'alphabet latin d'Europe de l'Ouest
+    (Windows-1252 : accents, `€`, `œ`, `«` `»`) ; tout autre caractère s'écrit `?` (pas de cyrillique, de grec, d'arabe ni
+    de CJC). Ce n'est donc **pas du PDF/A** ni du Factur-X (qui demandent des polices embarquées et un XML joint : voir la
+    fiche *Facture électronique*). Un document s'arrête à 2 000 pages, une image à 10 Mio et 40 millions de pixels. Une
+    route répond le fichier en base64 dans son JSON, ou une URL signée après `objectPut` ; elle ne répond pas encore les
+    octets en `application/pdf`.
+  - **L'éditeur PDF** (`pages/pdfcanvas.rs`) s'ouvre depuis la carte d'un `pdfDocument` (« Ouvrir l'éditeur PDF »),
+    comme l'éditeur de mails s'ouvre depuis un mail. À gauche les blocs du document, de haut en bas (ajouter, monter,
+    descendre, retirer) ; au milieu **les pages telles qu'elles seront** ; à droite les réglages du bloc sélectionné
+    (le même formulaire que sa carte) et les données d'exemple. Un clic sur un bloc de la page le sélectionne. Le
+    document n'a pas de modèle à part : l'éditeur écrit les étapes PDF du flux là où elles sont, et laisse les autres
+    étapes en place (monter un bloc l'échange avec le bloc PDF voisin de la même liste d'étapes ; un bloc dans une
+    condition ou une boucle se voit sous le titre « Si… » ou « Pour chaque … »).
+    - L'aperçu est **mis en page par le module que le service exécute** (`sb_app::pdfpreview` joue les étapes sur
+      `sb_codegen::runtime_pdf`, le même fichier `pdf.rs`) : les coupures de ligne, les largeurs de colonne et les sauts
+      de page sont ceux du fichier final. Il est *dessiné* par egui, avec la police de l'application et non Helvetica :
+      la forme des lettres diffère, leur place non (chaque ligne est ramenée à la largeur qu'Helvetica lui donne).
+    - Les valeurs sont des exemples. `input` vaut le JSON du panneau « Données d'exemple », généré depuis le schéma de
+      la requête (un texte est `‹nom›`, une liste a trois éléments) et que l'on remplace par une vraie facture pour
+      juger la mise en page ; ce JSON n'est pas enregistré dans le projet (il est gardé le temps de la session). Ce que
+      le flux lit ailleurs (base, autre service) est un exemple de son type. Une condition n'est pas évaluée : son côté
+      « alors » est joué (l'autre quand lui seul ajoute au document). Une opération que l'aperçu ne calcule pas
+      s'écrit `‹opération›`, du Rust `‹Rust›`. Une image absente des données est une boîte grise ; un PNG réel est
+      montré, un JPEG réel est une boîte grise dans l'aperçu (et lui-même dans le fichier).
+    - « Ouvrir le PDF » écrit le **vrai fichier**, avec ces valeurs, et l'ouvre dans le lecteur du bureau.
+  - Génération : `eda_runtime::pdf` (source : `templates/runtime/pdf.rs`, avec ses tests), derrière la feature cargo `pdf`
+    que seuls les services qui ont une étape PDF activent (elle amène `png` et `flate2`). Aucune étape PDF n'ouvre de
+    transaction. L'échantillon `sample::add_invoice_pdf` construit une facture depuis le corps d'une requête.
+  - **Vérifié** : les tests du module (mise en page, coupure des pages, en-tête répété, table des objets du fichier) ; une
+    facture de 4 pages relue par poppler (`pdfinfo`, `pdftotext`, rendu en image) ; le service généré de l'échantillon
+    compile (`cargo check`). **Non vérifié** : l'ouverture dans Acrobat ou un navigateur, l'impression, un JPEG CMJN réel.
 
 - **Stockage objet (S3)** : pour les fichiers d'un utilisateur, la photo de profil par exemple, dans un bucket **privé**
   (Garage ou MinIO en développement, AWS en production). Ce qui traverse une étape est du **texte** : le contenu est en

@@ -98,6 +98,9 @@ pub struct Scope {
     vars: BTreeMap<String, TypeRef>,
     /// Variables a later step may assign again.
     mutable: std::collections::BTreeSet<String>,
+    /// The PDF documents started so far (`pdfDocument`). A document is not a value: no expression reads it, only the
+    /// PDF steps name it.
+    documents: std::collections::BTreeSet<String>,
 }
 
 impl Scope {
@@ -118,6 +121,16 @@ impl Scope {
         let name = name.into();
         self.vars.insert(name.clone(), ty);
         self.mutable.insert(name);
+    }
+
+    /// Starts a PDF document under this name.
+    pub fn bind_document(&mut self, name: impl Into<String>) {
+        self.documents.insert(name.into());
+    }
+
+    /// Whether a `pdfDocument` step started a document under this name, here or above.
+    pub fn is_document(&self, name: &str) -> bool {
+        self.documents.contains(name)
     }
 
     pub fn is_mutable(&self, name: &str) -> bool {
@@ -346,7 +359,7 @@ pub fn is_time_zone(name: &str) -> bool {
 
 impl Func {
     /// Every operation, in the order the editors list them.
-    pub const ALL: [Func; 42] = [
+    pub const ALL: [Func; 44] = [
         Func::Concat,
         Func::Lower,
         Func::Upper,
@@ -389,6 +402,8 @@ impl Func {
         Func::ParseLocal,
         Func::ListLength,
         Func::PageCount,
+        Func::FormatNumber,
+        Func::FormatCents,
     ];
 
     /// The name used in JSON and in the compact syntax (`startsWith`).
@@ -408,7 +423,7 @@ impl Func {
         use Func::*;
         match self {
             NewUuid | NewUuidV7 | NowSeconds => (0, Some(0)),
-            AddDays | AddMonths => (3, Some(3)),
+            AddDays | AddMonths | FormatNumber => (3, Some(3)),
             Concat => (1, None),
             Lower | Upper | Trim | SanitizeHtml | Length | Round | Floor | Ceil | ToInt32
             | ToInt64 | ToDouble | ToText | ParseInt64 | ParseDouble | ShortId | FromShortId
@@ -661,6 +676,27 @@ fn call_type(
             check(1, &int)?;
             result(FieldType::Int64)
         }
+        FormatNumber => {
+            if let Some(t) = expr_type(project, scope, &args[0], None)?
+                && !is_number(&t)
+            {
+                return Err(format!("`formatNumber` writes a number, found a {t}"));
+            }
+            check(1, &TypeRef::scalar(FieldType::Int64))?;
+            // A count of decimals written in the flow is checked now.
+            if let Expr::Literal { value } = &args[1]
+                && !value.as_i64().is_some_and(|d| (0..=6).contains(&d))
+            {
+                return Err("`formatNumber` writes 0 to 6 decimals".into());
+            }
+            check(2, &text)?;
+            result(FieldType::String)
+        }
+        FormatCents => {
+            check(0, &TypeRef::scalar(FieldType::Int64))?;
+            check(1, &text)?;
+            result(FieldType::String)
+        }
     }
 }
 
@@ -731,6 +767,45 @@ mod tests {
 
     fn field(name: &str, ty: FieldType) -> Field {
         Field::new(name, ty)
+    }
+
+    #[test]
+    fn a_number_is_written_as_a_text_with_its_decimals_and_its_language() {
+        let p = project();
+        let mut scope = Scope::with_input("Customer");
+        scope.bind("cents", TypeRef::scalar(FieldType::Int64));
+        let path = |p: &str| Expr::Path { path: p.into() };
+        let lit = |v: Value| Expr::Literal { value: v };
+        let call = |func, args| Expr::Call { func, args };
+        let text = Some(TypeRef::scalar(FieldType::String));
+        let number = |args| expr_type(&p, &scope, &call(Func::FormatNumber, args), None);
+        assert_eq!(
+            number(vec![path("input.age"), lit(2.into()), lit("fr".into())]),
+            Ok(text.clone())
+        );
+        assert_eq!(
+            number(vec![lit(1234.5.into()), lit(0.into()), lit("en".into())]),
+            Ok(text.clone())
+        );
+        assert!(number(vec![path("input.name"), lit(2.into()), lit("fr".into())]).is_err());
+        assert!(number(vec![path("input.age"), lit(7.into()), lit("fr".into())]).is_err());
+        assert!(number(vec![path("input.age"), lit(2.into())]).is_err());
+        let cents = |args| expr_type(&p, &scope, &call(Func::FormatCents, args), None);
+        assert_eq!(cents(vec![path("cents"), lit("fr".into())]), Ok(text));
+        // An int32 is not an amount in cents: nothing is converted silently.
+        assert!(cents(vec![path("input.age"), lit("fr".into())]).is_err());
+        assert_eq!(Func::from_name("formatCents"), Some(Func::FormatCents));
+        assert_eq!(Func::ALL.len(), 44);
+    }
+
+    #[test]
+    fn a_pdf_document_is_known_to_the_steps_below_but_is_not_a_variable() {
+        let mut scope = Scope::default();
+        scope.bind_document("doc");
+        assert!(scope.is_document("doc") && !scope.is_document("other"));
+        assert!(scope.get("doc").is_none() && scope.names().next().is_none());
+        // A branch sees the documents started above it.
+        assert!(scope.clone().is_document("doc"));
     }
 
     #[test]

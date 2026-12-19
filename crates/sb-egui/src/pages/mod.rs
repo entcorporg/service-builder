@@ -15,6 +15,7 @@ pub mod inspector;
 pub mod mail;
 pub mod mailcanvas;
 pub mod palette;
+pub mod pdfcanvas;
 pub mod projects;
 pub mod schemas;
 pub mod stepcards;

@@ -54,6 +54,7 @@ Each step has a `type` and an `id` unique in the project. The families:
 | Second factor | `totpGenerate`, `totpVerify`, `recoveryCodes`, `recoveryCodeUse`, `passkeyRegisterStart`, `passkeyRegisterFinish`, `passkeyLoginStart`, `passkeyLoginFinish` |
 | Secrets at rest | `encrypt`, `decrypt` |
 | Files | `imageSniff`, `objectPut`, `objectGet`, `objectDelete`, `objectPresignGet`, `objectPresignPut` |
+| PDF documents (invoices, quotes) | `pdfDocument` (starts one, named by `bind`), then `pdfText`, `pdfColumns`, `pdfTable`, `pdfFields`, `pdfImage`, `pdfSeparator` (each names it in `doc`), and `pdfRender` (the file in base64, for `objectPut` or the response) |
 | Audit and numbering | `audit`, `auditRead`, `nextNumber` |
 | Escape hatch | `code` (raw Rust, not checked by the validator) |
 

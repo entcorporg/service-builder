@@ -34,6 +34,71 @@ pub fn page_count(total: i64, size: i64) -> i64 {
     }
 }
 
+/// How a language writes a number: what groups its thousands, what comes before its decimals. The language is a tag
+/// (`fr`, `fr-CA`, `en_US`), read by its first letters; one that is not known is written like English.
+fn separators(language: &str) -> (&'static str, char) {
+    let tag = language.trim().to_ascii_lowercase();
+    match tag.as_str() {
+        "de-ch" | "de_ch" | "fr-ch" | "fr_ch" | "it-ch" | "it_ch" => return ("\u{2019}", '.'),
+        _ => {}
+    }
+    match tag.get(..2).unwrap_or(&tag) {
+        // A no-break space: the number is never cut at the end of a line.
+        "fr" | "pl" | "cs" | "sv" | "nb" | "fi" | "ru" | "uk" => ("\u{a0}", ','),
+        "de" | "es" | "it" | "nl" | "pt" | "da" | "tr" | "id" | "el" | "ro" => (".", ','),
+        _ => (",", '.'),
+    }
+}
+
+/// Digits with their thousands grouped.
+fn grouped_digits(digits: &str, separator: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push_str(separator);
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `formatNumber`: a number as a person reads it, with `decimals` digits after the separator (0 to 6, rounded to the
+/// nearest) and its thousands grouped the way `language` does. `1234.5` with 2 decimals is `1 234,50` in `fr`,
+/// `1,234.50` in `en`, `1.234,50` in `de`. What is not a number (an overflow of a float) is written as Rust writes it.
+pub fn format_number(value: f64, decimals: i64, language: &str) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let decimals = decimals.clamp(0, 6) as usize;
+    let (group, point) = separators(language);
+    let text = format!("{:.*}", decimals, value.abs());
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    // A value that rounds to zero has no sign: `-0,00` is not an amount.
+    let zero = text.chars().all(|c| c == '0' || c == '.');
+    let mut out = String::new();
+    if value < 0.0 && !zero {
+        out.push('-');
+    }
+    out.push_str(&grouped_digits(whole, group));
+    if !fraction.is_empty() {
+        out.push(point);
+        out.push_str(fraction);
+    }
+    out
+}
+
+/// `formatCents`: an amount kept as a whole number of cents, with its two decimals. Exact: nothing goes through a float.
+pub fn format_cents(cents: i64, language: &str) -> String {
+    let (group, point) = separators(language);
+    let all = cents.unsigned_abs();
+    format!(
+        "{}{}{point}{:02}",
+        if cents < 0 { "-" } else { "" },
+        grouped_digits(&(all / 100).to_string(), group),
+        all % 100
+    )
+}
+
 pub fn new_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -54,6 +119,36 @@ mod tests {
         assert!(checked(i64::checked_div(1, 0), "div").is_err());
         assert!(checked(i64::checked_rem(1, 0), "rem").is_err());
         assert!(checked(i64::checked_div(i64::MIN, -1), "div").is_err());
+    }
+
+    #[test]
+    fn a_number_is_written_the_way_a_language_reads_it() {
+        assert_eq!(format_number(1234.5, 2, "fr"), "1\u{a0}234,50");
+        assert_eq!(format_number(1234.5, 2, "en"), "1,234.50");
+        assert_eq!(format_number(1234.5, 2, "de-DE"), "1.234,50");
+        assert_eq!(format_number(1234567.0, 0, "fr_FR"), "1\u{a0}234\u{a0}567");
+        assert_eq!(format_number(1234567.891, 1, "de-CH"), "1\u{2019}234\u{2019}567.9");
+        assert_eq!(format_number(999.0, 2, "en"), "999.00");
+        assert_eq!(format_number(0.125, 3, "tlh"), "0.125");
+        assert_eq!(format_number(-1500.0, 2, "fr"), "-1\u{a0}500,00");
+        // Rounded to the nearest; what rounds to zero has no sign; the decimals asked for stay between 0 and 6.
+        assert_eq!(format_number(2.5, 1, "fr"), "2,5");
+        assert_eq!(format_number(1.999, 2, "fr"), "2,00");
+        assert_eq!(format_number(-0.001, 2, "fr"), "0,00");
+        assert_eq!(format_number(1.5, -3, "fr"), "2");
+        assert_eq!(format_number(1.0, 40, "en"), "1.000000");
+        assert_eq!(format_number(f64::NAN, 2, "fr"), "NaN");
+    }
+
+    #[test]
+    fn an_amount_in_cents_is_written_exactly() {
+        assert_eq!(format_cents(123450, "fr"), "1\u{a0}234,50");
+        assert_eq!(format_cents(5, "fr"), "0,05");
+        assert_eq!(format_cents(0, "en"), "0.00");
+        assert_eq!(format_cents(-199, "en"), "-1.99");
+        assert_eq!(format_cents(100000000, "de"), "1.000.000,00");
+        assert_eq!(format_cents(i64::MAX, "en"), "92,233,720,368,547,758.07");
+        assert_eq!(format_cents(i64::MIN, "en"), "-92,233,720,368,547,758.08");
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod feedback;
 pub mod garage;
 pub mod infra;
 pub mod kit;
+pub mod pdfpreview;
 pub mod rename;
 pub mod s3;
 pub mod scope;

@@ -120,6 +120,11 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.tool_cache }}/sb-generated-target
       # The short identifiers (Sqids) and the UUIDs that sort by time.
+      - run: "cargo test -p eda-runtime --features pdf --lib pdf::"
+        working-directory: ${{ runner.temp }}/generated
+        env:
+          CARGO_TARGET_DIR: ${{ runner.tool_cache }}/sb-generated-target
+      # The PDF documents: the layout, the page breaks, the repeated header of a table, the images.
       - run: "cargo test -p eda-runtime --features html --lib html::"
         working-directory: ${{ runner.temp }}/generated
         env:

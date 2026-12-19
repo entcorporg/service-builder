@@ -76,6 +76,14 @@ pub fn title(kind: &str) -> &'static str {
         "verifyPassword" => "Vérifier un mot de passe",
         "randomToken" => "Jeton aléatoire",
         "sha256" => "Empreinte SHA-256",
+        "pdfDocument" => "PDF : nouveau document",
+        "pdfText" => "PDF : texte",
+        "pdfColumns" => "PDF : deux colonnes",
+        "pdfTable" => "PDF : tableau",
+        "pdfFields" => "PDF : libellés et valeurs",
+        "pdfImage" => "PDF : image",
+        "pdfSeparator" => "PDF : espace, trait ou saut de page",
+        "pdfRender" => "PDF : produire le fichier",
         "fail" => "Refuser",
         "requirePermission" => "Exiger une permission",
         "httpCall" => "Appeler une API HTTP",
@@ -105,12 +113,23 @@ fn tone(kind: &str) -> (Color32, u8, Color32) {
         "code" => (0x78dcff, 38, 0x7fdcff),
         "imageSniff" | "objectPut" | "objectGet" | "objectDelete" | "objectPresignGet"
         | "objectPresignPut" => (0x4ecdc4, 38, 0x4ecdc4),
+        k if k.starts_with("pdf") => (0xff7a59, 41, 0xff9478),
         _ => (0xffc44d, 38, 0xffc44d),
     };
     (hex(bg), a, hex(fg))
 }
 
 /// One line that says what a step does, in words.
+/// The summary of a step, as the head of its card shows it.
+pub fn summary_of(step: &Step, kind: &str) -> String {
+    summary(step, kind)
+}
+
+/// The form of a step, as its card shows it.
+pub fn form_of(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
+    form(app, ui, step, loc, index);
+}
+
 fn summary(step: &Step, kind: &str) -> String {
     let texts = stepform::to_texts(step);
     let get = |k: &str| {
@@ -218,6 +237,48 @@ fn summary(step: &Step, kind: &str) -> String {
             get("path")
         ),
         "let" => format!("{} : {}", get("name"), get("valueType")),
+        "pdfDocument" => format!(
+            "{}, {}{}",
+            get("bind"),
+            get("format").to_uppercase(),
+            if get("landscape") == "true" {
+                " paysage"
+            } else {
+                ""
+            }
+        ),
+        "pdfText" => format!("{} · {} pt", get("text"), get("size")),
+        "pdfColumns" => format!("{} | {}", get("left"), get("right")),
+        "pdfTable" => {
+            let titles: Vec<String> = match step {
+                Step::PdfTable { columns, .. } => {
+                    columns.iter().map(|c| c.header.clone()).collect()
+                }
+                _ => vec![],
+            };
+            format!(
+                "{} par {} : {}",
+                get("item"),
+                get("rows"),
+                titles.join(", ")
+            )
+        }
+        "pdfFields" => {
+            let labels: Vec<String> = get("lines")
+                .lines()
+                .filter_map(|l| l.split('=').next())
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            labels.join(", ")
+        }
+        "pdfImage" => format!("{} · {} mm", get("image"), get("widthMm")),
+        "pdfSeparator" => match get("kind").as_str() {
+            "line" => format!("trait · {} mm", get("heightMm")),
+            "pageBreak" => "saut de page".into(),
+            _ => format!("espace · {} mm", get("heightMm")),
+        },
+        "pdfRender" => format!("{} dans {}", get("doc"), get("bind")),
         "assign" => get("name"),
         "log" => get("message"),
         "include" => get("fragment"),
@@ -227,6 +288,44 @@ fn summary(step: &Step, kind: &str) -> String {
                 .map_or(String::new(), |(_, d)| d.to_string())
         }
     }
+}
+
+/// The name of a field of a PDF step: their words (`bind`, `rows`, `size`) do not mean what they mean elsewhere.
+fn pdf_field_name(kind: &str, key: &str) -> Option<&'static str> {
+    if !kind.starts_with("pdf") {
+        return None;
+    }
+    Some(match (kind, key) {
+        ("pdfDocument", "bind") => "Nom du document (ex. doc)",
+        ("pdfRender", "bind") => "Fichier (base64) dans",
+        (_, "doc") => "Document",
+        (_, "format") => "Format des pages",
+        (_, "landscape") => "Paysage",
+        (_, "marginMm") => "Marges (mm)",
+        (_, "title") => "Titre du fichier (vu dans le lecteur PDF)",
+        (_, "footer") => "Pied de chaque page (mentions légales)",
+        (_, "pageNumbers") => "Numéroter les pages (1 / 3)",
+        (_, "text") => "Texte",
+        (_, "size") => "Taille du texte (points)",
+        (_, "bold") => "Gras",
+        (_, "italic") => "Italique",
+        ("pdfFields", "align") => "Côté du bloc",
+        (_, "align") => "Alignement",
+        (_, "color") => "Couleur (#rrggbb, vide : noir)",
+        (_, "left") => "Texte de gauche",
+        (_, "right") => "Texte de droite",
+        (_, "rightAlign") => "Alignement du texte de droite",
+        (_, "rows") => "Lignes du tableau (une liste)",
+        (_, "item") => "Nom d’une ligne (ex. ligne)",
+        (_, "columns") => "Colonnes",
+        (_, "lines") => "Lignes (libellé = valeur)",
+        (_, "widthMm") => "Largeur (mm)",
+        (_, "boldLast") => "Dernière ligne en gras sous un trait (net à payer)",
+        (_, "image") => "Image (PNG ou JPEG, en base64)",
+        (_, "kind") => "Séparateur",
+        (_, "heightMm") => "Hauteur (mm)",
+        _ => return None,
+    })
 }
 
 /// The name of a field of a step, as a person reads it.
@@ -516,6 +615,15 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
         .unwrap_or_default();
     let mut pending: Option<(usize, String)> = None;
     ui.spacing_mut().item_spacing.y = 8.0;
+    // A document has a page of its own: its blocks, its pages as they will be, the settings of each block.
+    if let Step::PdfDocument { id, .. } = step
+        && app.page != crate::app::Page::Pdf
+        && crate::widgets::button(ui, "pdfDocument", "Ouvrir l’éditeur PDF (aperçu des pages)")
+            .clicked()
+    {
+        let (service, flow, id) = (loc.service, loc.flow, id.clone());
+        app.later(move |app| super::pdfcanvas::open(app, service, flow, &id));
+    }
     for (i, (spec, text)) in all.iter().enumerate() {
         if http_hidden(step, &spec.key, &all) {
             continue;
@@ -573,6 +681,8 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
         // `code` is the Rust of a raw step, but the machine code of the answer for a refusal.
         let name = if is_fail && spec.key == "code" {
             "Code d’erreur".to_string()
+        } else if let Some(name) = pdf_field_name(&kind_of(step), &spec.key) {
+            name.to_string()
         } else {
             field_name(&spec.key)
         };
@@ -646,7 +756,16 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
             }
             Kind::Expr => {
                 let current = as_expr(text);
-                let target = target.as_ref().filter(|_| spec.key == "value");
+                // The rows of a PDF table come from a list, whatever it is made of.
+                let any_list =
+                    (matches!(step, Step::PdfTable { .. }) && spec.key == "rows").then(|| {
+                        let mut f = Field::new("", FieldType::Message { name: "*".into() });
+                        f.repeated = true;
+                        f
+                    });
+                let target = any_list
+                    .as_ref()
+                    .or(target.as_ref().filter(|_| spec.key == "value"));
                 if let Some(e) =
                     expr_editor(app, ui, fid, target, spec.optional, current.as_ref(), &vars)
                 {
@@ -726,7 +845,7 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
 }
 
 /// The blocks that can be added, in the order of the web version.
-const ORDER: [&str; 60] = [
+const ORDER: [&str; 68] = [
     "publish",
     "publishLive",
     "liveGrants",
@@ -769,6 +888,14 @@ const ORDER: [&str; 60] = [
     "objectPresignGet",
     "objectPresignPut",
     "objectDelete",
+    "pdfDocument",
+    "pdfText",
+    "pdfColumns",
+    "pdfTable",
+    "pdfFields",
+    "pdfImage",
+    "pdfSeparator",
+    "pdfRender",
     "encrypt",
     "decrypt",
     "passwordStrength",
@@ -858,6 +985,28 @@ fn hint(kind: &str) -> &'static str {
             "Le front envoie le fichier directement au stockage : type et taille sont signés. Durée limitée"
         }
         "objectDelete" => "La base d’abord, l’objet ensuite. Un objet absent n’est pas une erreur",
+        "pdfDocument" => {
+            "Commence une facture, un avoir, un devis : format, marges, mentions en pied de page, numéros de page. Les blocs PDF suivants s’y ajoutent de haut en bas"
+        }
+        "pdfText" => {
+            "Un titre, une adresse, une phrase : taille, gras, alignement, couleur. Passe à la ligne tout seul"
+        }
+        "pdfColumns" => {
+            "Deux textes côte à côte : le vendeur et le client, les références et l’adresse"
+        }
+        "pdfTable" => {
+            "Une ligne par élément d’une liste (les lignes d’une facture) ; l’en-tête est répété sur chaque page"
+        }
+        "pdfFields" => {
+            "Total HT, TVA, Total TTC : des lignes libellé et valeur, dans un bloc à droite"
+        }
+        "pdfImage" => "Un logo, une signature : PNG ou JPEG en base64, largeur en millimètres",
+        "pdfSeparator" => {
+            "De l’espace entre deux blocs, un trait sur la largeur, ou la suite sur une nouvelle page"
+        }
+        "pdfRender" => {
+            "Le fichier PDF en base64 : à stocker (« Stocker un objet », type application/pdf) ou à renvoyer"
+        }
         "encrypt" => "AES-256-GCM, pour ce qui est stocké (un secret TOTP, un jeton)",
         "decrypt" => "Le texte qu’un bloc « Chiffrer » a scellé",
         "verifyHmac" => {

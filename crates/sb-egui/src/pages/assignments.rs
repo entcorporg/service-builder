@@ -376,6 +376,8 @@ fn func_label(f: Func) -> &'static str {
         Func::ParseLocal => "Lire une date et heure locales (secondes)",
         Func::ListLength => "Nombre d’éléments d’une liste",
         Func::PageCount => "Nombre de pages (total, taille de page)",
+        Func::FormatNumber => "Écrire un nombre (1 234,50)",
+        Func::FormatCents => "Écrire un montant en centimes (1 234,50)",
     }
 }
 
@@ -454,6 +456,21 @@ fn arg_spec(f: Func, i: usize) -> (String, Option<Field>) {
             ["Nombre total de lignes", "Taille de page"][i.min(1)].into(),
             Some(Field::new("", FieldType::Int64)),
         ),
+        Func::FormatNumber => match i {
+            0 => ("Nombre".into(), None),
+            1 => (
+                "Décimales (0 à 6)".into(),
+                Some(Field::new("", FieldType::Int64)),
+            ),
+            _ => ("Langue (fr, en, de)".into(), text()),
+        },
+        Func::FormatCents => match i {
+            0 => (
+                "Montant en centimes (entier 64 bits)".into(),
+                Some(Field::new("", FieldType::Int64)),
+            ),
+            _ => ("Langue (fr, en, de)".into(), text()),
+        },
     }
 }
 
