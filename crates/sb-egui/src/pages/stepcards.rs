@@ -429,6 +429,9 @@ fn field_name(key: &str) -> String {
         "lastBind" => "Dernière ligne : variable",
         "conflict" => "Clé en conflit (mise à jour si elle existe)",
         "filter" => "Filtre calculé (colonnes comparées, agrégats)",
+        "lock" => {
+            "Verrou des lignes lues, jusqu’au commit (share : interdit leur modification ; update : va les écrire)"
+        }
         "computed" => "Champs calculés par la base",
         "aggregates" => "Agrégats par ligne (nombre, somme… d’une autre table)",
         "children" => "Sous-listes (lignes d’une table enfant, lues en un lot)",
@@ -657,7 +660,7 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
         // aggregate's.
         if let Step::Sql { op, .. } = step {
             let hidden = match spec.key.as_str() {
-                "computed" | "aggregates" | "children" => *op != sb_model::SqlOp::Select,
+                "computed" | "aggregates" | "children" | "lock" => *op != sb_model::SqlOp::Select,
                 "filter" => !matches!(
                     op,
                     sb_model::SqlOp::Select | sb_model::SqlOp::Count | sb_model::SqlOp::Aggregate
@@ -752,8 +755,13 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
                 }
             }
             Kind::Choice(words) => {
-                if let Some(v) = super::assignments::pick(ui, fid, text, words, f32::MAX) {
-                    pending = Some((i, v));
+                // An optional choice can be taken back: `—` empties the field.
+                let mut options = words.clone();
+                if spec.optional {
+                    options.insert(0, "—".to_string());
+                }
+                if let Some(v) = super::assignments::pick(ui, fid, text, &options, f32::MAX) {
+                    pending = Some((i, if v == "—" { String::new() } else { v }));
                 }
             }
             Kind::Type => {

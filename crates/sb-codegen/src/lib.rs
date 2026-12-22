@@ -3215,6 +3215,26 @@ mod tests {
             "{flat}"
         );
         assert!(!flat.contains("DELETE FROM"), "{flat}");
+        // A locked select without a join: the clause comes last, with no table to name.
+        for flow in p.services.iter_mut().flat_map(|s| &mut s.routes) {
+            for step in &mut flow.steps {
+                if let sb_model::Step::Sql {
+                    op: sb_model::SqlOp::Select,
+                    lock,
+                    ..
+                } = step
+                {
+                    *lock = Some(sb_model::SqlLock::Share);
+                }
+            }
+        }
+        let locked = generate(&p).unwrap();
+        let locked = file(&locked, "services/orders/src/flows/api.rs");
+        let locked = locked.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            locked.contains("\\\"deleted_at\\\" IS NULL LIMIT 1 FOR SHARE\""),
+            "{locked}"
+        );
         // A table without these keeps its plain statements.
         let plain = generate(&sample::orders()).unwrap();
         let plain = file(&plain, "services/orders/src/flows/api.rs");

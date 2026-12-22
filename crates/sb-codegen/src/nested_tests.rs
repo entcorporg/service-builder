@@ -463,3 +463,51 @@ fn a_filter_compares_an_aggregate_of_the_row_with_one_of_its_columns() {
         assert!(!q.contains("__field"), "{q}");
     }
 }
+
+/// The showcase with `lock` set on every SQL step whose operation is `op`.
+fn locked(op: &str, lock: &str) -> sb_model::Project {
+    fn walk(v: &mut serde_json::Value, op: &str, lock: &str) {
+        match v {
+            serde_json::Value::Object(o) => {
+                if o.get("type").is_some_and(|t| t == "sql") && o.get("op").is_some_and(|x| x == op)
+                {
+                    o.insert("lock".into(), lock.into());
+                }
+                o.values_mut().for_each(|v| walk(v, op, lock));
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|v| walk(v, op, lock)),
+            _ => {}
+        }
+    }
+    let mut v = serde_json::to_value(sample::showcase()).unwrap();
+    walk(&mut v, op, lock);
+    serde_json::from_value(v).unwrap()
+}
+
+#[test]
+fn a_locked_select_locks_the_rows_of_its_own_table_until_the_commit() {
+    for (lock, clause) in [("share", "FOR SHARE"), ("update", "FOR NO KEY UPDATE")] {
+        let p = locked("select", lock);
+        let diagnostics = sb_model::validate(&p);
+        assert!(!sb_model::has_errors(&diagnostics), "{diagnostics:?}");
+        let files = generate(&p).unwrap();
+        // With joins, only the table of the step: a left join could not be locked at all.
+        let select = query(text(&files, LIST_SQL), "SELECT_PURCHASE_ORDERS_N7");
+        assert!(
+            select.ends_with(&format!(r#" {clause} OF "purchase_orders""#)),
+            "{select}"
+        );
+        // The total is a count, which cannot lock.
+        let count = query(text(&files, LIST_SQL), "COUNT_PURCHASE_ORDERS_N7");
+        assert!(!count.contains(" FOR "), "{count}");
+    }
+}
+
+#[test]
+fn only_a_select_takes_a_lock() {
+    let diagnostics = sb_model::validate(&locked("update", "share"));
+    assert!(
+        diagnostics.iter().any(|d| d.code == "E_SQL_LOCK_OP"),
+        "{diagnostics:?}"
+    );
+}

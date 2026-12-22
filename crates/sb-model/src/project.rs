@@ -2014,6 +2014,10 @@ pub enum Step {
         /// `moreBind` and the cursor only see the rows kept.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filter: Option<SqlExpr>,
+        /// Select: lock the rows read until the transaction ends, so that what the next steps copy from them stays true.
+        /// Only the rows of `table` are locked, not those of its joins or `children`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lock: Option<SqlLock>,
         /// Select converted `into` a schema: for each row, the list of the rows of another table that point to it, read in
         /// one query for the whole page (never one per row). Each fills a repeated field of the schema.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3374,6 +3378,17 @@ impl SqlTest {
     pub fn has_value(self) -> bool {
         !matches!(self, SqlTest::IsNull | SqlTest::IsNotNull)
     }
+}
+
+/// The lock a select takes on the rows it reads, held until the transaction commits. `share` is `FOR SHARE`: nobody
+/// changes or deletes the rows, others may lock them the same way. `update` is `FOR NO KEY UPDATE`: the rows are about
+/// to be written, one transaction at a time, while inserts that reference them still pass.
+// No comment on the variants: the schema would no longer be a plain list of words, and the editor a list to pick from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SqlLock {
+    Share,
+    Update,
 }
 
 /// How a joined table is matched.

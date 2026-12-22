@@ -894,6 +894,13 @@ typé de la colonne au champ, sans *Code Rust* ; la vitrine le montre (`sample::
   requête** (`WHERE clé = ANY($1)`, puis distribution par clé en mémoire) : une liste de N lignes avec une sous-liste coûte deux
   requêtes, pas N + 1 ; une page vide n'en lit aucune. Le lien est une seule paire de colonnes de type simple
   (`E_SQL_CHILD_ON`). Pas de `limit` par parent : tous les enfants des lignes de la page sont lus.
+- **Verrou** (`lock`, sur un `select`) : `share` écrit `FOR SHARE`, `update` écrit `FOR NO KEY UPDATE`. Les lignes lues ne
+  sont plus modifiées ni supprimées par une autre transaction jusqu'au commit du handler : de quoi copier une colonne d'une
+  ligne parente dans les lignes écrites ensuite. Une transaction qui attendait le verrou relit la version validée. Seules les
+  lignes de `table` sont verrouillées (`OF` avec des jointures), ni celles des jointures, ni les sous-listes (`children`), ni
+  les lignes comptées par les agrégats ; aucune ligne lue, aucun verrou (l'absence d'une ligne n'est pas protégée). Qui va
+  écrire la ligne lue prend `update` d'emblée : deux `share` puis deux écritures s'interbloquent. `E_SQL_LOCK_OP` hors d'un
+  `select`.
 - **`op: aggregate`** : `measures` (`[{field, func, expr?, filter?}]`) sur les lignes du bloc (mêmes conditions et jointures
   qu'un select). Sans `groupBy` : **une ligne** vers le schéma `into` (`count/countDistinct/sum/min/max/avg` globaux ;
   `countDistinct` compte les valeurs différentes de `expr`, sans les nulls, en `int64`). Avec `groupBy`

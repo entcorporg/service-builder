@@ -4941,6 +4941,7 @@ fn sql_step(
         last_bind,
         conflict,
         filter,
+        lock,
         // Read through `Step::sql_read` and by the `aggregate` step.
         computed: _,
         aggregates: _,
@@ -5348,6 +5349,17 @@ fn sql_step(
             if offset.is_some() && *many {
                 binds.push(format!("{v}_sql_offset"));
                 sql.push_str(&format!(" OFFSET ${}", binds.len()));
+            }
+            if let Some(lock) = lock {
+                sql.push_str(match lock {
+                    sb_model::SqlLock::Share => " FOR SHARE",
+                    sb_model::SqlLock::Update => " FOR NO KEY UPDATE",
+                });
+                // Without `OF`, every joined table would be locked, and PostgreSQL refuses the side of a left join that
+                // may be null.
+                if joined {
+                    sql.push_str(&format!(" OF {}", quoted(table)));
+                }
             }
             sql
         }

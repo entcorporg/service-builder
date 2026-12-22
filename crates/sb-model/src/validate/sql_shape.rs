@@ -60,6 +60,7 @@ impl Checker<'_> {
             measures,
             dictionary,
             filter,
+            lock,
             ..
         } = step
         else {
@@ -70,6 +71,13 @@ impl Checker<'_> {
                 "E_SQL_FILTER_OP",
                 format!("{path}/filter"),
                 "a filter only exists in a select, a count or an aggregate: an update or a delete uses `where`",
+            );
+        }
+        if *op != SqlOp::Select && lock.is_some() {
+            self.error(
+                "E_SQL_LOCK_OP",
+                format!("{path}/lock"),
+                "only a select takes a lock: an update or a delete already locks the rows it writes",
             );
         }
         if *op != SqlOp::Select

@@ -339,6 +339,7 @@ pub fn orders() -> Project {
                         metric: None,
                     },
                     Step::Sql {
+                        lock: None,
                         id: "h5".into(),
                         op: SqlOp::Insert,
                         table: "orders".into(),
@@ -415,6 +416,7 @@ pub fn orders() -> Project {
                 status: 200,
                 steps: vec![
                     Step::Sql {
+                        lock: None,
                         id: "h6".into(),
                         op: SqlOp::Select,
                         table: "orders".into(),
@@ -678,6 +680,7 @@ pub fn add_single_use_token(p: &mut Project) {
             },
             // Unknown, expired or already used: the same answer, whichever it is.
             Step::Sql {
+                lock: None,
                 id: "t2".into(),
                 op: SqlOp::Update,
                 table: "auth_tokens".into(),
@@ -769,6 +772,7 @@ pub fn add_cleaner_job(p: &mut Project) {
                 metric: None,
             },
             Step::Sql {
+                lock: None,
                 id: "c2".into(),
                 op: SqlOp::Delete,
                 table: "auth_tokens".into(),
@@ -1548,6 +1552,7 @@ pub fn add_totp(p: &mut Project) {
         vec![account, Column::new("secret_sealed", ColumnType::String)],
     ));
     let sql = |id: &str, op: SqlOp, columns: &[&str], values: Vec<Assignment>, missing| Step::Sql {
+        lock: None,
         id: id.into(),
         op,
         table: "two_factor".into(),
@@ -2311,6 +2316,7 @@ pub fn add_cached_account(p: &mut Project) {
         test: Default::default(),
     };
     let sql = |id: &str, op: SqlOp, bind: Option<&str>, values: Vec<Assignment>| Step::Sql {
+        lock: None,
         id: id.into(),
         op,
         table: "profiles".into(),
@@ -3130,6 +3136,7 @@ pub fn add_notes(p: &mut Project) {
                conditions: Vec<SqlCondition>,
                values: Vec<Assignment>,
                bind: Option<&str>| Step::Sql {
+        lock: None,
         id: id.into(),
         op,
         table: "notes".into(),
@@ -3450,6 +3457,7 @@ pub fn add_sql_reads(p: &mut Project) {
             metric: None,
         },
         Step::Sql {
+            lock: None,
             id: "q5".into(),
             op: SqlOp::Select,
             table: "posts".into(),
@@ -3533,6 +3541,7 @@ pub fn add_sql_reads(p: &mut Project) {
 /// An SQL step that reads, with nothing set but what every read has: the caller fills in the rest.
 fn sql_read(id: &str, op: SqlOp, table: &str, bind: &str) -> Step {
     Step::Sql {
+        lock: None,
         id: id.into(),
         op,
         table: table.into(),
@@ -4759,6 +4768,7 @@ pub fn add_basket_lines(p: &mut Project) {
                     metric: None,
                 },
                 Step::Sql {
+                    lock: None,
                     id: "l7".into(),
                     op: SqlOp::Insert,
                     table: "basket_lines".into(),
@@ -4848,6 +4858,7 @@ pub fn add_basket_lines(p: &mut Project) {
 
     let steps = vec![
         Step::Sql {
+            lock: None,
             id: "l9".into(),
             op: SqlOp::Select,
             table: "basket_lines".into(),
