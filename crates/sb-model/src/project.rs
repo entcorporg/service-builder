@@ -3276,8 +3276,8 @@ pub struct SqlAggregate {
 }
 
 /// For each row of a select, the rows of another table of the service that point to it, as a list in a repeated field of
-/// the schema. The rows of the whole page are read in one query (`WHERE key = ANY(...)`), then handed to their row. A
-/// child reads like a select: columns, joins, nested fields, computed fields, aggregates and children of its own. The
+/// the schema. The rows of the whole page are read in one query (`WHERE key = ANY(...)`, `WHERE key = $1` under a
+/// select of one row), then handed to their row. A child reads like a select: columns, joins, nested fields, computed fields, aggregates and children of its own. The
 /// rule of each table (tenant, soft delete) applies.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

@@ -152,6 +152,58 @@ fn the_children_of_a_whole_page_are_read_in_one_query() {
 }
 
 #[test]
+fn the_children_of_a_single_row_are_read_by_an_equality() {
+    let mut p = sample::showcase();
+    let lines = p
+        .message("PurchaseOrderItem")
+        .unwrap()
+        .fields
+        .iter()
+        .find(|f| f.name == "lines")
+        .unwrap()
+        .clone();
+    p.messages
+        .iter_mut()
+        .find(|m| m.name == "PurchaseOrderHead")
+        .unwrap()
+        .fields
+        .push(lines);
+    let child = p.services[0]
+        .routes
+        .iter()
+        .flat_map(|r| &r.steps)
+        .find_map(|s| match s {
+            sb_model::Step::Sql { children, .. } => children.first().cloned(),
+            _ => None,
+        })
+        .unwrap();
+    let route = p.services[0]
+        .routes
+        .iter_mut()
+        .find(|r| r.name == "get_purchase_order")
+        .unwrap();
+    for s in &mut route.steps {
+        if let sb_model::Step::Sql { id, children, .. } = s
+            && id == "d5"
+        {
+            *children = vec![child.clone()];
+        }
+    }
+    let files = generate(&p).unwrap();
+    // One parent row, one key: with `= ANY`, PostgreSQL plans the joins again at every execution.
+    let lines = query(
+        text(&files, ONE_SQL),
+        "SELECT_PURCHASE_ORDER_LINES_D5_LINES",
+    );
+    assert!(
+        lines.contains(r#"WHERE "purchase_order_lines"."po_id" = $1 AND"#),
+        "{lines}"
+    );
+    let flow = text(&files, ONE_FLOW);
+    assert!(flow.contains(".bind(order_lines_keys[0])"), "{flow}");
+}
+
+#[test]
 fn aggregates_and_computed_fields_are_written_in_sql() {
     let files = files();
     let sql = text(&files, LIST_SQL);

@@ -503,6 +503,8 @@ fn row_literal(
 
 /// Reads every list of children of the rows in `rows`: one statement per list for all the rows together, then a map
 /// from the key of a parent to its children. Returns the name of each map, in the order of `read.children`.
+/// `single` says that `rows` is exactly one row: its key is then compared with `=`, a statement whose plan PostgreSQL
+/// keeps, which it does not do for `= ANY` over joins.
 fn children(
     c: &mut Code,
     ctx: &Ctx,
@@ -511,6 +513,7 @@ fn children(
     rows: &str,
     name: &str,
     id: &str,
+    single: bool,
 ) -> Result<Vec<String>, CodegenError> {
     let mut maps = Vec::new();
     for (i, child) in read.children.iter().enumerate() {
@@ -539,14 +542,20 @@ fn children(
         let base = format!("{name}_{}", child.field.replace('.', "_"));
         let cread = child.read();
 
-        // The keys of the whole page are the first parameter; the rest follows as in any select.
-        let mut binds = vec![format!("{base}_keys.clone()")];
+        // The key of the single row, or those of the whole page, are the first parameter; the rest follows as in any
+        // select.
+        let mut binds = vec![match (single, key) {
+            (false, _) => format!("{base}_keys.clone()"),
+            (true, "String") => format!("{base}_keys[0].clone()"),
+            (true, _) => format!("{base}_keys[0]"),
+        }];
         let from = from_clause(ctx, &child.table, &child.joins, &mut binds)?;
-        let mut conds = vec![format!(
-            "{} = ANY($1::{}[])",
-            qualified(&ct.name, cc),
-            sql_type(cc.ty)
-        )];
+        let column = qualified(&ct.name, cc);
+        let mut conds = vec![if single {
+            format!("{column} = {}", super::placeholder(1, cc))
+        } else {
+            format!("{column} = ANY($1::{}[])", sql_type(cc.ty))
+        }];
         conds.extend(rules(ctx, ct, &mut binds)?);
         let resolve = |name: &str| {
             ctx.service
@@ -605,8 +614,13 @@ fn children(
             query.push_str(&format!(".bind({})", sql_bind(b)));
         }
 
+        let of = if single {
+            "of the row"
+        } else {
+            "of the whole page, in one query"
+        };
         c.line(format!(
-            "// {}: the rows of `{}` of the whole page, in one query",
+            "// {}: the rows of `{}` {of}",
             child.field, child.table
         ));
         c.line(format!(
@@ -615,7 +629,16 @@ fn children(
         c.line(format!(
             "let {base}_rows = if {base}_keys.is_empty() {{ Vec::new() }} else {{ {query}.fetch_all(&mut *tx).await? }};"
         ));
-        let inner = children(c, ctx, &cread, item, &format!("{base}_rows"), &base, id)?;
+        let inner = children(
+            c,
+            ctx,
+            &cread,
+            item,
+            &format!("{base}_rows"),
+            &base,
+            id,
+            false,
+        )?;
         let leaves = ctx.service.sql_leaves(&cread);
         let lit = row_literal(ctx, &cread, &leaves, item, "", &inner)?;
         c.line(format!(
@@ -676,7 +699,7 @@ pub(super) fn materialize(
             page.missing
         ));
     }
-    let maps = children(c, ctx, read, msg, &rows, var, id)?;
+    let maps = children(c, ctx, read, msg, &rows, var, id, !page.many)?;
     let leaves = ctx.service.sql_leaves(read);
     let lit = row_literal(ctx, read, &leaves, msg, "", &maps)?;
     if page.many {
