@@ -4,7 +4,8 @@
 
 use eframe::egui::{self, Frame, Margin, RichText, Sense, Stroke, Ui};
 use sb_model::{
-    Consumer, DedupFallback, FieldType, MailBlock, MailRule, MailTemplate, Project, RealtimeConfig,
+    Consumer, DedupFallback, FieldType, MailBlock, MailRule, MailTag, MailTemplate, Project,
+    RealtimeConfig,
 };
 
 use super::common::{choice, commit_entry, empty, field, icon_btn, section, separator};
@@ -60,6 +61,9 @@ pub fn default_rule(p: &Project, topic: &str) -> MailRule {
         sender_company_via: None,
         reply_to: None,
         sender: None,
+        mailbox: None,
+        mailbox_optional: false,
+        tags: vec![],
     }
 }
 
@@ -513,6 +517,48 @@ pub fn rule_settings(app: &mut App, ui: &mut Ui, p: &Project, si: usize, ci: usi
             });
         }
     }
+    let none = "(aucune)".to_string();
+    let selected = rule.mailbox.clone().unwrap_or_else(|| none.clone());
+    if let Some(v) = field(
+        ui,
+        "Boîte mail",
+        "Le champ qui porte la clé d’une boîte mail d’utilisateur (PUT /mailboxes/{clé}) : le mail part de cette boîte.",
+        |ui| choice(ui, ("mail-box", si, &topic), &with_none(&none), &selected),
+    ) {
+        let v = Some(v).filter(|v| *v != none);
+        set_rule(app, &|r| {
+            r.mailbox = v.clone();
+            r.mailbox_optional &= v.is_some();
+        });
+    }
+    if rule.mailbox.is_some()
+        && let Some(v) = field(
+            ui,
+            "Sans boîte",
+            "Sans boîte définie pour la clé, le mail part de l’expéditeur au lieu d’échouer.",
+            |ui| crate::widgets::check(ui, rule.mailbox_optional, "La boîte est facultative"),
+        )
+    {
+        set_rule(app, &|r| r.mailbox_optional = v);
+    }
+    if let Some(v) = field(
+        ui,
+        "Étiquettes",
+        "nom=valeur ou nom={champ}, séparés par des virgules (MAIL_TAGS_FORMAT choisit la plateforme).",
+        |ui| {
+            commit_entry(
+                ui,
+                ("mail-tags", si, &topic),
+                &tags_text(&rule.tags),
+                false,
+                "",
+                false,
+            )
+        },
+    ) {
+        let tags = parse_tags(&v);
+        set_rule(app, &|r| r.tags = tags.clone());
+    }
     let senders = &p.services[si].senders;
     if !senders.is_empty() || rule.sender.is_some() {
         let none = "(adresse du service)".to_string();
@@ -529,6 +575,32 @@ pub fn rule_settings(app: &mut App, ui: &mut Ui, p: &Project, si: usize, ci: usi
             set_rule(app, &|r| r.sender = v.clone());
         }
     }
+}
+
+fn tags_text(tags: &[MailTag]) -> String {
+    let one = |t: &MailTag| match &t.field {
+        Some(field) => format!("{}={{{field}}}", t.name),
+        None => format!("{}={}", t.name, t.value.as_deref().unwrap_or_default()),
+    };
+    tags.iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
+/// What is typed, as it is: the validation says what is wrong with it.
+fn parse_tags(text: &str) -> Vec<MailTag> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            let (name, value) = t.split_once('=').unwrap_or((t, ""));
+            let value = value.trim();
+            let field = value.strip_prefix('{').and_then(|v| v.strip_suffix('}'));
+            MailTag {
+                name: name.trim().to_string(),
+                value: field.is_none().then(|| value.to_string()),
+                field: field.map(|f| f.trim().to_string()),
+            }
+        })
+        .collect()
 }
 
 /// The section of a real-time service in the inspector: the five names it uses, applied when left.

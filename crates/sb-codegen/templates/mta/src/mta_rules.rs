@@ -48,6 +48,25 @@ pub struct EventRule {
     pub reply_to_field: Option<&'static str>,
     /// Expéditeur (`SENDERS`) sous lequel part le mail ; `None` = l'adresse du service.
     pub sender_id: Option<&'static str>,
+    /// Champ qui porte la clé de la boîte mail (`mailbox`) d'où part le mail.
+    pub mailbox_field: Option<&'static str>,
+    /// Sans boîte définie, le mail part de l'expéditeur au lieu d'échouer.
+    pub mailbox_optional: bool,
+    pub tags: &'static [Tag],
+}
+
+/// Une étiquette du mail : son nom, et sa valeur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tag {
+    pub name: &'static str,
+    pub value: TagValue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagValue {
+    Fixed(&'static str),
+    /// Lue dans ce champ de l'événement ; vide, l'étiquette n'est pas posée.
+    Field(&'static str),
 }
 
 /// Un expéditeur déclaré par le projet. La clé DKIM privée n'y est pas : elle vient de l'environnement.
@@ -111,6 +130,26 @@ impl EventRule {
         }
     }
 
+    /// La clé de la boîte mail de cet événement : `None` sans boîte dans la règle, vide si le champ l'est.
+    pub fn mailbox_key<'v>(&self, vars: &'v HashMap<String, Value>) -> Option<&'v str> {
+        let field = self.mailbox_field?;
+        Some(vars.get(field).and_then(Value::as_str).unwrap_or_default())
+    }
+
+    /// Les étiquettes du mail de cet événement.
+    pub fn tags_of(&self, vars: &HashMap<String, Value>) -> Vec<(&'static str, String)> {
+        self.tags
+            .iter()
+            .filter_map(|tag| {
+                let value = match tag.value {
+                    TagValue::Fixed(value) => value,
+                    TagValue::Field(field) => vars.get(field).and_then(Value::as_str)?,
+                };
+                (!value.is_empty()).then(|| (tag.name, crate::tags::clean(value)))
+            })
+            .collect()
+    }
+
     pub fn reply_to<'v>(&self, vars: &'v HashMap<String, Value>) -> Option<&'v str> {
         let field = self.reply_to_field?;
         vars.get(field)
@@ -148,6 +187,9 @@ mod tests {
             sender: SenderName::Default,
             reply_to_field: None,
             sender_id: None,
+            mailbox_field: None,
+            mailbox_optional: false,
+            tags: &[],
         }
     }
 
@@ -219,6 +261,31 @@ mod tests {
         // A rule that names none never reads the event for them.
         assert_eq!(plain.sender_name(&full, "Platform"), "Platform");
         assert_eq!(plain.reply_to(&full), None);
+    }
+
+    #[test]
+    fn the_mailbox_and_the_tags_are_read_from_the_event() {
+        let plain = rule("email", false, DedupFallback::Recipient);
+        let tagged = EventRule {
+            mailbox_field: Some("org"),
+            tags: &[
+                Tag { name: "kind", value: TagValue::Fixed("welcome") },
+                Tag { name: "org", value: TagValue::Field("org") },
+            ],
+            ..plain.clone()
+        };
+        let vars = |value: Value| -> HashMap<String, Value> {
+            value.as_object().unwrap().clone().into_iter().collect()
+        };
+        let full = vars(json!({ "org": "o 1" }));
+        assert_eq!(tagged.mailbox_key(&full), Some("o 1"));
+        assert_eq!(
+            tagged.tags_of(&full),
+            vec![("kind", "welcome".to_string()), ("org", "o_1".to_string())]
+        );
+        assert_eq!(tagged.mailbox_key(&vars(json!({}))), Some(""));
+        assert_eq!(tagged.tags_of(&vars(json!({}))).len(), 1);
+        assert_eq!(plain.mailbox_key(&full), None);
     }
 
     #[test]

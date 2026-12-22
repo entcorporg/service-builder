@@ -1866,6 +1866,56 @@ impl<'a> Checker<'a> {
                 self,
             );
         }
+        if let Some(f) = &rule.mailbox {
+            text(
+                f,
+                format!("{cp}/mail/mailbox"),
+                "the key of the mailbox",
+                self,
+            );
+        } else if rule.mailbox_optional {
+            self.error(
+                "E_MTA_MAILBOX",
+                format!("{cp}/mail/mailboxOptional"),
+                "`mailboxOptional` needs `mailbox`: the field with the key of the mailbox",
+            );
+        }
+        let tag_word = |s: &str, max: usize| {
+            !s.is_empty()
+                && s.len() <= max
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        };
+        if rule.tags.len() > 10 {
+            self.error(
+                "E_MTA_TAG",
+                format!("{cp}/mail/tags"),
+                "a mail has 10 tags at most",
+            );
+        }
+        let mut names = HashSet::new();
+        for (i, tag) in rule.tags.iter().enumerate() {
+            let tp = format!("{cp}/mail/tags/{i}");
+            if !tag_word(&tag.name, 64) || !names.insert(tag.name.as_str()) {
+                self.error(
+                    "E_MTA_TAG",
+                    format!("{tp}/name"),
+                    format!(
+                        "tag name `{}`: unique, 1 to 64 letters, digits, `_` or `-`",
+                        tag.name
+                    ),
+                );
+            }
+            match (&tag.value, &tag.field) {
+                (Some(v), None) if tag_word(v, 128) => {}
+                (None, Some(f)) => text(f, format!("{tp}/field"), "a tag", self),
+                _ => self.error(
+                    "E_MTA_TAG",
+                    format!("{tp}/value"),
+                    "a tag has a `value` (1 to 128 letters, digits, `_` or `-`) or a `field` of the event, not both",
+                ),
+            }
+        }
         if let Some(id) = &rule.sender
             && !senders.iter().any(|s| &s.id == id)
         {
@@ -12068,6 +12118,18 @@ mod tests {
         p.services.iter_mut().find(|s| s.name == "Mailer").unwrap()
     }
 
+    fn rule_of(p: &mut Project) -> &mut MailRule {
+        mailer(p).consumers[0].mail.as_mut().unwrap()
+    }
+
+    fn tag(name: &str, value: Option<&str>, field: Option<&str>) -> MailTag {
+        MailTag {
+            name: name.into(),
+            value: value.map(Into::into),
+            field: field.map(Into::into),
+        }
+    }
+
     fn sender(id: &str) -> MailSender {
         MailSender {
             id: id.into(),
@@ -12290,7 +12352,7 @@ mod tests {
     #[test]
     fn what_a_mail_service_is_made_of_is_checked() {
         type Case<'a> = (&'a str, &'a dyn Fn(&mut Project));
-        let cases: [Case; 24] = [
+        let cases: [Case; 31] = [
             // Fixed code: nothing of its own to draw.
             ("E_MTA_CONTENT", &|p| {
                 mailer(p).jobs.push(Job {
@@ -12327,6 +12389,25 @@ mod tests {
             }),
             ("E_MTA_FIELD", &|p| {
                 mailer(p).consumers[0].mail.as_mut().unwrap().reply_to = Some("nope".into())
+            }),
+            ("E_MTA_MAILBOX", &|p| rule_of(p).mailbox_optional = true),
+            ("E_MTA_FIELD", &|p| {
+                rule_of(p).mailbox = Some("ghost".into())
+            }),
+            ("E_MTA_FIELD", &|p| {
+                rule_of(p).tags = vec![tag("a", None, Some("ghost"))]
+            }),
+            ("E_MTA_TAG", &|p| {
+                rule_of(p).tags = vec![tag("a b", Some("v"), None)]
+            }),
+            ("E_MTA_TAG", &|p| {
+                rule_of(p).tags = vec![tag("a", Some("x\r\ny"), None)]
+            }),
+            ("E_MTA_TAG", &|p| {
+                rule_of(p).tags = vec![tag("a", None, None)]
+            }),
+            ("E_MTA_TAG", &|p| {
+                rule_of(p).tags = vec![tag("a", Some("v"), None), tag("a", Some("w"), None)]
             }),
             ("E_SENDER_UNKNOWN", &|p| {
                 mailer(p).consumers[0].mail.as_mut().unwrap().sender = Some("ghost".into())

@@ -68,6 +68,15 @@ const FIXED: &[(&str, &str)] = &[
     ("src/lib.rs", include_str!("../templates/mta/src/lib.rs")),
     ("src/main.rs", include_str!("../templates/mta/src/main.rs")),
     (
+        "migrations/20261222000001_mailboxes.sql",
+        include_str!("../templates/mta/migrations/20261222000001_mailboxes.sql"),
+    ),
+    (
+        "src/mailbox.rs",
+        include_str!("../templates/mta/src/mailbox.rs"),
+    ),
+    ("src/tags.rs", include_str!("../templates/mta/src/tags.rs")),
+    (
         "src/message/mod.rs",
         include_str!("../templates/mta/src/message/mod.rs"),
     ),
@@ -194,6 +203,7 @@ fn cargo_toml(service: &Service) -> String {
          path = \"src/lib.rs\"\n\
          \n\
          [dependencies]\n\
+         aes-gcm.workspace = true\n\
          anyhow.workspace = true\n\
          async-trait.workspace = true\n\
          axum = {{ workspace = true, features = [\"matched-path\"] }}\n\
@@ -203,7 +213,7 @@ fn cargo_toml(service: &Service) -> String {
          eda-runtime = {{ path = \"../../runtime\" }}\n\
          futures.workspace = true\n\
          hickory-resolver.workspace = true\n\
-         lettre.workspace = true\n\
+         lettre = {{ workspace = true, features = [\"smtp-transport\", \"tokio1-native-tls\"] }}\n\
          mail-auth.workspace = true\n\
          native-tls.workspace = true\n\
          prometheus.workspace = true\n\
@@ -288,9 +298,41 @@ fn event_rules(service: &Service) -> String {
             Some(id) => format!("Some({id:?})"),
             None => "None".to_string(),
         };
+        let mailbox = match &rule.mailbox {
+            Some(field) => format!("Some({field:?})"),
+            None => "None".to_string(),
+        };
+        let tags: String = rule
+            .tags
+            .iter()
+            .map(|t| {
+                let value = match (&t.field, &t.value) {
+                    (Some(field), _) => format!("TagValue::Field({field:?})"),
+                    (None, value) => {
+                        format!(
+                            "TagValue::Fixed({:?})",
+                            value.as_deref().unwrap_or_default()
+                        )
+                    }
+                };
+                format!(
+                    "\n            Tag {{ name: {:?}, value: {value} }},",
+                    t.name
+                )
+            })
+            .collect();
+        let tags = if tags.is_empty() {
+            "&[]".to_string()
+        } else {
+            format!("&[{tags}\n        ]")
+        };
         out.push_str(&format!(
-            "    EventRule {{\n        topic: {:?},\n        recipient_field: {:?},\n        optional_recipient: {},\n        dedup_field: {:?},\n        dedup_fallback: DedupFallback::{fallback},\n        sender: {sender},\n        reply_to_field: {reply_to},\n        sender_id: {sender_id},\n    }},\n",
-            c.topic, rule.recipient, rule.optional_recipient, rule.dedup_field
+            "    EventRule {{\n        topic: {:?},\n        recipient_field: {:?},\n        optional_recipient: {},\n        dedup_field: {:?},\n        dedup_fallback: DedupFallback::{fallback},\n        sender: {sender},\n        reply_to_field: {reply_to},\n        sender_id: {sender_id},\n        mailbox_field: {mailbox},\n        mailbox_optional: {},\n        tags: {tags},\n    }},\n",
+            c.topic,
+            rule.recipient,
+            rule.optional_recipient,
+            rule.dedup_field,
+            rule.mailbox_optional
         ));
     }
     out.push_str("];");
@@ -337,6 +379,8 @@ fn field_tests(project: &Project, service: &Service) -> String {
         let mut fields = vec![rule.recipient.as_str(), rule.dedup_field.as_str()];
         fields.extend(rule.sender_company_via.as_deref());
         fields.extend(rule.reply_to.as_deref());
+        fields.extend(rule.mailbox.as_deref());
+        fields.extend(rule.tags.iter().filter_map(|t| t.field.as_deref()));
         out.push_str(&format!(
             "#[test]\n    fn the_fields_of_{name}_are_in_the_json_of_its_message() {{\n        let json = serde_json::to_value(pb::{message}::default()).unwrap();\n        for field in {fields:?} {{\n            assert!(json.get(field).is_some(), \"{{field}} is not in {{json}}\");\n        }}\n    }}\n\n    ",
             name = c.name,

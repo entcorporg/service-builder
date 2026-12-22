@@ -12,7 +12,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    message,
+    mailbox, message,
     metrics::{self, DELIVERIES, DELIVERY_DURATION},
     mta::{dkim, dns, smtp},
     template::{EmailEvent, TemplateEngine},
@@ -209,8 +209,37 @@ async fn process_job(
     let vars = payload_to_map(&job.payload)?;
     let rendered = templates.render(&event, &vars)?;
 
+    // La boîte mail de l'utilisateur, si la règle en demande une.
+    let rule = event.rule();
+    let mailbox = mailbox::of_event(
+        &state.db,
+        state.config.mailboxes.as_ref(),
+        rule.mailbox_key(&vars),
+        rule.mailbox_optional,
+    )
+    .await?;
+    let tags = state.config.tags_format.headers(&rule.tags_of(&vars));
+
     // 5. Construire le nom d'affichage du destinataire depuis le payload
     let display_name = build_display_name(&vars);
+    if let Some(mailbox) = mailbox {
+        // Le serveur de la boîte signe le mail : pas de DKIM ici.
+        let domain = mailbox.email.rsplit('@').next().unwrap_or_default();
+        let msg = message::build(
+            &mailbox.email,
+            &mailbox.name,
+            recipient,
+            display_name.as_deref(),
+            event.reply_to(&vars),
+            &rendered.subject,
+            &rendered.html,
+            &rendered.text,
+            domain,
+        )?;
+        let raw = [tags.as_bytes(), &msg.raw].concat();
+        mailbox.deliver(recipient, &raw).await?;
+        return Ok(msg.message_id);
+    }
     // L'expéditeur est fixé par la règle de l'événement (jamais par le payload) ; inconnu = échec définitif.
     let identity = state.config.identity(event.sender_id())?;
     let sender_name = event.sender_name(&vars, &identity.name);
@@ -230,8 +259,9 @@ async fn process_job(
     )?;
 
     // 7. Signer avec DKIM (la clé de l'expéditeur)
+    let raw = [tags.as_bytes(), &msg.raw].concat();
     let signed = dkim::sign(
-        &msg.raw,
+        &raw,
         &identity.dkim_private_key_pem,
         &identity.dkim_domain,
         &identity.dkim_selector,
@@ -297,6 +327,10 @@ enum Retry {
 pub(crate) fn is_permanent(e: &anyhow::Error) -> bool {
     e.downcast_ref::<crate::core::config::UnknownSender>()
         .is_some()
+        || e.downcast_ref::<mailbox::UnknownMailbox>().is_some()
+        // Refus définitif du serveur de la boîte (identifiants, adresse).
+        || e.downcast_ref::<lettre::transport::smtp::Error>()
+            .is_some_and(|e| e.is_permanent())
 }
 
 async fn fail_now(db: &PgPool, id: Uuid, reason: &str) -> Result<Retry> {

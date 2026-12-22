@@ -597,6 +597,13 @@ fn mta_doc(svc: &Service) -> String {
     for c in &svc.consumers {
         s.push_str(&format!("- mails `{}`\n", c.topic));
     }
+    let rules = || svc.consumers.iter().filter_map(|c| c.mail.as_ref());
+    if rules().any(|r| r.mailbox.is_some()) {
+        s.push_str("\n### User mailboxes\n\nSet `MAILBOX_KEY` (encrypts the passwords) and `MAILBOX_API_TOKEN`, 32 characters at least each. The application defines a mailbox with `PUT /mailboxes/{key}` (`Authorization: Bearer <token>`, body `{\"email\", \"name\", \"host\", \"port\", \"security\": \"starttls\"|\"tls\", \"username\", \"password\"}`; `GET`, `DELETE`, `GET /mailboxes`). Keep these routes off the public network. In development, `MAILBOX_ALLOW_INSECURE=true` allows `security: none` and any port (Mailpit).\n");
+    }
+    if rules().any(|r| !r.tags.is_empty()) {
+        s.push_str("\n### Tags\n\n`MAIL_TAGS_FORMAT` picks the headers of the sending platform: `header` (default), `ses`, `mailgun`, `postmark`, `sendgrid`, `brevo`.\n");
+    }
     if !svc.senders.is_empty() {
         s.push_str("\n### Senders\n\nA mail rule with `sender` leaves from that address and is signed with its own DKIM key; the sender is fixed by the event's rule, never by the payload. A rule naming a sender that is not loaded fails for good (no fallback to `SMTP_FROM_EMAIL`).\n\n");
         for sd in &svc.senders {

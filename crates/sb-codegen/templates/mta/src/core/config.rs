@@ -55,6 +55,12 @@ pub struct Config {
     /// Par identifiant : adresse, nom et identité DKIM propres. Les clés viennent de
     /// `SENDER_<ID>_DKIM_PRIVATE_KEY_PATH` ou `SENDER_<ID>_DKIM_PRIVATE_KEY_PEM`.
     pub senders: HashMap<String, Identity>,
+
+    // ── Boîtes mail des utilisateurs et étiquettes ────────────────────────────
+    /// Chargé (`MAILBOX_KEY`, `MAILBOX_API_TOKEN`) dès qu'un événement part d'une boîte mail.
+    pub mailboxes: Option<crate::mailbox::Settings>,
+    /// `MAIL_TAGS_FORMAT`.
+    pub tags_format: crate::tags::TagsFormat,
 }
 
 /// Ce qui sort dans un mail : l'adresse `From`, le nom affiché et l'identité DKIM qui signe.
@@ -139,8 +145,18 @@ impl Config {
         let smtp_from_name = env::var("SMTP_FROM_NAME").context("SMTP_FROM_NAME manquant")?;
         let senders = Self::load_senders(&smtp_from_name)?;
 
+        let uses_mailboxes = crate::mta_rules::EVENT_RULES
+            .iter()
+            .any(|r| r.mailbox_field.is_some());
+
         Ok(Config {
             senders,
+            mailboxes: uses_mailboxes
+                .then(crate::mailbox::Settings::from_env)
+                .transpose()?,
+            tags_format: crate::tags::TagsFormat::parse(
+                &env::var("MAIL_TAGS_FORMAT").unwrap_or_default(),
+            )?,
             server_port: env::var("SERVER_PORT")
                 .unwrap_or_else(|_| "::SERVER_PORT::".into())
                 .parse()
@@ -224,6 +240,8 @@ mod tests {
             worker_batch_size: 1,
             worker_concurrency: 1,
             senders,
+            mailboxes: None,
+            tags_format: Default::default(),
         }
     }
 

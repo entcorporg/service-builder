@@ -988,6 +988,30 @@ pub struct MailRule {
     /// it, the service's own address (`SMTP_FROM_EMAIL`) is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<String>,
+    /// A text field with the key of a user's mailbox (defined at run time by `PUT /mailboxes/{key}`): the mail leaves
+    /// from that mailbox, through its own SMTP server. A key with no mailbox fails the mail, unless `mailboxOptional`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox: Option<String>,
+    /// Without a mailbox for the event, the mail leaves from `sender` (or the service's address) instead of failing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mailbox_optional: bool,
+    /// The tags of the mail, for the mail platforms that sort and measure by tag (`MAIL_TAGS_FORMAT`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<MailTag>,
+}
+
+/// A tag of a mail: a name with either a fixed `value` or the `field` of the event it is read from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MailTag {
+    /// `[A-Za-z0-9_-]`, 64 characters at most.
+    pub name: String,
+    /// `[A-Za-z0-9_-]`, 128 characters at most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// A text field of the event; other characters than those of `value` become `_`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
 }
 
 /// An address a `mta` can send from besides its own, with its own DKIM identity. The private key is not in the project:

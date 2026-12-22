@@ -88,7 +88,12 @@ async fn main() -> Result<()> {
     let http_addr = format!("0.0.0.0:{}", config.server_port);
     let metrics_access =
         MetricsAccess::new(config.metrics_token.as_deref(), config.metrics_allow_open);
-    let app = routes::build(db.clone(), metrics_access).layer(TraceLayer::new_for_http());
+    let mut app = routes::build(db.clone(), metrics_access);
+    // Les boîtes mail des utilisateurs, seulement si un événement part de l'une d'elles.
+    if let Some(mailboxes) = &config.mailboxes {
+        app = app.merge(mta_service::mailbox::router(db.clone(), mailboxes.clone()));
+    }
+    let app = app.layer(TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(&http_addr)
         .await
         .with_context(|| format!("bind HTTP {http_addr}"))?;

@@ -1309,6 +1309,21 @@ identité exigée échoue, est retenté puis **parqué sur `<topic>.dlq`** au li
 comme le JSON de son schéma (les contrats dérivent `serde` pour ces messages), donc un champ `timestamp` n'y est pas encore
 permis (`E_MTA_EVENT_FIELD`).
 
+**La boîte mail de l'utilisateur** (`mail.mailbox`, `mailboxOptional`) : un champ de l'événement porte la clé d'une boîte, et
+le mail part de l'adresse de cette boîte, par son serveur SMTP, avec authentification (pas de DKIM du service : ce serveur
+signe). Les boîtes ne sont pas dans le projet : l'application les définit par `PUT /mailboxes/{key}` (`GET`, `DELETE`,
+`GET /mailboxes` ; `Authorization: Bearer $MAILBOX_API_TOKEN`), corps `{email, name, host, port, security: starttls|tls,
+username, password}` (`password` omis à la mise à jour = gardé, jamais rendu). Le mot de passe est chiffré en AES-256-GCM
+(`MAILBOX_KEY`). Une CRUD et non un topic : un secret publié dans Kafka resterait dans la rétention et les `.dlq`. Sans boîte
+pour la clé, le mail échoue pour de bon, ou part de l'expéditeur avec `mailboxOptional`. `security: none` et un port autre que
+25, 465, 587, 2525 demandent `MAILBOX_ALLOW_INSECURE=true` (développement). Les routes n'existent que si un événement a
+`mailbox` ; elles sont sur le port HTTP interne du service, à ne pas publier. Limites : pas d'OAuth2 (mot de passe ou mot de
+passe d'application), et un rebond revient à la boîte de l'utilisateur, pas au service.
+
+**Les étiquettes** (`mail.tags`, `{name, value}` ou `{name, field}`) deviennent des en-têtes SMTP selon `MAIL_TAGS_FORMAT` :
+`header` (défaut, `X-Tag: nom=valeur`), `ses`, `mailgun`, `postmark`, `sendgrid`, `brevo`. Les valeurs sont réduites à
+`[A-Za-z0-9_-]` ; 10 au plus (`E_MTA_TAG`). Postmark et Brevo n'ont qu'une étiquette : la première.
+
 **Les mails** sont copiés dans la table `mail_templates` **au démarrage** s'ils n'y sont pas encore (`ON CONFLICT DO NOTHING`) :
 le worker les relit à chaque cycle, donc un mail modifié **en base** s'applique sans redémarrage et n'est jamais écrasé par
 un redéploiement ; un mail ajouté au projet arrive au démarrage suivant. C'est du code et non une migration `sqlx` : un fichier

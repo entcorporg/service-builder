@@ -34,6 +34,10 @@ impl EmailEvent {
         self.0.sender_id
     }
 
+    pub fn rule(&self) -> &'static EventRule {
+        self.0
+    }
+
     /// Adresse `Reply-To`, si la règle en désigne une et qu'elle est renseignée.
     pub fn reply_to<'v>(&self, vars: &'v HashMap<String, Value>) -> Option<&'v str> {
         self.0.reply_to(vars)
