@@ -7,7 +7,9 @@
 use std::collections::BTreeMap;
 
 use sb_model::names::route_params;
-use sb_model::{BodyFormat, Field, FieldType, Project, RequestSource, Route, Rule, Service, Step};
+use sb_model::{
+    BodyFormat, Field, FieldType, Project, RequestSource, Route, Rule, Service, SqlOp, Step,
+};
 use serde_json::{Map, Value, json};
 
 /// The columns of the CSV that a schema is read from or written as, for the description of the operation.
@@ -331,16 +333,24 @@ fn step_statuses(route: &Route) -> Vec<(u16, String, bool)> {
                 } else {
                     (*error_status, error_message.clone(), false)
                 }),
+                // One row expected, read by a select or given back by a write (its ticked columns).
                 Step::Sql {
-                    op: sb_model::SqlOp::Select,
+                    op,
                     many: false,
                     bind: Some(_),
+                    columns,
                     missing,
                     ..
-                } => Some(match missing {
-                    Some(m) => (m.status, with_code(&m.message, m.code.as_deref()), false),
-                    None => (404, "No row matches".into(), false),
-                }),
+                } if *op == SqlOp::Select || !columns.is_empty() => match (missing, op) {
+                    (Some(m), _) => {
+                        Some((m.status, with_code(&m.message, m.code.as_deref()), false))
+                    }
+                    // An insert always gives its row back.
+                    (None, SqlOp::Select | SqlOp::Update | SqlOp::Delete) => {
+                        Some((404, "No row matches".into(), false))
+                    }
+                    (None, _) => None,
+                },
                 _ => None,
             };
             if let Some((status, message, retry)) = found {
@@ -684,6 +694,58 @@ mod tests {
         // `lenient` fields are left out of `required`.
         let required = body["required"].as_array().cloned().unwrap_or_default();
         assert!(!required.contains(&json!("lines")));
+    }
+
+    #[test]
+    fn the_missing_answer_of_a_write_is_a_status_of_the_route() {
+        use sb_model::SqlMissing;
+
+        let mut project = sample::showcase();
+        let (path, method) = {
+            let route = project.services[0]
+                .routes
+                .iter_mut()
+                .find(|r| r.name == "get_order")
+                .unwrap();
+            let read = route
+                .steps
+                .iter_mut()
+                .find(|s| matches!(s, Step::Sql { .. }))
+                .unwrap();
+            if let Step::Sql { op, missing, .. } = read {
+                *op = SqlOp::Update;
+                *missing = Some(SqlMissing {
+                    status: 409,
+                    message: "already handled".into(),
+                    code: Some("NOT_EDITABLE".into()),
+                });
+            }
+            (route.path.clone(), route.method.as_str().to_lowercase())
+        };
+        let responses = |project: &Project| {
+            openapi(project, &project.services[0]).unwrap()["paths"][path.as_str()][method.as_str()]
+                ["responses"]
+                .clone()
+        };
+        let found = responses(&project);
+        assert_eq!(
+            found["409"]["description"],
+            "already handled (code `NOT_EDITABLE`)"
+        );
+        assert!(found.get("404").is_none(), "{found}");
+
+        // Without it, a row that is not there is the 404 of the table.
+        let route = project.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "get_order")
+            .unwrap();
+        for step in &mut route.steps {
+            if let Step::Sql { missing, .. } = step {
+                *missing = None;
+            }
+        }
+        assert_eq!(responses(&project)["404"]["description"], "No row matches");
     }
 
     #[test]
