@@ -1037,6 +1037,21 @@ mod tests {
         // A maximum is null without a row: the field must be optional. An average is a double.
         assert_eq!(with(|a| a.func = SqlAggFunc::Max), ["E_SQL_INTO_FIELD"]);
         assert_eq!(with(|a| a.func = SqlAggFunc::Avg), ["E_SQL_INTO_FIELD"]);
+        // A distinct count needs a value, of any type, and is an integer that is never null.
+        assert_eq!(
+            with(|a| {
+                a.func = SqlAggFunc::CountDistinct;
+                a.expr = None;
+            }),
+            ["E_SQL_AGG_FUNC"]
+        );
+        assert_eq!(
+            with(|a| {
+                a.func = SqlAggFunc::CountDistinct;
+                a.expr = Some(column("sku"));
+            }),
+            Vec::<String>::new()
+        );
         // A field the schema does not have.
         assert!(with(|a| a.field = "nope".into()).contains(&"E_SQL_INTO_FIELD".to_string()));
     }

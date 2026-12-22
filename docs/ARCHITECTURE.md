@@ -891,7 +891,8 @@ typé de la colonne au champ, sans *Code Rust* ; la vitrine le montre (`sample::
   requêtes, pas N + 1 ; une page vide n'en lit aucune. Le lien est une seule paire de colonnes de type simple
   (`E_SQL_CHILD_ON`). Pas de `limit` par parent : tous les enfants des lignes de la page sont lus.
 - **`op: aggregate`** : `measures` (`[{field, func, expr?, filter?}]`) sur les lignes du bloc (mêmes conditions et jointures
-  qu'un select). Sans `groupBy` : **une ligne** vers le schéma `into` (`count/sum/min/max/avg` globaux). Avec `groupBy`
+  qu'un select). Sans `groupBy` : **une ligne** vers le schéma `into` (`count/countDistinct/sum/min/max/avg` globaux ;
+  `countDistinct` compte les valeurs différentes de `expr`, sans les nulls, en `int64`). Avec `groupBy`
   (`[{field, expr}]`) : une **liste** (`many`, une ligne par groupe, triée par ses clés), ou, avec `dictionary: true`, un
   **dictionnaire** clé → valeur (une clé, une mesure qui n'est jamais nulle) dans une variable `map<string, V>`. Un regroupement
   par jour d'un fuseau est une clé `bucket`. `E_SQL_AGG_MEASURES`, `E_SQL_AGG_MANY`, `E_SQL_AGG_ROWS` (ni colonnes ni tri ni
@@ -909,7 +910,7 @@ typé de la colonne au champ, sans *Code Rust* ; la vitrine le montre (`sample::
   autre tenant, dictionnaire, jours de Paris (23 h 30 UTC est le lendemain), mesures sur aucune ligne (zéros, maximum nul).
   Non vérifié : de gros volumes (un index sur la colonne du lien d'une table enfant est à l'auteur), et le service entier
   lancé derrière HTTP sur ces deux routes (le code généré compile, ses requêtes sont celles vérifiées).
-- Pas encore : `HAVING`, jointure d'une table à elle-même, `limit` par parent dans une sous-liste, `count(distinct)`.
+- Pas encore : `HAVING`, jointure d'une table à elle-même, `limit` par parent dans une sous-liste.
 
 Les requêtes sont paramétrées (`$1`, `$2`…) : aucune valeur n'est collée dans le SQL. Techniquement, la ligne lue par un
 bloc est un message dérivé (`OrdersRowH6`) que `Project::with_sql_rows` ajoute au projet avant la validation et la

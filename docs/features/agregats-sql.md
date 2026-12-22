@@ -22,7 +22,7 @@ Limite écrite noir sur blanc dans `docs/ARCHITECTURE.md` : « un agrégat ou un
 
 Dans le bloc SQL typé (détail et codes dans `docs/ARCHITECTURE.md`, « Réponses imbriquées et agrégées ») :
 
-- `op: aggregate` : `count`, `sum`, `min`, `max`, `avg` avec filtre, globaux ou par groupe (`groupBy`), en liste ou en dictionnaire, y compris par jour, semaine ou mois d'un fuseau ;
+- `op: aggregate` : `count`, `countDistinct`, `sum`, `min`, `max`, `avg` avec filtre, globaux ou par groupe (`groupBy`), en liste ou en dictionnaire, y compris par jour, semaine ou mois d'un fuseau ;
 - agrégats par ligne d'une lecture (`aggregates`) sur une table enfant, champs calculés (`computed`), sous-objets (`columnAs` avec un chemin) et sous-listes (`children`, une requête pour toute la page) ;
 - les règles `tenantColumn` et `softDelete` de chaque table lue s'appliquent partout.
 
@@ -30,7 +30,7 @@ Exemple : `sb sample showcase`, routes `GET /tenant/purchase-orders` et `GET /te
 
 ## Ce qui reste
 
-`HAVING`, la jointure d'une table à elle-même (alias de table), `count(distinct)`, une limite par parent dans une sous-liste.
+`HAVING`, la jointure d'une table à elle-même (alias de table), une limite par parent dans une sous-liste.
 
 ## Portage vers Rust
 

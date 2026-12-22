@@ -1033,8 +1033,9 @@ pub fn computed(
 
 // ---- the measures of an aggregate ----
 
-const FUNCS: [(&str, SqlAggFunc); 5] = [
+const FUNCS: [(&str, SqlAggFunc); 6] = [
     ("nombre", SqlAggFunc::Count),
+    ("valeurs distinctes", SqlAggFunc::CountDistinct),
     ("somme", SqlAggFunc::Sum),
     ("minimum", SqlAggFunc::Min),
     ("maximum", SqlAggFunc::Max),

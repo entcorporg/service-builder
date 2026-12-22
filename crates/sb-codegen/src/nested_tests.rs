@@ -252,6 +252,48 @@ fn aggregates_and_computed_fields_are_written_in_sql() {
 }
 
 #[test]
+fn distinct_values_are_counted_in_one_read_per_row_and_over_the_rows() {
+    let count_distinct: sb_model::SqlAggFunc =
+        serde_json::from_value(serde_json::json!("countDistinct")).unwrap();
+    let sku = || sb_model::SqlExpr::Column {
+        column: "purchase_order_lines.sku".into(),
+    };
+    let mut p = sample::showcase();
+    for r in &mut p.services[0].routes {
+        for s in &mut r.steps {
+            if let sb_model::Step::Sql {
+                id,
+                aggregates,
+                measures,
+                ..
+            } = s
+            {
+                if id == "n7" {
+                    aggregates[0].func = count_distinct;
+                    aggregates[0].expr = Some(sku());
+                }
+                if id == "d7" {
+                    measures[0].func = count_distinct;
+                    measures[0].expr = Some(sku());
+                }
+            }
+        }
+    }
+    let files = generate(&p).unwrap();
+    let select = query(text(&files, LIST_SQL), "SELECT_PURCHASE_ORDERS_N7");
+    assert!(
+        select.contains(r#"(SELECT count(DISTINCT "purchase_order_lines"."sku") FROM "purchase_order_lines" WHERE "#),
+        "{select}"
+    );
+    let stats = query(text(&files, ONE_SQL), "AGGREGATE_PURCHASE_ORDER_LINES_D7");
+    assert!(
+        stats.contains(r#"(count(DISTINCT "purchase_order_lines"."sku"))::bigint AS "#)
+            && stats.ends_with(r#"WHERE "po_id" = $1 AND "tenant_id" = $2"#),
+        "{stats}"
+    );
+}
+
+#[test]
 fn an_answer_is_composed_of_objects_and_a_list_grows_in_a_loop() {
     let files = files();
     let list = text(&files, LIST_FLOW);

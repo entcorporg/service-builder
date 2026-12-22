@@ -112,7 +112,7 @@ A JSON answer with objects in objects, lists per row and counters is built with 
 | List per row from a child table | `children: [{field, table, on, columns, ...}]` on the select: one query for the whole page, not one per row |
 | Counter or sum per row | `aggregates: [{field, func, table, on, expr?, filter?}]` (`count`, `sum`, `min`, `max`, `avg` over another table) |
 | Computed column | `computed: [{field, expr}]`, a typed `SqlExpr` (`column`, `value`, `arith`, `compare`, `and`, `or`, `not`, `isNull`, `case`, `coalesce`, `bucket`) |
-| Global `count/sum/min/max` | `sql` with `op: aggregate` and `measures`, `into` a schema |
+| Global `count/countDistinct/sum/min/max` | `sql` with `op: aggregate` and `measures`, `into` a schema |
 | `GROUP BY` | `op: aggregate` with `groupBy`: a list (`many`) or, with `dictionary: true`, a `map<string, V>`. Per day in a time zone: a `bucket` key |
 | Object in the answer | an `object` expression in `respond` or `let`; `pageCount(total, size)` for `total_pages` |
 | List filled in a loop | `let` with `repeated` and `mutable` (literal `[]`), then `append` in the `forEach` |

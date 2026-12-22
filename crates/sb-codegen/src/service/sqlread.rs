@@ -212,6 +212,7 @@ fn measure_sql(func: SqlAggFunc, expr: Option<&str>, filter: Option<&str>) -> St
         .unwrap_or_default();
     match (func, expr) {
         (SqlAggFunc::Count, _) => format!("count(*){filter}"),
+        (SqlAggFunc::CountDistinct, Some(e)) => format!("count(DISTINCT {e}){filter}"),
         (SqlAggFunc::Sum, Some(e)) => format!("COALESCE(sum({e}){filter}, 0)"),
         (f, e) => format!("{}({}){filter}", f.sql(), e.unwrap_or("*")),
     }

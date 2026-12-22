@@ -477,8 +477,9 @@ pub fn aggregate_type(func: SqlAggFunc, of: Option<SqlTy>) -> Result<SqlTy, Stri
     match (func, of) {
         (SqlAggFunc::Count, None) => Ok(SqlTy::new(ColumnType::Int64, false)),
         (SqlAggFunc::Count, Some(_)) => {
-            Err("a count counts rows: leave `expr` out (a `filter` keeps some of them)".into())
+            Err("a count counts rows: leave `expr` out (a `filter` keeps some of them), or use `countDistinct` to count the different values".into())
         }
+        (SqlAggFunc::CountDistinct, Some(_)) => Ok(SqlTy::new(ColumnType::Int64, false)),
         (f, None) => Err(format!("`{}` needs a value (`expr`)", f.sql())),
         (SqlAggFunc::Sum, Some(t)) if is_numeric(t.ty) => Ok(SqlTy::new(
             match t.ty {

@@ -3212,13 +3212,15 @@ pub struct SqlComputed {
     pub expr: SqlExpr,
 }
 
-// What an aggregate computes. `count` counts the rows; `sum` adds a number (0 when there is no row: an int64 for whole
+// What an aggregate computes. `count` counts the rows; `countDistinct` counts the different values of `expr` (null is
+// not one; an int64, 0 when there is no row); `sum` adds a number (0 when there is no row: an int64 for whole
 // numbers, a double otherwise); `min` and `max` keep the type of the value and `avg` is a double, all three null when
 // there is no row (an optional field).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum SqlAggFunc {
     Count,
+    CountDistinct,
     Sum,
     Min,
     Max,
@@ -3226,9 +3228,11 @@ pub enum SqlAggFunc {
 }
 
 impl SqlAggFunc {
+    /// The name of the SQL function (`countDistinct` is `count(DISTINCT ..)`: its own name, for the messages).
     pub fn sql(self) -> &'static str {
         match self {
             SqlAggFunc::Count => "count",
+            SqlAggFunc::CountDistinct => "countDistinct",
             SqlAggFunc::Sum => "sum",
             SqlAggFunc::Min => "min",
             SqlAggFunc::Max => "max",
