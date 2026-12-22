@@ -167,7 +167,21 @@ flowchart LR
   N -. "gRPC CancelOrder" .-> O
 ```
 
-- **Fragments** : un service peut porter `"fragments":[{"name":"garde","steps":[...]}]` ; `{"type":"include","id":"g1","fragment":"garde"}` joue ces étapes sur place (ce qu'elles lient reste visible après). Le validateur et le générateur travaillent sur une copie dépliée (les étapes d'un fragment prennent l'id `<include>__<étape>`) ; une erreur dans un fragment s'affiche sur l'`include`. Un fragment peut en inclure un autre, jamais lui-même. Limite : un fragment jamais inclus n'est pas vérifié.
+- **Canevas** : un nœud déplacé est aimanté par les autres : à moins de 8 pixels (quel que soit le zoom), un de ses bords s'aligne sur un bord d'un autre nœud, son milieu sur un milieu (les flèches joignent les milieux : alignés, elles sont droites) ; la ligne d'alignement s'affiche pendant le geste et **Alt** déplace librement (`Graph::snap`). Un service temps réel ne consomme aucun topic : son nœud liste les événements que les étapes `publishLive` lui envoient par le pub/sub (`LIVE <événement>`), et une flèche en pointillés (« temps réel ») part de chaque service qui en envoie.
+- **Mesures (`metric`)** : toute étape (sauf `include`) accepte `"metric": "<nom>"` (minuscules, chiffres, `_`). Chaque exécution compte alors dans `sb_step_runs_total{service, step, outcome}` (`ok` : le flux a continué ; `stopped` : l'étape l'a terminé, par une erreur, un refus ou une réponse) et sa durée dans l'histogramme `sb_step_duration_seconds{service, step}` (bornes de 1 ms à 10 s). Deux étapes du même nom s'additionnent dans la même série. Le générateur entoure le code de l'étape de `eda_runtime::metrics::measure("<nom>")` … `.done()` : un `?` ou un `return` entre les deux lâche le garde, compté `stopped`. Rien n'est mesuré tant que le projet ne dit pas où vont les chiffres : `"metrics":{"exporters":["prometheus","otlp","loki"]}` à sa racine (panneau du projet, section « Métriques »), sinon `W_METRIC_NO_EXPORTER`. Les chiffres sont en mémoire, par instance (`runtime/src/metrics.rs`, feature `metrics`, `metrics-push` pour OTLP et Loki) :
+  - **Prometheus** : `GET /metrics` sur un port à part, `METRICS_PORT` (9464 + rang du service), protégé comme celui des services prêts à l'emploi (`Authorization: Bearer $METRICS_TOKEN`, ou `METRICS_ALLOW_OPEN=true`).
+  - **OpenTelemetry** : OTLP/HTTP en JSON vers `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` ou `OTEL_EXPORTER_OTLP_ENDPOINT` + `/v1/metrics`, toutes les `OTEL_METRIC_EXPORT_INTERVAL` ms, en-têtes `OTEL_EXPORTER_OTLP_HEADERS` ; métriques `sb.step.runs` (somme cumulative) et `sb.step.duration` (histogramme), ressource `service.name`.
+  - **Loki** : une ligne `{"duration_ms": …, "trace_id": "…"}` par exécution (le `trace_id` de la requête, s'il y en a une) dans le flux `{service, step, outcome, source="sb_step"}`, poussée vers `LOKI_URL` toutes les `LOKI_PUSH_EVERY_MS` (2000) ; `LOKI_TENANT`, `LOKI_AUTH` ; 10 000 lignes en attente au plus.
+  - Limites : pas d'étiquettes libres par étape, pas de spans exportés (seul l'identifiant de trace suit la requête, voir ci-dessous) ; le compose généré ne câble pas ces variables ni un Prometheus, c'est au déploiement de le faire.
+- **Trace d'une requête** (`eda_runtime::trace`, source : `templates/runtime/trace.rs`, avec ses tests) : chaque requête a un identifiant qui la suit d'un service à l'autre, au format W3C `traceparent` (`00-<trace id>-<span id>-01`). Rien à modéliser, c'est toujours actif.
+  - **Entrées** : l'en-tête `traceparent` d'une requête HTTP (middleware `traced`, couche la plus externe du routeur), la métadonnée `traceparent` d'un appel gRPC, l'en-tête `traceparent` d'un enregistrement Kafka (`eda_runtime::consume`). Absent ou invalide : une trace neuve. Chaque exécution d'un job périodique a aussi la sienne.
+  - **Pendant** : la requête tourne dans un span `tracing` (`Trace::span`, posé avec `.instrument(...)`). Toutes ses lignes de log portent `request{trace_id=…}` ; `eda_runtime::trace::current()` relit la trace.
+  - **Sorties** : la réponse HTTP porte `traceparent` ; les étapes `httpCall` et la passerelle GraphQL l'envoient (un en-tête du même nom posé par l'étape le remplace) ; les clients gRPC vers les autres services l'ajoutent (intercepteur dans `app/ctx.rs`) ; un événement mis dans l'outbox garde le `traceparent` de la requête (colonne `outbox.traceparent`, ajoutée au démarrage) et le relais le publie en en-tête Kafka, y compris vers la DLQ.
+  - **Tâches lancées** : `tokio::spawn(travail)` sort du span, la tâche perd la trace (logs sans `trace_id`, rien de propagé). Il faut lui passer le span : `eda_runtime::trace::spawn(travail)` ou `tokio::spawn(travail.in_current_span())` ; pour `spawn_blocking`, `eda_runtime::trace::blocking(|| …)` (le hachage des mots de passe le fait). Aucune étape générée ne lance de tâche pour une requête aujourd'hui ; les tâches de fond (relais de l'outbox, consommateurs, exporteurs) n'appartiennent à aucune requête.
+  - Le span reste actif quel que soit `RUST_LOG` (même `off`, ou un filtre par cible) : la propagation ne dépend pas du niveau de log. En revanche une ligne n'affiche `trace_id` que si le filtre laisse passer la cible `eda_runtime::trace` (`RUST_LOG=info,orders=debug` oui, `RUST_LOG=orders=debug` seul non).
+  - Limites : les services prêts à l'emploi (mailer, temps réel) ne lisent ni n'écrivent `traceparent` ; pas d'export de spans vers un collecteur.
+- **Fragments partagés** : le projet porte aussi, à sa racine, `"fragments":[...]` : des fragments que l'`include` de **n'importe quel service** joue (la vérification du jeton commune à tous). Chaque service en reçoit sa copie dépliée, il n'y a pas de code commun à l'exécution. Un fragment partagé n'inclut que des fragments partagés ; un nom désigne un seul fragment (un service ne peut pas en avoir un du nom d'un partagé, `E_FRAGMENT_DUPLICATE`). Dans l'éditeur ils s'écrivent dans le panneau du projet (rien de sélectionné sur le canevas, section « Fragments partagés »), et l'étape « Fragment » choisit dans une liste ceux du service puis les partagés. Copier un service emporte les fragments partagés qu'il joue.
+- **Fragments** : un service peut porter `"fragments":[{"name":"garde","steps":[...]}]` ; `{"type":"include","id":"g1","fragment":"garde"}` joue ces étapes sur place (ce qu'elles lient reste visible après). Le validateur et le générateur travaillent sur une copie dépliée (les étapes d'un fragment prennent l'id `<include>__<étape>`) ; une erreur dans un fragment s'affiche sur l'`include`. Un fragment peut en inclure un autre, jamais lui-même. Limite : un fragment jamais inclus n'est pas vérifié. **Ce qu'un fragment peut lire** est ce que lui donne chaque handler qui le joue, à l'endroit de l'`include` : `input` et ses champs, et ce qui a tourné avant. L'éditeur propose donc, dans un fragment, ce que **tous** ses `include` donnent avec le même type (`input.token` dès que chaque route qui le joue a un texte `token` dans sa requête, même si les schémas diffèrent ; `input` entier seulement s'ils partagent un schéma) ; tant qu'aucune route ne le joue, il propose les champs `input` des routes du service. Pour une garde de jeton commune, chaque route déclare donc dans sa requête le même champ (`token`, lu de l'en-tête `Authorization` ou du cookie), et ce que le fragment lie (`claims`) se lit après l'`include`.
 - **Contrats** : un seul `.proto` (package = nom du projet). `protox` le compile en Rust pur, donc **pas de `protoc`**
   à installer. Les noms de topics deviennent des constantes (`topics::ORDERS_CREATED`).
 - **Runtime** (`crates/sb-codegen/templates/runtime`) : écrit tel quel dans chaque export. Il contient tout ce qui
@@ -217,6 +231,16 @@ l'inspecteur), à côté des RPC et des consumers. Une route a une méthode (`GE
 chemin, un schéma `api` de requête, un schéma `api` de réponse, un statut de succès (200, 201 ou 202) et une liste
 d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe par l'outbox).
 
+- **Routes internes** : une route marquée `internal` (page de la route, « Accès : Interne ») est pour les **autres services
+  de la pile**, jamais pour l'extérieur : un JWKS, une recherche qu'un autre service fait. Trois choses en découlent. Le
+  **proxy** ne lui envoie rien : elle sort des chemins publics, et quand un préfixe la couvrirait (`/orders/{id}/sync` sous
+  `/orders`), la règle Traefik l'exclut par méthode et chemin (`&& !(PathRegexp(…) && Method(…))`). Elle n'est **ni dans le
+  document OpenAPI ni dans les mutations GraphQL**. Et le **service lui-même** répond `404` à une requête passée par un
+  proxy, reconnue à ce que le proxy ajoute et qu'un appelant extérieur ne peut pas retirer : `Forwarded`,
+  `X-Forwarded-For` ou `X-Forwarded-Host` ; c'est ce qui la protège derrière un autre proxy que celui de la pile. Les
+  services s'appellent directement, par leur nom (`http://auth:8081/.well-known/jwks.json`), sans ces en-têtes. Une route
+  publique et une interne peuvent partager un chemin (méthodes différentes) : seule l'interne est gardée. Ce n'est **pas
+  une authentification** : tout ce qui est dans le réseau de la pile peut l'appeler.
 - **De la requête au schéma** : `input` est le schéma de requête. Les `{param}` du chemin remplissent le champ du même
   nom (chaîne, booléen, int32 ou int64, obligatoire) ; les autres champs viennent du **corps JSON** (`POST`, `PUT`,
   `PATCH`) ou de la **query string** (`GET`, `DELETE`, champs simples uniquement).
@@ -500,6 +524,25 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
     chaque réplica apprend pour lui-même. Chaque changement d'état est écrit dans le journal (`circuit breaker changed state`) et
     `eda_runtime::resilience::snapshot()` liste les circuits. Limite : l'état n'est **pas** exposé dans `/metrics` (les services
     ordinaires n'en ont pas) ; c'est un prochain pas, avec une route de métriques.
+- **Limite de parallélisme des étapes lourdes** : options `maxConcurrent` et `concurrencyGroup` des étapes dont le travail
+  coûte de la mémoire ou du processeur : `hashPassword` et `verifyPassword` (argon2id : **19 Mio par hachage**, exprès),
+  `passwordStrength` (l'estimateur), `pdfDocument` (le document entier est en mémoire), `objectPut` et `objectGet` (l'objet
+  entier, en base64). Sans limite, cent connexions à la même seconde font 1,9 Gio et l'instance est tuée ; avec
+  `maxConcurrent: 4`, quatre hachages tournent et les autres attendent.
+  - `maxConcurrent` (1 à 10 000, `E_MAX_CONCURRENT`) : au plus autant d'exécutions en même temps **dans une instance**. Les
+    suivantes **attendent leur tour**, dans l'ordre d'arrivée : c'est l'inverse de la cloison d'un appel, parce que le travail
+    est local et finit toujours (une requête en attente ne retient qu'elle-même). Une attente de plus de `LIMIT_WAIT_MS`
+    (10 000 par défaut) est un `503` avec `Retry-After: 1` : l'instance est saturée, mieux vaut ailleurs. Hors route, ce `503`
+    est un échec du consumer (reprise, puis DLQ).
+  - `concurrencyGroup` (minuscules, chiffres, `_`, `-` ; `E_CONCURRENCY_GROUP`) : les étapes du service qui nomment le même
+    groupe **partagent ses places**, et doivent demander le même nombre (`E_CONCURRENCY_GROUP_SIZE`). C'est ce qui borne
+    vraiment la mémoire : `hashPassword` (inscription, changement de mot de passe) et `verifyPassword` (connexion) dans le
+    groupe `argon2` à 4 places ne font jamais plus de 4 hachages à eux tous, soit 76 Mio. Sans groupe, l'étape a ses places
+    à elle. Un groupe sans `maxConcurrent` est refusé.
+  - Pour `pdfDocument`, la place est tenue **tant que le document vit** (jusqu'à la fin du flux où il est commencé), pas
+    seulement pendant `pdfRender`. Pour les autres, le temps de l'étape. Une requête abandonnée rend sa place, ou quitte la file.
+  - L'état est en mémoire de chaque instance (`eda_runtime::limit`, livré avec ses tests) : la borne vaut par réplica. La
+    limite du pod se calcule donc ainsi : places × coût d'une exécution, plus le reste du service.
 - **Document AsyncAPI des topics** : `asyncapi.yaml` à la racine de l'export (et dans l'onglet « Code généré »), le pendant événementiel
   du document OpenAPI de chaque service, **dérivé du même modèle** que les handlers et l'outbox. AsyncAPI 3.0, un document pour le
   projet (les topics sont partagés). Un **canal** est un topic : son nom Kafka, ses partitions et réplicas, le champ qui est la
@@ -912,11 +955,28 @@ workspace généré (avec ses propres tests : `cargo test -p eda-runtime`), et v
   - Les clés viennent soit **des graines de ce service** (il vérifie ce qu'il signe), soit du **JWKS du service qui signe**,
     dont l'URL (`http://…`, en réseau interne) est lue dans une variable d'environnement : elle est chargée une fois, puis de
     nouveau quand un jeton nomme un `kid` inconnu (une rotation), au plus toutes les 10 secondes pour qu'un flot de `kid`
-    inventés ne fasse pas charger sans fin. Pas de TLS dans ce client.
+    inventés ne fasse pas charger sans fin. Pas de TLS dans ce client. Troisième source, **un topic** (`source: { kind:
+    "topic", topic }`) : voir « Clés publiées sur un topic » ci-dessous.
   - `jwks` publie les clés publiques dans une variable du schéma API `Jwks` (une liste de `Jwk` : `kty`, `crv`, `alg`, `kid`, `x`),
     que l'éditeur crée au besoin ; une route publique la sert, par exemple `GET /.well-known/jwks.json`. Jamais de paramètre
     privé. La première graine signe : pour une **rotation**, on met la nouvelle en premier et on garde l'ancienne publiée
     jusqu'à l'expiration de ses jetons. Le `kid` dérive de la clé publique, donc il est le même sur toutes les instances.
+    Cette route n'a pas à être publique : marquée **interne** (voir « Routes internes »), seuls les services de la pile la lisent.
+  - **Clés publiées sur un topic** : `jwksPublish: { topic, keyEnvs }` sur le service qui signe (inspecteur, « Clés des
+    jetons (JWKS) » : cocher trouve le topic qui porte des clés ou le crée avec ses deux schémas, `PublishedJwks` et
+    `PublishedJwk`, une partition). Le service publie son JWKS **au démarrage puis toutes les `JWKS_PUBLISH_EVERY_SECS`**
+    (300 par défaut : un topic qui oublie ses vieux enregistrements les contient toujours), hors outbox (rien à voir avec une
+    transaction), enregistrement indexé par le nom du service. L'événement est celui du topic, en protobuf comme tout
+    événement : `keys`, une liste d'un schéma aux textes `kty`, `crv`, `alg`, `kid`, `x` (`E_JWKS_TOPIC_SCHEMA` sinon) ; le
+    service doit être producteur du topic (`E_NOT_PRODUCER`). Les graines publiées sont vérifiées au démarrage.
+    Côté vérification, `verifyJwt` avec la source `topic` : chaque instance lit le topic **depuis son début, sans groupe de
+    consommateurs** (partitions assignées à la main, rien n'est acquitté), garde en mémoire les dernières clés de chaque
+    publieur, et suit les publications. Vérifier un jeton n'appelle personne ; une rotation arrive dès que le publieur
+    redémarre avec ses nouvelles graines. **L'historique est lu jusqu'au bout avant d'être appliqué** : une clé retirée
+    n'est jamais ré-acceptée, pas même l'instant d'un démarrage. Tant qu'aucune clé n'est arrivée, un jeton reçoit un `503`
+    avec `Retry-After` (pas un `401` : le jeton est peut-être bon). Personne ne publie sur le topic : `W_JWKS_TOPIC_NO_PUBLISHER`.
+    Plusieurs services peuvent publier sur le même topic ; les clés de l'un ne remplacent pas celles de l'autre. Vérifié
+    contre un Kafka réel : publication, lecture, rotation, lecteur qui démarre tard.
   Vérifié sur le code généré, avec PostgreSQL : connexion (limite de débit, hash lu en base, vérification, cookie, jeton),
   `/whoami` avec le jeton, JWKS qui vérifie le jeton sans la graine ; jeton altéré, absent ou invalide, mauvais mot de passe et
   compte inconnu donnent des réponses identiques. Le jeton lu dans `Authorization: Bearer` ou dans le cookie `access_token`

@@ -367,6 +367,8 @@ fn field_name(key: &str) -> String {
         "start" => "Premier numéro",
         "circuit" => "Disjoncteur (échecs, fenêtre en s, ouverture en s)",
         "maxConcurrent" => "Appels simultanés au plus (cloison)",
+        "concurrencyGroup" => "Groupe qui partage ces places (ex. argon2)",
+        "metric" => "Mesurer sous le nom (optionnel : nombre, durée, issue ; ex. hash_password)",
         "owner" => "Propriétaire (société, compte)",
         "scopes" => "Portées (ex. orders:read)",
         "scope" => "Portée exigée",
@@ -433,7 +435,7 @@ fn field_name(key: &str) -> String {
         "measures" => "Mesures (count, sum, min, max, avg)",
         "dictionary" => "Lier un dictionnaire (clé → valeur)",
         "list" => "Liste (variable modifiable)",
-        "fragment" => "Fragment à jouer",
+        "fragment" => "Fragment à jouer (du service ou partagé)",
         "code" => "Code Rust",
         _ => "",
     };
@@ -681,6 +683,9 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
         // `code` is the Rust of a raw step, but the machine code of the answer for a refusal.
         let name = if is_fail && spec.key == "code" {
             "Code d’erreur".to_string()
+        } else if spec.key == "maxConcurrent" && step.work_limit().is_some() {
+            // Not the bulkhead of a call: the work is local, the next ones wait their turn.
+            "En même temps au plus (les suivants attendent)".to_string()
         } else if let Some(name) = pdf_field_name(&kind_of(step), &spec.key) {
             name.to_string()
         } else {
@@ -1085,7 +1090,10 @@ fn hint(kind: &str) -> &'static str {
 fn allowed(app: &App, list: &[Step], loc: &Loc) -> Vec<&'static str> {
     let has_response = matches!(loc.flow, Flow::Route(_) | Flow::Rpc(_));
     // A fragment is played by routes: it can refuse like one (the guards of a route are its main use).
-    let http = matches!(loc.flow, Flow::Route(_) | Flow::Fragment(_));
+    let http = matches!(
+        loc.flow,
+        Flow::Route(_) | Flow::Fragment(_) | Flow::Shared(_)
+    );
     let has_signature = list.iter().any(|x| matches!(x, Step::VerifyHmac { .. }));
     let has_realtime = app
         .project()
@@ -1157,6 +1165,7 @@ fn loc_key(loc: &Loc) -> String {
         Flow::Consumer(i) => format!("consumer{i}"),
         Flow::Job(i) => format!("job{i}"),
         Flow::Fragment(i) => format!("fragment{i}"),
+        Flow::Shared(i) => format!("shared{i}"),
     };
     let nest: Vec<String> = loc
         .nest

@@ -436,6 +436,7 @@ fn outline(project: &Project) -> Value {
             m.name,
             m.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "),
         )).collect()),
+        "sharedFragments": names(project.fragments.iter().map(|f| format!("{} [{}]", f.name, step_ids(&f.steps))).collect()),
         "topics": names(project.topics.iter().map(|t| format!(
             "{}: {} <- {}", t.name, t.message, t.producers.join(", "),
         )).collect()),

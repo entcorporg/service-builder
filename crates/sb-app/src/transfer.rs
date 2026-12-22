@@ -30,6 +30,9 @@ pub struct Copied {
     pub topics: Vec<Topic>,
     #[serde(default)]
     pub messages: Vec<Message>,
+    /// The shared fragments of the project its steps play.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fragments: Vec<sb_model::Fragment>,
 }
 
 /// What pasting did, for the window to tell.
@@ -73,6 +76,37 @@ pub fn copy(project: &Project, service: &str) -> Option<Copied> {
     let svc = project.service(service)?.clone();
     let mut named = BTreeSet::new();
     strings(&serde_json::to_value(&svc).ok()?, &mut named);
+    // The shared fragments it plays, and the ones those play: what they name comes along too.
+    let mut fragments: Vec<sb_model::Fragment> = vec![];
+    let mut played: Vec<String> = vec![];
+    let includes = |steps: &[sb_model::Step], out: &mut Vec<String>| {
+        for step in steps {
+            step.walk(&mut |s| {
+                if let sb_model::Step::Include { fragment, .. } = s {
+                    out.push(fragment.clone());
+                }
+            });
+        }
+    };
+    for step in svc.handler_steps() {
+        includes(std::slice::from_ref(step), &mut played);
+    }
+    for f in &svc.fragments {
+        includes(&f.steps, &mut played);
+    }
+    while let Some(name) = played.pop() {
+        if svc.fragments.iter().any(|f| f.name == name) || fragments.iter().any(|f| f.name == name)
+        {
+            continue;
+        }
+        if let Some(f) = project.fragments.iter().find(|f| f.name == name) {
+            includes(&f.steps, &mut played);
+            fragments.push(f.clone());
+        }
+    }
+    // In the order of the project.
+    fragments.sort_by_key(|f| project.fragments.iter().position(|g| g.name == f.name));
+    strings(&serde_json::to_value(&fragments).ok()?, &mut named);
     let topics: Vec<Topic> = project
         .topics
         .iter()
@@ -117,6 +151,7 @@ pub fn copy(project: &Project, service: &str) -> Option<Copied> {
             .cloned()
             .collect(),
         topics,
+        fragments,
     })
 }
 
@@ -151,6 +186,7 @@ pub fn paste(project: &mut Project, copied: &Copied) -> Pasted {
         messages: copied.messages.clone(),
         topics: copied.topics.clone(),
         services: vec![copied.service.clone()],
+        fragments: copied.fragments.clone(),
         ..Project::new("")
     };
     let mut renamed = vec![];
@@ -179,7 +215,11 @@ pub fn paste(project: &mut Project, copied: &Copied) -> Pasted {
     let clashes: Vec<String> = part
         .topics
         .iter()
-        .filter(|t| project.topic(&t.name).is_some_and(|there| !same_topic(there, t)))
+        .filter(|t| {
+            project
+                .topic(&t.name)
+                .is_some_and(|there| !same_topic(there, t))
+        })
         .map(|t| t.name.clone())
         .collect();
     for name in clashes {
@@ -199,6 +239,48 @@ pub fn paste(project: &mut Project, copied: &Copied) -> Pasted {
     if name != copied.service.name {
         rename::service(&mut part, &copied.service.name, &name);
     }
+
+    // A shared fragment the project has, identical, is the one the service plays; one that differs from its namesake,
+    // or has the name of a fragment of a service, takes another name. A fragment of the service itself gives way to a
+    // shared one of the project.
+    let names_of = |project: &Project, part: &Project| -> Vec<String> {
+        project
+            .fragments
+            .iter()
+            .chain(project.services.iter().flat_map(|s| &s.fragments))
+            .chain(&part.fragments)
+            .chain(part.services.iter().flat_map(|s| &s.fragments))
+            .map(|f| f.name.clone())
+            .collect()
+    };
+    for i in 0..part.fragments.len() {
+        let name = part.fragments[i].name.clone();
+        let same = project.fragments.iter().any(|f| *f == part.fragments[i]);
+        let taken_there = project
+            .fragments
+            .iter()
+            .chain(project.services.iter().flat_map(|s| &s.fragments))
+            .any(|f| f.name == name);
+        if !same && taken_there {
+            let taken = names_of(project, &part);
+            let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
+            let new = unique(&name, &refs);
+            part.rename_shared_fragment(i, &new);
+            renamed.push((name, new));
+        }
+    }
+    for i in 0..part.services[0].fragments.len() {
+        let name = part.services[0].fragments[i].name.clone();
+        if project.fragments.iter().any(|f| f.name == name) {
+            let taken = names_of(project, &part);
+            let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
+            let new = unique(&name, &refs);
+            part.services[0].rename_includes(&name, &new);
+            part.services[0].fragments[i].name = new.clone();
+            renamed.push((name, new));
+        }
+    }
+    part.fragments.retain(|f| !project.fragments.contains(f));
 
     // A topic the project has: the service produces it there too, if it did.
     let (shared, new_topics): (Vec<Topic>, Vec<Topic>) = std::mem::take(&mut part.topics)
@@ -258,6 +340,7 @@ pub fn paste(project: &mut Project, copied: &Copied) -> Pasted {
         t
     }));
     project.messages.append(&mut part.messages);
+    project.fragments.append(&mut part.fragments);
     project.services.push(svc);
     pasted
 }
@@ -320,6 +403,77 @@ mod tests {
     }
 
     #[test]
+    fn a_copied_service_takes_the_shared_fragments_it_plays() {
+        use sb_model::{Fragment, LogLevel, Step};
+        let log = |id: &str| Step::Log {
+            id: id.into(),
+            level: LogLevel::Info,
+            message: id.into(),
+            metric: None,
+        };
+        let include = |id: &str, fragment: &str| Step::Include {
+            id: id.into(),
+            fragment: fragment.into(),
+        };
+        let mut from = sb_model::sample::orders();
+        from.fragments = vec![
+            Fragment {
+                name: "auth".into(),
+                steps: vec![log("a"), include("r", "roles")],
+            },
+            Fragment {
+                name: "roles".into(),
+                steps: vec![log("b")],
+            },
+            Fragment {
+                name: "unused".into(),
+                steps: vec![log("c")],
+            },
+        ];
+        let name = from.services[0].name.clone();
+        from.services[0].routes[0]
+            .steps
+            .insert(0, include("i", "auth"));
+        let copied = copy(&from, &name).unwrap();
+        let names: Vec<&str> = copied.fragments.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["auth", "roles"]);
+
+        // Into a project that has `roles` identical, `auth` different, and a service with a fragment named `auth2`.
+        let mut to = sb_model::sample::orders();
+        to.fragments = vec![
+            Fragment {
+                name: "roles".into(),
+                steps: vec![log("b")],
+            },
+            Fragment {
+                name: "auth".into(),
+                steps: vec![log("other")],
+            },
+        ];
+        to.services[1].fragments = vec![Fragment {
+            name: "auth2".into(),
+            steps: vec![log("z")],
+        }];
+        let pasted = paste(&mut to, &copied);
+        let names: Vec<&str> = to.fragments.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["roles", "auth", "auth3"]);
+        assert!(
+            pasted
+                .renamed
+                .contains(&("auth".to_string(), "auth3".to_string()))
+        );
+        let svc = to.service(&pasted.service).unwrap();
+        assert!(
+            matches!(&svc.routes[0].steps[0], Step::Include { fragment, .. } if fragment == "auth3")
+        );
+        let errors: Vec<_> = sb_model::validate(&to)
+            .into_iter()
+            .filter(|d| d.code.contains("FRAGMENT"))
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
     fn a_service_is_pasted_into_another_project_with_its_topics_and_schemas() {
         let source = sb_model::sample::orders();
         assert!(errors(&source).is_empty(), "{:?}", errors(&source));
@@ -331,7 +485,11 @@ mod tests {
         let svc = source.service(name).unwrap();
         // Its consumers' topics come along, and only it produces them here.
         for c in &svc.consumers {
-            assert!(copied.topics.iter().any(|t| t.name == c.topic), "{}", c.topic);
+            assert!(
+                copied.topics.iter().any(|t| t.name == c.topic),
+                "{}",
+                c.topic
+            );
         }
         for t in &copied.topics {
             assert!(t.producers.iter().all(|p| p == name));
@@ -363,7 +521,13 @@ mod tests {
         // It produces what the first one produced.
         for t in &copied.topics {
             if t.producers.contains(name) {
-                assert!(other.topic(&t.name).unwrap().producers.contains(&again.service));
+                assert!(
+                    other
+                        .topic(&t.name)
+                        .unwrap()
+                        .producers
+                        .contains(&again.service)
+                );
             }
         }
     }
@@ -389,7 +553,10 @@ mod tests {
                 .collect();
             assert!(missing.is_empty(), "{}: {missing:?}", svc.name);
         }
-        assert!(implied > 0, "the example has no step that needs a schema by its kind");
+        assert!(
+            implied > 0,
+            "the example has no step that needs a schema by its kind"
+        );
     }
 
     #[test]
@@ -421,7 +588,10 @@ mod tests {
             copied.messages[0].fields
         );
         if let Some(topic) = topic {
-            assert_eq!(other.topic(&topic.name).unwrap().partitions, topic.partitions);
+            assert_eq!(
+                other.topic(&topic.name).unwrap().partitions,
+                topic.partitions
+            );
             assert!(other.topic(&format!("{}2", topic.name)).is_some());
         }
         // Only the schema of the project's own topic may now be unused or mismatched: the pasted part stands.

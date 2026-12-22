@@ -28,6 +28,8 @@ mod runtime_csv;
 #[path = "../templates/runtime/pdf.rs"]
 pub mod runtime_pdf;
 mod service;
+#[cfg(test)]
+mod shared_keys_tests;
 mod workspace;
 mod writer;
 
@@ -385,8 +387,10 @@ mod tests {
                 "runtime/src/jobs.rs",
                 "runtime/src/jwt.rs",
                 "runtime/src/lib.rs",
+                "runtime/src/limit.rs",
                 "runtime/src/live.rs",
                 "runtime/src/logic.rs",
+                "runtime/src/metrics.rs",
                 "runtime/src/outbox.rs",
                 "runtime/src/password.rs",
                 "runtime/src/pdf.rs",
@@ -398,6 +402,7 @@ mod tests {
                 "runtime/src/short_id.rs",
                 "runtime/src/time_zone.rs",
                 "runtime/src/totp.rs",
+                "runtime/src/trace.rs",
                 "runtime/src/usage.rs",
                 "runtime/src/validation.rs",
                 "runtime/src/webauthn.rs",
@@ -518,9 +523,38 @@ mod tests {
         assert!(notifications.contains("ctx.orders.clone().cancel_order("));
         let ctx = file(&files, "services/notifications/src/app/ctx.rs");
         assert!(
-            ctx.contains("pub orders: pb::orders_client::OrdersClient<tonic::transport::Channel>")
+            ctx.contains("pub orders: pb::orders_client::OrdersClient<Traced>")
         );
         assert!(ctx.contains("ORDERS_URL"));
+    }
+
+    /// A request is followed by its trace: read where it comes in, sent where it goes out.
+    #[test]
+    fn every_way_in_and_out_carries_the_trace_of_the_request() {
+        let files = generate(&sample::orders()).unwrap();
+        // HTTP: the outermost layer, so that the whole handling of the request is in its span.
+        let http = file(&files, "services/orders/src/transport/http/mod.rs");
+        assert!(http.contains(".layer(axum::middleware::from_fn(traced))\n        .with_state(ctx);"), "{http}");
+        assert!(http.contains("next.run(request).instrument(trace.span()).await"));
+        assert!(http.contains("response.headers_mut().insert(eda_runtime::trace::HEADER, value);"));
+        // gRPC in: the flow and the log of its failure are in the span.
+        let grpc = file(&files, "services/orders/src/transport/grpc.rs");
+        assert!(grpc.contains("let trace = trace_of(&request);"));
+        assert!(grpc.contains(".instrument(trace.span())\n        .await"), "{grpc}");
+        assert!(grpc.find("failed: {e:#}").unwrap() < grpc.find(".instrument(trace.span())").unwrap());
+        // gRPC out: every call of another service sends the trace.
+        let ctx = file(&files, "services/notifications/src/app/ctx.rs");
+        assert!(ctx.contains("OrdersClient::with_interceptor("));
+        assert!(ctx.contains("request.metadata_mut().insert(eda_runtime::trace::HEADER, value);"));
+        // Kafka, the outbox and the outbound calls are the runtime's.
+        let runtime = |name: &str| file(&files, &format!("runtime/src/{name}.rs"));
+        assert!(runtime("lib").contains("trace::subscriber(filter).init();"));
+        assert!(runtime("lib").contains(".instrument(trace.span())"));
+        assert!(runtime("outbox").contains(".bind(crate::trace::traceparent())"));
+        assert!(runtime("http_client").contains("crate::trace::traceparent()"));
+        assert!(runtime("metrics").contains("trace_id: crate::trace::current()"));
+        // No task of the runtime is spawned for a request without its span.
+        assert!(runtime("crypto").matches("spawn_blocking(crate::trace::blocking(").count() == 2);
     }
 
     #[test]
@@ -649,6 +683,7 @@ mod tests {
                     code: "{ pb::OrderView { order_id: input.order_id.clone(), ..Default::default() } }"
                         .into(),
                 },
+                metric: None,
             },
             Step::Respond {
                 id: "r".into(),
@@ -661,7 +696,8 @@ mod tests {
                         field: "status".into(),
                         value: path("view.status"),
                     },
-                ], status: None, cookies: vec![], headers: vec![]},
+                ], status: None, cookies: vec![], headers: vec![],
+                metric: None,},
         ];
         let files = generate(&p).unwrap();
         let api = file(&files, "services/orders/src/flows/api.rs");
@@ -828,6 +864,7 @@ mod tests {
                 },
                 then: vec![delete],
                 otherwise: vec![upsert],
+                metric: None,
             }],
         });
         let d = validate(&p);
@@ -979,6 +1016,7 @@ mod tests {
                 permission: "crm.manage".into(),
                 status: 403,
                 message: "Forbidden".into(),
+                metric: None,
             },
         );
         steps.insert(
@@ -993,6 +1031,7 @@ mod tests {
                 value: Expr::Literal {
                     value: serde_json::json!(["crm.view"]),
                 },
+                metric: None,
             },
         );
         assert_eq!(
@@ -1016,6 +1055,7 @@ mod tests {
                 permission: "".into(),
                 status: 200,
                 message: "".into(),
+                metric: None,
             },
         );
         let codes: Vec<String> = sb_model::validate(&q).into_iter().map(|d| d.code).collect();
@@ -1041,6 +1081,7 @@ mod tests {
                 message: "slow down".into(),
                 code: None,
                 retry_after: Some(Expr::Literal { value: 30.into() }),
+                metric: None,
             },
         );
         let files = generate(&p).unwrap();
@@ -1062,6 +1103,7 @@ mod tests {
                 message: "stock would go negative".into(),
                 code: Some("STOCK_INSUFFISANT".into()),
                 retry_after: None,
+                metric: None,
             },
         );
         for route in &mut p.services[0].routes {
@@ -1111,11 +1153,13 @@ mod tests {
             repeated: false,
             mutable,
             value: lit(0.into()),
+            metric: None,
         };
         let assign = Step::Assign {
             id: "a_total".into(),
             name: "total".into(),
             value: lit(5.into()),
+            metric: None,
         };
         let branch = Step::Branch {
             id: "b".into(),
@@ -1124,6 +1168,7 @@ mod tests {
             },
             then: vec![assign],
             otherwise: vec![],
+            metric: None,
         };
         let mut p = sample::orders();
         p.services[0].routes[1]
@@ -1161,6 +1206,7 @@ mod tests {
             repeated,
             mutable: false,
             value: Expr::Literal { value },
+            metric: None,
         };
         p.services[0].routes[1].steps.splice(
             0..0,
@@ -1217,11 +1263,13 @@ mod tests {
                 Step::RandomToken {
                     id: "a".into(),
                     bind: "token".into(),
+                    metric: None,
                 },
                 Step::Sha256 {
                     id: "b".into(),
                     input: path("token"),
                     bind: "digest".into(),
+                    metric: None,
                 },
                 Step::HashPassword {
                     id: "c".into(),
@@ -1232,6 +1280,9 @@ mod tests {
                         below: 3,
                         inputs: vec![],
                     }),
+                    concurrency_group: None,
+                    max_concurrent: None,
+                    metric: None,
                 },
                 Step::VerifyPassword {
                     id: "d".into(),
@@ -1244,6 +1295,9 @@ mod tests {
                         inputs: vec![path("token")],
                     }),
                     on_fail: None,
+                    concurrency_group: None,
+                    max_concurrent: None,
+                    metric: None,
                 },
                 Step::VerifyPassword {
                     id: "e".into(),
@@ -1254,6 +1308,9 @@ mod tests {
                     bind: "ghost_ok".into(),
                     weakness: None,
                     on_fail: None,
+                    concurrency_group: None,
+                    max_concurrent: None,
+                    metric: None,
                 },
             ],
         );
@@ -1301,6 +1358,7 @@ mod tests {
                 Step::RandomToken {
                     id: "a".into(),
                     bind: "token".into(),
+                    metric: None,
                 },
                 Step::HashPassword {
                     id: "c".into(),
@@ -1311,6 +1369,9 @@ mod tests {
                         below: 3,
                         inputs: vec![],
                     }),
+                    concurrency_group: None,
+                    max_concurrent: None,
+                    metric: None,
                 },
                 Step::VerifyPassword {
                     id: "d".into(),
@@ -1323,6 +1384,9 @@ mod tests {
                         inputs: vec![path("token")],
                     }),
                     on_fail: None,
+                    concurrency_group: None,
+                    max_concurrent: None,
+                    metric: None,
                 },
             ],
         );
@@ -1372,6 +1436,9 @@ mod tests {
                         code: Some("BAD_LOGIN".into()),
                     }),
                 }),
+                concurrency_group: None,
+                max_concurrent: None,
+                metric: None,
             }],
         );
         p.services[0].routes[0].steps.insert(
@@ -1387,6 +1454,7 @@ mod tests {
                     }),
                     fail: None,
                 }),
+                metric: None,
             },
         );
         let v = sb_model::validate(&p);
@@ -2905,6 +2973,7 @@ mod tests {
                 doc: "doc".into(),
                 kind: PdfSeparatorKind::PageBreak,
                 height_mm: 0,
+                metric: None,
             },
         );
         assert_eq!(
@@ -3531,6 +3600,7 @@ mod tests {
                     },
                 }],
                 bind: "renewed".into(),
+                metric: None,
             },
         );
         assert!(
@@ -3730,6 +3800,7 @@ mod tests {
         p.services[1].consumers[0].steps.push(sb_model::Step::Code {
             id: "x".into(),
             code: "let = ;".into(),
+            metric: None,
         });
         assert!(matches!(generate(&p), Err(CodegenError::Invalid(_))));
     }

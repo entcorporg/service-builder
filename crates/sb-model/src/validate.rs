@@ -83,6 +83,7 @@ pub fn validate(project: &Project) -> Vec<Diagnostic> {
         .collect();
     out.dedup();
     out.extend(crate::fragments::diagnostics(project));
+    metrics(project, &mut out);
     out
 }
 
@@ -844,6 +845,7 @@ impl<'a> Checker<'a> {
             self.mta_service(s, &base);
             self.realtime_service(s, &base);
             self.challenge_service(s, &base);
+            self.jwks_publish_service(s, &base);
             if s.compression && (s.kind != ServiceKind::Standard || s.routes.is_empty()) {
                 self.warn(
                     "W_COMPRESSION_UNUSED",
@@ -3410,6 +3412,9 @@ impl<'a> Checker<'a> {
 
     fn step(&mut self, env: &Env, path: &str, step: &Step, scope: &mut Scope) -> bool {
         let p = self.project;
+        if let Some((max, group)) = step.work_limit() {
+            self.work_limit(env, path, max, group);
+        }
         match step {
             Step::Log { message, .. } => {
                 match parse_template(message) {
@@ -3958,6 +3963,23 @@ impl<'a> Checker<'a> {
                     }
                     JwksSource::Url { url_env } => {
                         self.jwt_key_env(&format!("{path}/source/urlEnv"), url_env)
+                    }
+                    JwksSource::Topic { topic } => {
+                        let at = format!("{path}/source/topic");
+                        if self.jwks_topic(topic, &at)
+                            && !p
+                                .services
+                                .iter()
+                                .any(|s| s.jwks_publish.as_ref().is_some_and(|j| j.topic == *topic))
+                        {
+                            self.warn(
+                                "W_JWKS_TOPIC_NO_PUBLISHER",
+                                at,
+                                format!(
+                                    "no service publishes its keys on `{topic}` (the `jwksPublish` of the service that signs): unless something outside the project does, every token is answered a 503"
+                                ),
+                            );
+                        }
                     }
                 }
                 match p.message(schema) {
@@ -5288,6 +5310,132 @@ impl<'a> Checker<'a> {
                 }
                 false
             }
+        }
+    }
+
+    /// The limit of a step whose work is heavy: a count that means something, and a group every step of the service that
+    /// names it agrees on.
+    fn work_limit(&mut self, env: &Env, path: &str, max: Option<u32>, group: Option<&str>) {
+        if let Some(n) = max
+            && !(1..=MAX_CONCURRENT_CALLS).contains(&n)
+        {
+            self.error(
+                "E_MAX_CONCURRENT",
+                format!("{path}/maxConcurrent"),
+                format!("1 to {MAX_CONCURRENT_CALLS} of these run at the same time"),
+            );
+        }
+        let Some(group) = group else {
+            return;
+        };
+        let at = format!("{path}/concurrencyGroup");
+        let named = !group.is_empty()
+            && group.len() <= 64
+            && group.starts_with(|c: char| c.is_ascii_lowercase())
+            && group
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'));
+        if !named {
+            self.error(
+                "E_CONCURRENCY_GROUP",
+                at,
+                format!(
+                    "`{group}` does not name a group: a lowercase letter, then lowercase letters, digits, `_` or `-` (e.g. `argon2`), 64 at most"
+                ),
+            );
+            return;
+        }
+        let Some(max) = max else {
+            self.error(
+                "E_CONCURRENCY_GROUP",
+                at,
+                format!("the group `{group}` shares places: say how many with `maxConcurrent`"),
+            );
+            return;
+        };
+        // Every step of the group asks for the same number of places: the group is made once, with one size.
+        let mut other: Option<u32> = None;
+        for step in env.service.handler_steps() {
+            step.walk(&mut |s| {
+                if let Some((Some(n), Some(g))) = s.work_limit()
+                    && g == group
+                    && n != max
+                {
+                    other = Some(n);
+                }
+            });
+        }
+        if let Some(other) = other {
+            self.error(
+                "E_CONCURRENCY_GROUP_SIZE",
+                format!("{path}/maxConcurrent"),
+                format!(
+                    "the group `{group}` has {other} places in another step and {max} here: the steps of a group ask for the same number"
+                ),
+            );
+        }
+    }
+
+    /// A topic that carries a JWKS: it exists, and its event has the shape of one (`keys`, a list of items with the texts
+    /// of a JWK). Says whether the topic exists.
+    fn jwks_topic(&mut self, topic: &str, path: &str) -> bool {
+        let p = self.project;
+        let Some(t) = p.topic(topic) else {
+            self.error("E_UNKNOWN_TOPIC", path, format!("unknown topic `{topic}`"));
+            return false;
+        };
+        if !p.is_jwks(&t.message) {
+            self.error(
+                "E_JWKS_TOPIC_SCHEMA",
+                path,
+                format!(
+                    "the event of `{topic}` (`{}`) is not a JWKS: it needs `keys`, a list of a schema with the texts `kty`, `crv`, `alg`, `kid` and `x`",
+                    t.message
+                ),
+            );
+        }
+        true
+    }
+
+    /// The keys a service publishes on a topic: a topic it produces, that carries a JWKS, and seeds to read them from.
+    fn jwks_publish_service(&mut self, s: &Service, base: &str) {
+        let Some(cfg) = &s.jwks_publish else {
+            return;
+        };
+        let base = format!("{base}/jwksPublish");
+        if s.kind != ServiceKind::Standard {
+            self.error(
+                "E_JWKS_PUBLISH_KIND",
+                base,
+                "only a service whose flows are drawn signs tokens: a mail or real-time service has no key to publish",
+            );
+            return;
+        }
+        if cfg.key_envs.is_empty() {
+            self.error(
+                "E_JWT_KEYS",
+                format!("{base}/keyEnvs"),
+                "name at least one seed to publish the public key of",
+            );
+        }
+        for (i, k) in cfg.key_envs.iter().enumerate() {
+            self.jwt_key_env(&format!("{base}/keyEnvs/{i}"), k);
+        }
+        let at = format!("{base}/topic");
+        if self.jwks_topic(&cfg.topic, &at)
+            && self
+                .project
+                .topic(&cfg.topic)
+                .is_some_and(|t| !t.producers.contains(&s.name))
+        {
+            self.error(
+                "E_NOT_PRODUCER",
+                at,
+                format!(
+                    "`{}` is not a producer of `{}`: declare it on the topic (draw the arrow from the service to the topic)",
+                    s.name, cfg.topic
+                ),
+            );
         }
     }
 
@@ -7171,11 +7319,21 @@ impl<'a> Checker<'a> {
                     }
                 });
             }
+            // The keys of its tokens, published when the service starts.
+            if let Some(j) = &s.jwks_publish {
+                published.insert((s.name.as_str(), j.topic.as_str()));
+            }
         }
         let consumed: BTreeSet<&str> = p
             .services
             .iter()
-            .flat_map(|s| s.consumers.iter().map(|c| c.topic.as_str()))
+            .flat_map(|s| {
+                s.consumers
+                    .iter()
+                    .map(|c| c.topic.as_str())
+                    // A `verifyJwt` that reads its keys from a topic.
+                    .chain(s.jwks_topics())
+            })
             .collect();
         for (i, t) in p.topics.iter().enumerate() {
             if t.producers.is_empty() {
@@ -7288,6 +7446,7 @@ mod tests {
                     doc: "credit_note".into(),
                     kind: PdfSeparatorKind::PageBreak,
                     height_mm: 0,
+                    metric: None,
                 },
             );
         });
@@ -7460,6 +7619,7 @@ mod tests {
                     repeated: false,
                     mutable: false,
                     value: Expr::Literal { value: "x".into() },
+                    metric: None,
                 },
             );
         });
@@ -7540,6 +7700,7 @@ mod tests {
             repeated: false,
             mutable: false,
             value,
+            metric: None,
         }
     }
 
@@ -7549,6 +7710,7 @@ mod tests {
             condition,
             then: vec![],
             otherwise: vec![],
+            metric: None,
         }
     }
 
@@ -7821,6 +7983,7 @@ mod tests {
             status: None,
             cookies: vec![],
             headers: vec![],
+            metric: None,
         });
         assert!(errors(&p).contains(&"E_RESPOND_IN_LOOP".to_string()));
         let route = p.services[0]
@@ -7861,6 +8024,7 @@ mod tests {
                 id: "after".into(),
                 level: LogLevel::Info,
                 message: "{line.sku}".into(),
+                metric: None,
             },
         );
         assert!(errors(&p).contains(&"E_UNKNOWN_PATH".to_string()));
@@ -8442,6 +8606,7 @@ mod tests {
             repeated,
             mutable: false,
             value,
+            metric: None,
         };
         let lit = |v: serde_json::Value| Expr::Literal { value: v };
         let id = "123e4567-e89b-12d3-a456-426614174000";
@@ -8553,6 +8718,7 @@ mod tests {
             repeated: false,
             mutable: false,
             value,
+            metric: None,
         };
         let view = |p: &Project| p.message("OrderView").is_some();
         assert!(view(&p));
@@ -8598,6 +8764,7 @@ mod tests {
                 value: Expr::Raw {
                     code: "pb::OrderView::default()".into(),
                 },
+                metric: None,
             },
             Step::Respond {
                 id: "r".into(),
@@ -8618,6 +8785,7 @@ mod tests {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ];
         assert!(errors(&p).is_empty(), "{:?}", errors(&p));
@@ -8837,6 +9005,7 @@ mod tests {
             message: "too many attempts".into(),
             code: None,
             retry_after,
+            metric: None,
         }
     }
 
@@ -8923,17 +9092,22 @@ mod tests {
                 Step::RandomToken {
                     id: "a".into(),
                     bind: "token".into(),
+                    metric: None,
                 },
                 Step::Sha256 {
                     id: "b".into(),
                     input: path("token"),
                     bind: "digest".into(),
+                    metric: None,
                 },
                 Step::HashPassword {
                     id: "c".into(),
                     input: path("digest"),
                     bind: "hash".into(),
                     weakness: None,
+                    concurrency_group: None,
+                    max_concurrent: None,
+                    metric: None,
                 },
                 // The stored hash may be a plain string, an optional one, or absent.
                 Step::VerifyPassword {
@@ -8943,6 +9117,9 @@ mod tests {
                     bind: "ok".into(),
                     weakness: None,
                     on_fail: None,
+                    concurrency_group: None,
+                    max_concurrent: None,
+                    metric: None,
                 },
                 Step::VerifyPassword {
                     id: "e".into(),
@@ -8953,6 +9130,9 @@ mod tests {
                     bind: "ghost_ok".into(),
                     weakness: None,
                     on_fail: None,
+                    concurrency_group: None,
+                    max_concurrent: None,
+                    metric: None,
                 },
                 Step::Branch {
                     id: "f".into(),
@@ -8963,6 +9143,7 @@ mod tests {
                     },
                     then: vec![],
                     otherwise: vec![],
+                    metric: None,
                 },
             ],
         );
@@ -8974,6 +9155,9 @@ mod tests {
             input: path("input.amount"),
             bind: "hash".into(),
             weakness: None,
+            concurrency_group: None,
+            max_concurrent: None,
+            metric: None,
         };
         assert!(
             errors(&p).contains(&"E_TYPE_MISMATCH".to_string()),
@@ -8985,6 +9169,9 @@ mod tests {
             input: path("ok"),
             bind: "hash".into(),
             weakness: None,
+            concurrency_group: None,
+            max_concurrent: None,
+            metric: None,
         };
         assert!(
             errors(&p).contains(&"E_UNKNOWN_PATH".to_string()),
@@ -8995,11 +9182,13 @@ mod tests {
         route_of(&mut p).steps[0] = Step::RandomToken {
             id: "a".into(),
             bind: "Bad-Name".into(),
+            metric: None,
         };
         assert!(errors(&p).contains(&"E_VAR_NAME".to_string()));
         route_of(&mut p).steps[0] = Step::RandomToken {
             id: "a".into(),
             bind: "tx".into(),
+            metric: None,
         };
         assert!(errors(&p).contains(&"E_RESERVED_NAME".to_string()));
     }
@@ -9177,6 +9366,7 @@ mod tests {
                 id: "r1".into(),
                 token: Expr::Literal { value: "x".into() },
                 subject: None,
+                metric: None,
             };
         });
         assert!(
@@ -9201,6 +9391,9 @@ mod tests {
             bind: "ok".into(),
             weakness: None,
             on_fail: Some(on_fail),
+            concurrency_group: None,
+            max_concurrent: None,
+            metric: None,
         };
         let codes = errors;
         p.services[0].rpcs[0].steps.insert(
@@ -9248,6 +9441,9 @@ mod tests {
                 bind: "ok".into(),
                 weakness: None,
                 on_fail: None,
+                concurrency_group: None,
+                max_concurrent: None,
+                metric: None,
             },
         );
         assert!(errors(&p).is_empty(), "{:?}", errors(&p));
@@ -9335,6 +9531,7 @@ mod tests {
             status: Some(201),
             cookies: vec![],
             headers: vec![],
+            metric: None,
         };
         p.services[0].rpcs[0].steps.push(step);
         assert!(
@@ -9382,6 +9579,7 @@ mod tests {
             tenant,
             amount,
             idempotency_key: None,
+            metric: None,
         };
         let quota = |limit: Expr, wanted: Option<Expr>| Step::CheckQuota {
             id: "q".into(),
@@ -9391,6 +9589,7 @@ mod tests {
             period: UsagePeriod::Month,
             wanted,
             bind: None,
+            metric: None,
         };
         let mut p = sample::orders();
         let mut check = |step: Step, code: Option<&str>| {
@@ -9492,6 +9691,7 @@ mod tests {
         let verify = Step::VerifyChallenge {
             id: "v".into(),
             payload: Expr::Literal { value: "x".into() },
+            metric: None,
         };
         let mut q = sample::orders();
         route_of(&mut q).steps.insert(0, verify.clone());
@@ -9622,6 +9822,9 @@ mod tests {
             max_length: None,
             code: None,
             bind: bind.map(String::from),
+            concurrency_group: None,
+            max_concurrent: None,
+            metric: None,
         };
         let lit = |v: &str| Expr::Literal { value: v.into() };
         let mut p = sample::orders();
@@ -9906,6 +10109,7 @@ mod tests {
                     repeated: false,
                     mutable: false,
                     value,
+                    metric: None,
                 },
             );
             let found = errors(&p);
@@ -10163,6 +10367,7 @@ mod tests {
                     repeated: false,
                     mutable: false,
                     value,
+                    metric: None,
                 },
             );
             let found = errors(&p);
@@ -10237,6 +10442,7 @@ mod tests {
                     repeated: false,
                     mutable: false,
                     value,
+                    metric: None,
                 },
             );
             let found = errors(&p);
@@ -10679,6 +10885,7 @@ mod tests {
             max,
             window_secs: 60,
             shared,
+            metric: None,
         };
         let mut check = |step: Step, code: Option<&str>| {
             route_of(&mut p).steps.insert(0, step);
@@ -10707,6 +10914,7 @@ mod tests {
             max,
             window_secs,
             shared: false,
+            metric: None,
         };
         let lit = |v: &str| Expr::Literal { value: v.into() };
         let mut check = |step: Step, code: Option<&str>| {
@@ -10861,6 +11069,7 @@ mod tests {
                 },
                 then: vec![],
                 otherwise: vec![],
+                metric: None,
             },
         );
         assert!(
@@ -10936,6 +11145,7 @@ mod tests {
                 id: "x".into(),
                 level: LogLevel::Info,
                 message: "{input.order_id}".into(),
+                metric: None,
             },
         );
         assert!(
@@ -10951,6 +11161,7 @@ mod tests {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
             fail(400, None),
             Step::RateLimit {
@@ -10959,6 +11170,7 @@ mod tests {
                 max: 1,
                 window_secs: 60,
                 shared: false,
+                metric: None,
             },
         ] {
             p.services[0].jobs[0].steps.push(step);
@@ -11132,6 +11344,7 @@ mod tests {
                 },
                 then: vec![step],
                 otherwise: vec![],
+                metric: None,
             },
         );
         assert!(
@@ -12080,6 +12293,7 @@ mod tests {
                     id: "x".into(),
                     level: LogLevel::Info,
                     message: "m".into(),
+                    metric: None,
                 })
             }),
             ("E_MTA_STEPS", &|p| {
@@ -12368,6 +12582,7 @@ mod tests {
                     })
                     .collect(),
                 bind: "token".into(),
+                metric: None,
             }
         }
         let warnings = |p: &Project| -> Vec<String> {
@@ -12506,6 +12721,7 @@ mod tests {
                     },
                 }],
                 bind: "token".into(),
+                metric: None,
             };
             change(&mut step);
             p.services[0].routes[1].steps.insert(0, step);
@@ -12554,6 +12770,7 @@ mod tests {
                     },
                 }],
                 bind: "token".into(),
+                metric: None,
             };
             change(&mut step);
             p.services[0].routes[1].steps.insert(0, step);
@@ -12830,6 +13047,7 @@ mod tests {
             repeated: false,
             mutable: false,
             value: Expr::Literal { value: "x".into() },
+            metric: None,
         });
         assert!(errors(&p).contains(&"E_RESERVED_NAME".into()));
     }
@@ -12843,6 +13061,7 @@ mod tests {
             status: None,
             cookies: vec![],
             headers: vec![],
+            metric: None,
         });
         assert!(errors(&p).contains(&"E_RESPOND_IN_CONSUMER".into()));
     }
@@ -12865,12 +13084,14 @@ mod tests {
                 repeated: false,
                 mutable: false,
                 value: Expr::Literal { value: "x".into() },
+                metric: None,
             },
         );
         steps.push(Step::Log {
             id: "z".into(),
             level: LogLevel::Info,
             message: "{local}".into(),
+            metric: None,
         });
         assert!(errors(&p).contains(&"E_UNKNOWN_PATH".into()));
     }
@@ -12893,6 +13114,7 @@ mod tests {
             bind: None,
             circuit: None,
             max_concurrent: None,
+            metric: None,
         });
         p.services[2].consumers[1].steps.push(Step::CallRpc {
             id: "d".into(),
@@ -12902,6 +13124,7 @@ mod tests {
             bind: None,
             circuit: None,
             max_concurrent: None,
+            metric: None,
         });
         let e = errors(&p);
         assert!(e.contains(&"E_SELF_CALL".into()));
@@ -13458,5 +13681,406 @@ mod tests {
         assert_eq!(d, vec![], "{d:?}");
         let d = broken(SqlTest::IsNotNull, "title", text());
         assert!(d.iter().any(|x| x.code == "W_SQL_NEVER_NULL"), "{d:?}");
+    }
+}
+
+/// The `metric` names of the steps, where they are written (fragments included), and the exporters of the project.
+fn metrics(project: &Project, out: &mut Vec<Diagnostic>) {
+    let mut lists: Vec<(&[Step], String)> = Vec::new();
+    for (i, f) in project.fragments.iter().enumerate() {
+        lists.push((&f.steps, format!("/fragments/{i}/steps")));
+    }
+    for (si, svc) in project.services.iter().enumerate() {
+        let base = format!("/services/{si}");
+        for (i, h) in svc.rpcs.iter().enumerate() {
+            lists.push((&h.steps, format!("{base}/rpcs/{i}/steps")));
+        }
+        for (i, h) in svc.routes.iter().enumerate() {
+            lists.push((&h.steps, format!("{base}/routes/{i}/steps")));
+        }
+        for (i, h) in svc.consumers.iter().enumerate() {
+            lists.push((&h.steps, format!("{base}/consumers/{i}/steps")));
+        }
+        for (i, h) in svc.jobs.iter().enumerate() {
+            lists.push((&h.steps, format!("{base}/jobs/{i}/steps")));
+        }
+        for (i, f) in svc.fragments.iter().enumerate() {
+            lists.push((&f.steps, format!("{base}/fragments/{i}/steps")));
+        }
+    }
+    fn walk(steps: &[Step], at: &str, f: &mut impl FnMut(&Step, String)) {
+        for (i, s) in steps.iter().enumerate() {
+            let path = format!("{at}/{i}");
+            match s {
+                Step::Branch {
+                    then, otherwise, ..
+                } => {
+                    walk(then, &format!("{path}/then"), f);
+                    walk(otherwise, &format!("{path}/otherwise"), f);
+                }
+                Step::ForEach { steps, .. } => walk(steps, &format!("{path}/steps"), f),
+                _ => {}
+            }
+            f(s, path);
+        }
+    }
+    let mut first: Option<String> = None;
+    for (steps, at) in lists {
+        walk(steps, &at, &mut |step, path| {
+            let Some(name) = step.metric() else { return };
+            let ok = name.len() <= 64
+                && name.starts_with(|c: char| c.is_ascii_lowercase())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            if !ok {
+                out.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "E_METRIC_NAME".into(),
+                    message: format!(
+                        "metric name `{name}`: lower case letters, digits and `_`, starting with a letter, 64 characters at most"
+                    ),
+                    path: format!("{path}/metric"),
+                });
+            }
+            first.get_or_insert(path);
+        });
+    }
+    let exporters = &project.metrics.exporters;
+    for (i, e) in exporters.iter().enumerate() {
+        if exporters[..i].contains(e) {
+            out.push(Diagnostic {
+                severity: Severity::Error,
+                code: "E_METRICS_EXPORTER_DUPLICATE".into(),
+                message: "the same metrics exporter is listed twice".into(),
+                path: format!("/metrics/exporters/{i}"),
+            });
+        }
+    }
+    if let (Some(path), true) = (first, exporters.is_empty()) {
+        out.push(Diagnostic {
+            severity: Severity::Warning,
+            code: "W_METRIC_NO_EXPORTER".into(),
+            message: "steps have a `metric` name but the project has no metrics exporter (Prometheus, OTLP, Loki): nothing is measured".into(),
+            path: format!("{path}/metric"),
+        });
+    }
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::*;
+    use crate::{MetricsExporter, sample};
+
+    #[test]
+    fn a_metric_name_is_checked_and_asks_for_an_exporter() {
+        let codes = |p: &Project| -> Vec<(String, String)> {
+            validate(p)
+                .into_iter()
+                .filter(|d| d.code.contains("METRIC"))
+                .map(|d| (d.code, d.path))
+                .collect()
+        };
+        let mut p = sample::orders();
+        assert!(codes(&p).is_empty());
+        p.services[0].rpcs[0].steps[0].set_metric(Some("first_step".into()));
+        assert_eq!(p.services[0].rpcs[0].steps[0].metric(), Some("first_step"));
+        assert_eq!(
+            p.services[0]
+                .measured_steps()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["first_step"]
+        );
+        let at = "/services/0/rpcs/0/steps/0/metric".to_string();
+        assert_eq!(
+            codes(&p),
+            [("W_METRIC_NO_EXPORTER".to_string(), at.clone())]
+        );
+        p.metrics.exporters = vec![MetricsExporter::Prometheus, MetricsExporter::Loki];
+        assert!(codes(&p).is_empty());
+        // The file says it in camelCase, and a project without any says nothing.
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(
+            json["metrics"]["exporters"],
+            serde_json::json!(["prometheus", "loki"])
+        );
+        assert_eq!(
+            json["services"][0]["rpcs"][0]["steps"][0]["metric"],
+            "first_step"
+        );
+        assert!(
+            serde_json::to_value(sample::orders())
+                .unwrap()
+                .get("metrics")
+                .is_none()
+        );
+        assert_eq!(serde_json::from_value::<Project>(json).unwrap(), p);
+
+        p.services[0].rpcs[0].steps[0].set_metric(Some("Bad-Name".into()));
+        assert_eq!(codes(&p), [("E_METRIC_NAME".to_string(), at)]);
+        p.services[0].rpcs[0].steps[0].set_metric(None);
+        p.metrics.exporters.push(MetricsExporter::Loki);
+        assert_eq!(
+            codes(&p),
+            [(
+                "E_METRICS_EXPORTER_DUPLICATE".to_string(),
+                "/metrics/exporters/2".to_string()
+            )]
+        );
+        // In a shared fragment too.
+        p.metrics.exporters.pop();
+        let mut step = p.services[0].rpcs[0].steps[0].clone();
+        step.set_metric(Some("9x".into()));
+        p.fragments.push(crate::Fragment {
+            name: "f".into(),
+            steps: vec![step],
+        });
+        assert!(codes(&p).contains(&(
+            "E_METRIC_NAME".to_string(),
+            "/fragments/0/steps/0/metric".to_string()
+        )));
+    }
+}
+
+#[cfg(test)]
+mod limits_and_shared_keys_tests {
+    use super::*;
+    use crate::sample;
+
+    fn project() -> Project {
+        let mut p = sample::showcase();
+        sample::add_shared_keys(&mut p);
+        p
+    }
+
+    fn codes(p: &Project, severity: Severity) -> Vec<(String, String)> {
+        validate(p)
+            .into_iter()
+            .filter(|d| d.severity == severity)
+            .map(|d| (d.code.to_string(), d.path))
+            .collect()
+    }
+
+    fn errors(p: &Project) -> Vec<String> {
+        codes(p, Severity::Error)
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect()
+    }
+
+    /// The first step of the project that is a `hashPassword`, and the first that is a `verifyPassword`.
+    fn limits<'p>(p: &'p mut Project, kind: &str) -> (&'p mut Option<u32>, &'p mut Option<String>) {
+        for route in &mut p.services[0].routes {
+            for step in &mut route.steps {
+                match step {
+                    Step::HashPassword {
+                        max_concurrent,
+                        concurrency_group,
+                        ..
+                    } if kind == "hash" => return (max_concurrent, concurrency_group),
+                    Step::VerifyPassword {
+                        max_concurrent,
+                        concurrency_group,
+                        ..
+                    } if kind == "verify" => return (max_concurrent, concurrency_group),
+                    _ => {}
+                }
+            }
+        }
+        panic!("no {kind} step");
+    }
+
+    #[test]
+    fn the_sample_with_limits_an_internal_route_and_keys_on_a_topic_is_valid() {
+        let p = project();
+        assert_eq!(
+            errors(&p),
+            Vec::<String>::new(),
+            "{:?}",
+            codes(&p, Severity::Error)
+        );
+        // The topic of the keys has someone who publishes and someone who reads: no warning about it.
+        let topic = p.services[0].jwks_publish.as_ref().unwrap().topic.clone();
+        let index = p.topics.iter().position(|t| t.name == topic).unwrap();
+        let about: Vec<_> = codes(&p, Severity::Warning)
+            .into_iter()
+            .filter(|(_, path)| path.starts_with(&format!("/topics/{index}")))
+            .collect();
+        assert_eq!(about, vec![]);
+        assert_eq!(p.topics[index].partitions, 1);
+        assert_eq!(p.topics[index].producers, vec![p.services[0].name.clone()]);
+        assert!(p.is_jwks(&p.topics[index].message));
+        assert_eq!(
+            p.services[1].jwks_topics().into_iter().collect::<Vec<_>>(),
+            vec![topic.as_str()]
+        );
+    }
+
+    #[test]
+    fn what_is_not_set_is_not_written_and_an_older_project_still_reads() {
+        let p = sample::showcase();
+        let json = serde_json::to_string(&p).unwrap();
+        for word in [
+            "maxConcurrent\":null",
+            "concurrencyGroup",
+            "\"internal\"",
+            "jwksPublish",
+        ] {
+            assert!(!json.contains(word), "{word}");
+        }
+        let back: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, p);
+        // And what is set comes back as it was.
+        let p = project();
+        let back: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(
+            json.contains("\"concurrencyGroup\":\"argon2\"") && json.contains("\"internal\":true")
+        );
+        assert!(json.contains("\"source\":{\"kind\":\"topic\",\"topic\":"));
+    }
+
+    #[test]
+    fn a_limit_is_a_count_that_means_something() {
+        for bad in [0, MAX_CONCURRENT_CALLS + 1] {
+            let mut p = project();
+            *limits(&mut p, "hash").0 = Some(bad);
+            assert!(
+                errors(&p).contains(&"E_MAX_CONCURRENT".to_string()),
+                "{bad}"
+            );
+        }
+        // Without a group, any count in the range, and none at all.
+        let mut p = project();
+        let (max, group) = limits(&mut p, "hash");
+        (*max, *group) = (Some(1), None);
+        assert_eq!(errors(&p), Vec::<String>::new());
+        let (max, group) = limits(&mut p, "hash");
+        (*max, *group) = (None, None);
+        assert_eq!(errors(&p), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_group_has_a_name_a_size_and_the_same_one_in_every_step() {
+        // A group shares places: it needs to know how many.
+        let mut p = project();
+        *limits(&mut p, "hash").0 = None;
+        assert!(errors(&p).contains(&"E_CONCURRENCY_GROUP".to_string()));
+        for bad in ["", "Argon2", "2fast", "with space", &"a".repeat(65)] {
+            let mut p = project();
+            *limits(&mut p, "hash").1 = Some(bad.to_string());
+            assert!(
+                errors(&p).contains(&"E_CONCURRENCY_GROUP".to_string()),
+                "{bad:?}"
+            );
+        }
+        // The steps of a group agree: both are told.
+        let mut p = project();
+        *limits(&mut p, "hash").0 = Some(3);
+        let told: Vec<_> = codes(&p, Severity::Error)
+            .into_iter()
+            .filter(|(code, _)| code == "E_CONCURRENCY_GROUP_SIZE")
+            .collect();
+        assert!(told.len() >= 2, "{told:?}");
+        assert!(
+            told.iter()
+                .all(|(_, path)| path.ends_with("/maxConcurrent"))
+        );
+        // Another group is another matter.
+        *limits(&mut p, "hash").1 = Some("signup".into());
+        assert_eq!(errors(&p), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_keys_go_to_a_topic_that_carries_a_jwks_and_that_the_service_produces() {
+        fn publish(p: &mut Project) -> &mut JwksPublish {
+            p.services[0].jwks_publish.as_mut().unwrap()
+        }
+        let mut p = project();
+        publish(&mut p).topic = "nowhere".into();
+        assert!(errors(&p).contains(&"E_UNKNOWN_TOPIC".to_string()));
+
+        let mut p = project();
+        publish(&mut p).topic = p.topics[0].name.clone();
+        assert!(errors(&p).contains(&"E_JWKS_TOPIC_SCHEMA".to_string()));
+
+        let mut p = project();
+        let topic = publish(&mut p).topic.clone();
+        p.topics
+            .iter_mut()
+            .find(|t| t.name == topic)
+            .unwrap()
+            .producers
+            .clear();
+        assert!(errors(&p).contains(&"E_NOT_PRODUCER".to_string()));
+
+        let mut p = project();
+        publish(&mut p).key_envs.clear();
+        assert!(errors(&p).contains(&"E_JWT_KEYS".to_string()));
+        let mut p = project();
+        publish(&mut p).key_envs = vec!["not a variable".into()];
+        assert!(errors(&p).contains(&"E_KEY_ENV".to_string()));
+
+        // A key of the item that is not a text any more: not a JWKS.
+        let mut p = project();
+        let item = p
+            .messages
+            .iter_mut()
+            .find(|m| m.name == "PublishedJwk")
+            .unwrap();
+        item.fields.retain(|f| f.name != "kid");
+        assert!(errors(&p).contains(&"E_JWKS_TOPIC_SCHEMA".to_string()));
+    }
+
+    #[test]
+    fn a_token_checked_with_the_keys_of_a_topic_needs_the_topic_and_someone_who_publishes() {
+        fn source(p: &mut Project) -> &mut JwksSource {
+            for step in &mut p.services[1].routes.last_mut().unwrap().steps {
+                if let Step::VerifyJwt { source, .. } = step {
+                    return source;
+                }
+            }
+            panic!("no verifyJwt");
+        }
+        let mut p = project();
+        *source(&mut p) = JwksSource::Topic {
+            topic: "nowhere".into(),
+        };
+        assert!(errors(&p).contains(&"E_UNKNOWN_TOPIC".to_string()));
+        let mut p = project();
+        *source(&mut p) = JwksSource::Topic {
+            topic: p.topics[0].name.clone(),
+        };
+        assert!(errors(&p).contains(&"E_JWKS_TOPIC_SCHEMA".to_string()));
+        // Nobody publishes: a warning, since something outside the project may.
+        let mut p = project();
+        p.services[0].jwks_publish = None;
+        assert_eq!(errors(&p), Vec::<String>::new());
+        assert!(
+            codes(&p, Severity::Warning)
+                .iter()
+                .any(|(code, path)| code == "W_JWKS_TOPIC_NO_PUBLISHER"
+                    && path.ends_with("/source/topic"))
+        );
+    }
+
+    #[test]
+    fn publishing_the_keys_reuses_the_topic_that_carries_some() {
+        let mut p = project();
+        let (topics, messages) = (p.topics.len(), p.messages.len());
+        let first = p.services[0].jwks_publish.as_ref().unwrap().topic.clone();
+        // A second service that signs publishes on the same topic, and becomes one of its producers.
+        let other = p.services[1].name.clone();
+        assert_eq!(
+            p.publish_jwks(&other, vec!["PAYMENTS_JWT_KEY".into()]),
+            Some(first.clone())
+        );
+        assert_eq!((p.topics.len(), p.messages.len()), (topics, messages));
+        let topic = p.topic(&first).unwrap();
+        assert_eq!(topic.producers, vec![p.services[0].name.clone(), other]);
+        assert_eq!(errors(&p), Vec::<String>::new());
+        assert_eq!(p.publish_jwks("Nobody", vec![]), None);
     }
 }

@@ -129,6 +129,21 @@ champs calculés par la base, regroupements et mesures, agrégats et sous-listes
 appel, événement et réponse d'un contrôle qui refuse, période d'un quota. Ce que `sb patch` peut écrire dans une
 étape, sa carte le règle aussi.
 
+**Tenir la charge et garder les clés dans la pile.** Les blocs lourds (*Hacher* et *Vérifier un mot de passe*, *Juger un
+mot de passe*, *Document PDF*, *Écrire* et *Lire un objet*) ont une limite : « En même temps au plus », et un groupe pour
+partager ces places entre plusieurs blocs (`argon2` : quatre hachages à la fois pour tout le service, les suivants
+attendent). Une route peut être **interne** (page de la route, « Accès ») : le proxy ne la sert pas, elle n'est pas dans
+l'OpenAPI, et le service la refuse à une requête passée par un proxy. Et un service qui signe des jetons peut **publier
+ses clés (JWKS) sur un topic** (inspecteur du service) : ceux qui vérifient les jetons lisent le topic et gardent les clés
+en mémoire, sans s'appeler.
+
+**Écrire une fois, mesurer ce qui compte.** Une suite d'étapes commune à plusieurs services (vérifier le jeton) s'écrit
+en **fragment partagé** (panneau du projet) ; l'étape *Fragment* de chaque service la choisit dans une liste. Et chaque bloc
+de logique a un champ « Mesurer sous le nom » : nombre d'exécutions, durée et issue partent alors vers les exporteurs cochés
+dans le projet, **Prometheus** (`GET /metrics`), **OpenTelemetry** (OTLP) ou **Loki**. Chaque requête a par ailleurs une
+**trace** (`traceparent` W3C) : son `trace_id` est sur toutes ses lignes de log et dans les lignes Loki, et il la suit dans les
+appels sortants, les appels entre services et les événements Kafka.
+
 **Configurateur GraphQL.** Dans l'inspecteur d'un service, **Configurer le GraphQL** ouvre une page comme celle d'une
 route : à gauche ce que le service expose (les types lus de ses tables et leurs rôles, une mutation par route
 d'écriture et ses rôles ; pour une passerelle sans table, ses sources avec champs, relations et champs calculés, ses

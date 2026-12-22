@@ -98,10 +98,10 @@ pub async fn check(
     }
     let (password_owned, inputs_owned): (String, Vec<String>) =
         (password.to_owned(), inputs.iter().map(|i| (*i).to_owned()).collect());
-    let judgment = tokio::task::spawn_blocking(move || {
+    let judgment = tokio::task::spawn_blocking(crate::trace::blocking(move || {
         let refs: Vec<&str> = inputs_owned.iter().map(String::as_str).collect();
         judge(&password_owned, &refs)
-    })
+    }))
     .await?;
     if judgment.score < min_score {
         let message = match judgment.reason {
@@ -131,10 +131,10 @@ pub async fn check(
 pub async fn is_weak(password: &str, inputs: &[&str], below: u8) -> Result<bool> {
     let (password, inputs): (String, Vec<String>) =
         (password.to_owned(), inputs.iter().map(|i| (*i).to_owned()).collect());
-    let judgment = tokio::task::spawn_blocking(move || {
+    let judgment = tokio::task::spawn_blocking(crate::trace::blocking(move || {
         let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
         judge(&password, &refs)
-    })
+    }))
     .await?;
     Ok(judgment.score < below)
 }

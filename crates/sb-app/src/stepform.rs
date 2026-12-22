@@ -929,6 +929,7 @@ mod tests {
             message: "plus de stock".into(),
             code: Some("STOCK_INSUFFISANT".into()),
             retry_after: None,
+            metric: None,
         };
         let mut texts: Vec<String> = to_texts(&step).into_iter().map(|(_, t)| t).collect();
         assert_eq!(from_texts(&step, &texts).unwrap(), step);
@@ -1059,8 +1060,32 @@ mod tests {
     #[test]
     fn nested_steps_are_not_part_of_the_form() {
         let keys: Vec<String> = specs("branch").into_iter().map(|s| s.key).collect();
-        assert_eq!(keys, vec!["condition"]);
+        assert_eq!(keys, vec!["condition", "metric"]);
         let keys: Vec<String> = specs("forEach").into_iter().map(|s| s.key).collect();
-        assert_eq!(keys, vec!["item", "list"]);
+        assert_eq!(keys, vec!["item", "list", "metric"]);
+    }
+
+    #[test]
+    fn the_name_a_step_is_measured_under_is_typed_in_its_form_and_left_empty_for_none() {
+        let step = blank("hashPassword", "h1").unwrap();
+        assert_eq!(step.metric(), None);
+        let texts = to_texts(&step);
+        let at = texts.iter().position(|(s, _)| s.key == "metric").unwrap();
+        assert_eq!(texts[at].1, "");
+        let mut typed: Vec<String> = texts.iter().map(|(_, t)| t.clone()).collect();
+        typed[at] = "hash_password".into();
+        let named = from_texts(&step, &typed).unwrap();
+        assert_eq!(named.metric(), Some("hash_password"));
+        typed[at] = String::new();
+        let plain = from_texts(&named, &typed).unwrap();
+        assert_eq!(plain.metric(), None);
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("metric")
+                .is_none()
+        );
+        // An `include` stands for other steps: it has no measure of its own.
+        assert!(!specs("include").iter().any(|s| s.key == "metric"));
     }
 }

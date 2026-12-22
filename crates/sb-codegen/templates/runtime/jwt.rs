@@ -213,6 +213,8 @@ pub enum Source<'a> {
     Keys(&'a [&'a str]),
     /// The environment variable that holds the URL (`http://host:port/path`) of the JWKS of the service that signs.
     Url(&'a str),
+    /// A topic the service that signs publishes its JWKS on: the keys are the ones [`topic::follow`] has read so far.
+    Topic(&'a str),
 }
 
 /// The step `verifyJwt`: the claims of a valid token, or a 401 that says nothing about why.
@@ -238,6 +240,14 @@ pub async fn verify_or(source: Source<'_>, issuer: &str, other: Option<Other<'_>
             JwksVerifier::from_jwks(&jwks)?.verify_any(token, &issuers)
         }
         Source::Url(env) => remote::verify(env, &issuers, token).await?,
+        Source::Topic(name) => match topic::verifier(name) {
+            Some(verifier) => verifier.verify_any(token, &issuers),
+            // Nothing was read yet (the first seconds of a start, or nobody publishes): not the fault of the token.
+            None => {
+                tracing::warn!(topic = name, "jwt: no key was read from the topic yet");
+                return Err(HttpError::new(503, "the keys of the tokens are not known yet").with_retry_after(1).into());
+            }
+        },
     };
     match (found, other) {
         (Some((0, claims)), _) => Ok(claims),
@@ -329,6 +339,191 @@ mod remote {
             anyhow::bail!("the JWKS at {url} is too big");
         }
         Ok(serde_json::from_str(body)?)
+    }
+}
+
+/// The JWKS of the services that sign, carried by a topic: the one that signs publishes its public keys there when it starts
+/// and again from time to time, the ones that verify read the topic from its start and keep the last keys of each publisher in
+/// memory. Checking a token then calls nobody, and a rotation (the publisher restarts with its new seed first, the old one still
+/// listed) reaches every instance as soon as it is published.
+///
+/// The record is the event of the topic (protobuf, like every event), keyed by the name of the publisher; the generated code
+/// turns it from and into [`Jwk`]s, this module knows nothing of its type.
+pub mod topic {
+    use super::*;
+    use rdkafka::Message as _;
+    use rdkafka::consumer::Consumer as _;
+
+    /// Between two publications when `JWKS_PUBLISH_EVERY_SECS` is not set: a topic keeps its records for days, so a reader
+    /// that starts finds the keys in it, and one that missed nothing reads a few hundred bytes every five minutes.
+    const DEFAULT_PUBLISH_EVERY_SECS: u64 = 300;
+    /// After a publication that failed, or a topic that could not be read.
+    const RETRY_AFTER: Duration = Duration::from_secs(5);
+
+    /// What was read from one topic: the last JWKS of each publisher, and the verifier made of all of them.
+    #[derive(Default)]
+    struct Held {
+        by_publisher: HashMap<String, Vec<Jwk>>,
+        verifier: Option<JwksVerifier>,
+    }
+
+    static HELD: LazyLock<Mutex<HashMap<String, Held>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// What a record says: `publisher` (the key of the record) now signs with `keys`, and with nothing else. A record
+    /// without a usable key changes nothing: a publisher never has none, so it is a record that is not one of these.
+    pub fn learn(topic: &str, publisher: &str, keys: Vec<Jwk>) {
+        if JwksVerifier::from_jwks(&jwks_json(&keys)).is_err() {
+            tracing::warn!(topic, publisher, "jwks: a record without a usable Ed25519 key is ignored");
+            return;
+        }
+        let mut all = HELD.lock().unwrap_or_else(|p| p.into_inner());
+        let held = all.entry(topic.to_owned()).or_default();
+        if held.by_publisher.get(publisher) == Some(&keys) {
+            return;
+        }
+        let kids: Vec<&str> = keys.iter().map(|k| k.kid.as_str()).collect();
+        tracing::info!(topic, publisher, ?kids, "jwks: keys read from the topic");
+        held.by_publisher.insert(publisher.to_owned(), keys);
+        let every: Vec<Jwk> = held.by_publisher.values().flatten().cloned().collect();
+        held.verifier = JwksVerifier::from_jwks(&jwks_json(&every)).ok();
+    }
+
+    /// The verifier made of what was read from `topic` so far, or `None` while nothing was.
+    pub(super) fn verifier(topic: &str) -> Option<JwksVerifier> {
+        HELD.lock().unwrap_or_else(|p| p.into_inner()).get(topic).and_then(|h| h.verifier.clone())
+    }
+
+    /// The key ids known from `topic`, sorted: for a log or a test.
+    pub fn known(topic: &str) -> Vec<String> {
+        let all = HELD.lock().unwrap_or_else(|p| p.into_inner());
+        let mut kids: Vec<String> =
+            all.get(topic).into_iter().flat_map(|h| h.by_publisher.values().flatten().map(|k| k.kid.clone())).collect();
+        kids.sort();
+        kids
+    }
+
+    fn publish_every() -> Duration {
+        let secs = std::env::var("JWKS_PUBLISH_EVERY_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or(DEFAULT_PUBLISH_EVERY_SECS);
+        Duration::from_secs(secs)
+    }
+
+    /// Publishes `message` (the JWKS of `publisher`, as the event of the topic) on `topic`, now and then every
+    /// `JWKS_PUBLISH_EVERY_SECS`, for as long as the service runs. A publication that fails is tried again a little later:
+    /// the service still answers while the broker is away.
+    pub async fn publish<M: prost::Message>(brokers: String, topic: &'static str, publisher: &'static str, message: M) {
+        let every = publish_every();
+        let payload = message.encode_to_vec();
+        let mut producer: Option<crate::Producer> = None;
+        loop {
+            if producer.is_none() {
+                producer = crate::Producer::new(&brokers)
+                    .inspect_err(|error| tracing::warn!(topic, %error, "jwks: cannot reach the broker"))
+                    .ok();
+            }
+            let sent = match &producer {
+                Some(p) => p.publish_bytes(topic, Some(publisher.as_bytes()), &payload).await,
+                None => Err(anyhow!("no producer")),
+            };
+            match sent {
+                Ok(()) => {
+                    tracing::debug!(topic, publisher, "jwks: keys published");
+                    tokio::time::sleep(every).await;
+                }
+                Err(error) => {
+                    tracing::warn!(topic, %error, "jwks: the keys could not be published, trying again");
+                    tokio::time::sleep(RETRY_AFTER).await;
+                }
+            }
+        }
+    }
+
+    /// Reads `topic` from its start, for as long as the service runs, and [`learn`]s what each record says; `read` turns the
+    /// event into keys. Every instance reads every record: partitions are assigned by hand, without a consumer group, and
+    /// nothing is committed. A record that is not an event of the topic is skipped.
+    ///
+    /// What the topic held when the reading started is its history: it is read to its end before anything is learnt, and only
+    /// the last record of each publisher counts. A key that was taken out is never accepted again, not even for the instant a
+    /// start takes to read past the record that still listed it.
+    pub async fn follow<M, F>(brokers: String, topic: &'static str, read: F)
+    where
+        M: prost::Message + Default,
+        F: Fn(M) -> Vec<Jwk>,
+    {
+        loop {
+            if let Err(error) = follow_once(&brokers, topic, &read).await {
+                tracing::warn!(topic, error = format!("{error:#}"), "jwks: the topic cannot be read, trying again");
+            }
+            tokio::time::sleep(RETRY_AFTER).await;
+        }
+    }
+
+    async fn follow_once<M, F>(brokers: &str, topic: &'static str, read: &F) -> Result<()>
+    where
+        M: prost::Message + Default,
+        F: Fn(M) -> Vec<Jwk>,
+    {
+        use rdkafka::consumer::StreamConsumer;
+        let consumer: StreamConsumer = rdkafka::config::ClientConfig::new()
+            .set("bootstrap.servers", brokers)
+            // Named because the client wants a name; never joined (partitions are assigned) and never committed to.
+            .set("group.id", format!("{topic}.jwks-reader"))
+            .set("enable.auto.commit", "false")
+            .set("enable.auto.offset.store", "false")
+            .create()
+            .map_err(|e| anyhow!("cannot create the Kafka consumer: {e}"))?;
+        let consumer = std::sync::Arc::new(consumer);
+        // The list of partitions is asked with a blocking call: off the async runtime.
+        let asked = consumer.clone();
+        // Each partition with where its history ends: `(partition, first offset, offset after the last record)`.
+        let partitions: Vec<(i32, i64, i64)> = tokio::task::spawn_blocking(move || {
+            let timeout = Duration::from_secs(10);
+            let metadata = asked.fetch_metadata(Some(topic), timeout)?;
+            let ids: Vec<i32> = metadata.topics().iter().flat_map(|t| t.partitions().iter().map(|p| p.id())).collect();
+            let mut found = vec![];
+            for id in ids {
+                let (low, high) = asked.fetch_watermarks(topic, id, timeout)?;
+                found.push((id, low, high));
+            }
+            anyhow::Ok(found)
+        })
+        .await??;
+        if partitions.is_empty() {
+            anyhow::bail!("the topic {topic} does not exist yet");
+        }
+        let mut assignment = rdkafka::TopicPartitionList::new();
+        for (partition, ..) in &partitions {
+            assignment.add_partition_offset(topic, *partition, rdkafka::Offset::Beginning)?;
+        }
+        consumer.assign(&assignment)?;
+        tracing::info!(topic, "jwks: reading the keys from the topic");
+        // The history: the partitions that hold records, and the last offset of each. Until every one is read to there,
+        // what the records say is only kept aside.
+        let mut history: HashMap<i32, i64> =
+            partitions.iter().filter(|(_, low, high)| high > low).map(|(id, _, high)| (*id, high - 1)).collect();
+        let mut aside: HashMap<String, Vec<Jwk>> = HashMap::new();
+        loop {
+            let record = consumer.recv().await?;
+            let publisher = record.key().map(|k| String::from_utf8_lossy(k).into_owned()).unwrap_or_default();
+            match M::decode(record.payload().unwrap_or_default()) {
+                Ok(event) if history.is_empty() => learn(topic, &publisher, read(event)),
+                Ok(event) => {
+                    aside.insert(publisher, read(event));
+                }
+                Err(error) => tracing::warn!(topic, %error, offset = record.offset(), "jwks: a record that is not a JWKS is skipped"),
+            }
+            if history.get(&record.partition()).is_some_and(|last| record.offset() >= *last) {
+                history.remove(&record.partition());
+                if history.is_empty() {
+                    for (publisher, keys) in aside.drain() {
+                        learn(topic, &publisher, keys);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -568,5 +763,57 @@ mod tests {
         assert!(message.contains("http://"), "{message}");
         assert!(verify(Source::Url("EDA_TEST_JWKS_UNSET"), "i", "t").await.unwrap_err().to_string().contains("is not set"));
         assert!(remote::fetch("http://127.0.0.1:1/jwks").await.is_err(), "nobody listens");
+    }
+
+    fn refused_status(error: anyhow::Error) -> (u16, Option<u64>) {
+        let http = error.downcast_ref::<HttpError>().expect("an HTTP error");
+        (http.status, http.retry_after)
+    }
+
+    #[tokio::test]
+    async fn a_topic_nothing_was_read_from_is_a_503_and_then_its_keys_check_the_tokens() {
+        let keys = JwtKeys::from_seed(&[3; 32]);
+        let token = signed(&keys, claims(), 300);
+        let error = verify(Source::Topic("jwks-test-start"), "issuer", &token).await.unwrap_err();
+        assert_eq!(refused_status(error), (503, Some(1)), "not a 401: the token may be good");
+        topic::learn("jwks-test-start", "Auth", vec![keys.jwk()]);
+        let got = verify(Source::Topic("jwks-test-start"), "issuer", &token).await.unwrap();
+        assert_eq!(got["sub"], "account-1");
+        // Now that keys are known, a token of another key is the usual 401, and another topic still knows nothing.
+        let forged = signed(&JwtKeys::from_seed(&[4; 32]), claims(), 300);
+        assert_eq!(refused_status(verify(Source::Topic("jwks-test-start"), "issuer", &forged).await.unwrap_err()).0, 401);
+        assert_eq!(refused_status(verify(Source::Topic("jwks-test-other"), "issuer", &token).await.unwrap_err()).0, 503);
+    }
+
+    #[tokio::test]
+    async fn the_last_record_of_a_publisher_replaces_its_keys_and_leaves_the_other_publishers_alone() {
+        let (old, new, other) = (JwtKeys::from_seed(&[5; 32]), JwtKeys::from_seed(&[6; 32]), JwtKeys::from_seed(&[7; 32]));
+        let source = || Source::Topic("jwks-test-rotation");
+        topic::learn("jwks-test-rotation", "Auth", vec![old.jwk()]);
+        topic::learn("jwks-test-rotation", "Partners", vec![other.jwk()]);
+        let (old_token, new_token, other_token) = (signed(&old, claims(), 300), signed(&new, claims(), 300), signed(&other, claims(), 300));
+        assert!(verify(source(), "issuer", &old_token).await.is_ok());
+        assert!(verify(source(), "issuer", &other_token).await.is_ok());
+        assert!(verify(source(), "issuer", &new_token).await.is_err());
+        // The rotation: the new key first, the old one still listed.
+        topic::learn("jwks-test-rotation", "Auth", vec![new.jwk(), old.jwk()]);
+        assert!(verify(source(), "issuer", &old_token).await.is_ok() && verify(source(), "issuer", &new_token).await.is_ok());
+        // The old tokens have expired: the old key is taken out, and what it signed is refused.
+        topic::learn("jwks-test-rotation", "Auth", vec![new.jwk()]);
+        assert!(verify(source(), "issuer", &old_token).await.is_err());
+        assert!(verify(source(), "issuer", &new_token).await.is_ok() && verify(source(), "issuer", &other_token).await.is_ok());
+        let mut expected = vec![new.jwk().kid, other.jwk().kid];
+        expected.sort();
+        assert_eq!(topic::known("jwks-test-rotation"), expected);
+    }
+
+    #[tokio::test]
+    async fn a_record_without_a_usable_key_changes_nothing() {
+        let keys = JwtKeys::from_seed(&[8; 32]);
+        topic::learn("jwks-test-garbage", "Auth", vec![keys.jwk()]);
+        topic::learn("jwks-test-garbage", "Auth", vec![]);
+        let rsa = Jwk { kty: "RSA".into(), crv: String::new(), alg: "RS256".into(), kid: "a".into(), x: String::new() };
+        topic::learn("jwks-test-garbage", "Auth", vec![rsa]);
+        assert!(verify(Source::Topic("jwks-test-garbage"), "issuer", &signed(&keys, claims(), 300)).await.is_ok());
     }
 }

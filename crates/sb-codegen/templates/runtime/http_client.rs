@@ -283,6 +283,10 @@ async fn send_to(base: reqwest::Url, call: Call<'_>) -> Result<Answer> {
         headers.insert(name, value);
         Ok(())
     };
+    // The trace of the request this call is made for goes with it; a header of the step that has the same name replaces it.
+    if let Some(traceparent) = crate::trace::traceparent() {
+        put(crate::trace::HEADER, &traceparent)?;
+    }
     for (name, value) in call.headers.texts() {
         put(name, &value)?;
     }
@@ -552,6 +556,25 @@ mod tests {
         let path = format!("/v1/customers/{}", segment("x/../../../admin").unwrap());
         send_to(base, call("GET", &path)).await.unwrap();
         assert_eq!(fake.seen.lock().unwrap()[0].target, "/v1/customers/x%2F..%2F..%2F..%2Fadmin");
+    }
+
+    #[tokio::test]
+    async fn a_call_made_for_a_request_sends_its_trace() {
+        use tracing::Instrument as _;
+        let _logs = tracing::subscriber::set_default(crate::trace::subscriber(tracing_subscriber::EnvFilter::new("off")));
+        let (fake, base) = spawn().await;
+        // Outside of a request, nothing is sent.
+        send_to(base.clone(), call("GET", "/x")).await.unwrap();
+        let trace = crate::trace::Trace::new();
+        send_to(base.clone(), call("GET", "/x")).instrument(trace.span()).await.unwrap();
+        // A header of the step wins.
+        let mut c = call("GET", "/x");
+        c.headers.set("traceparent", "mine");
+        send_to(base, c).instrument(trace.span()).await.unwrap();
+        let seen = fake.seen.lock().unwrap().clone();
+        assert_eq!(seen[0].header("traceparent"), None);
+        assert_eq!(seen[1].header("traceparent"), Some(trace.traceparent().as_str()));
+        assert_eq!(seen[2].header("traceparent"), Some("mine"));
     }
 
     #[tokio::test]

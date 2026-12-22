@@ -78,6 +78,7 @@ pub fn add_service(app: &mut App, kind: ServiceKind) {
             graphql_roots: Vec::new(),
             graphql_mutation_roles: Default::default(),
             fragments: Vec::new(),
+            jwks_publish: None,
         };
         if kind == ServiceKind::Realtime {
             svc.realtime = Some(sb_model::RealtimeConfig::default());

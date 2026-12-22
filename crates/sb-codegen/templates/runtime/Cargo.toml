@@ -63,6 +63,10 @@ s3 = ["dep:aws-config", "dep:aws-sdk-s3"]
 s3-tests = ["s3", "dep:axum"]
 # The PDF steps (`pdfDocument`, `pdfTable`, `pdfRender`...) bring the PNG decoder and the compression in.
 pdf = ["dep:png", "dep:flate2"]
+# Measured steps (`metric`) bring the listener Prometheus scrapes in: only the services that measure a step turn this on.
+metrics = ["tokio/net", "tokio/io-util"]
+# Pushing the measures (OTLP, Loki) brings the HTTP client in.
+metrics-push = ["metrics", "dep:reqwest"]
 # Outbound HTTP calls (`httpCall`) bring the HTTP client in: only the services that have such a step turn this on.
 http-client = ["dep:reqwest"]
 # The tests of the outbound calls, against a fake API on a local port.

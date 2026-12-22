@@ -136,9 +136,19 @@ fn kind(o: &serde_json::Map<String, Value>) -> &str {
     o.get("type").and_then(Value::as_str).unwrap_or_default()
 }
 
-/// The step lists of every handler of the services accepted by `only`.
-fn handlers(p: &mut Project, only: impl Fn(&str) -> bool) -> impl Iterator<Item = &mut Vec<Step>> {
-    p.services
+/// The step lists of every handler and fragment of the services accepted by `only`, and those of the shared
+/// fragments when `shared` (what is renamed is known to the whole project, not to one service).
+fn handlers(
+    p: &mut Project,
+    shared: bool,
+    only: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = &mut Vec<Step>> {
+    let Project {
+        services,
+        fragments,
+        ..
+    } = p;
+    services
         .iter_mut()
         .filter(move |s| only(&s.name))
         .flat_map(|s| {
@@ -148,7 +158,14 @@ fn handlers(p: &mut Project, only: impl Fn(&str) -> bool) -> impl Iterator<Item 
                 .chain(s.routes.iter_mut().map(|r| &mut r.steps))
                 .chain(s.consumers.iter_mut().map(|c| &mut c.steps))
                 .chain(s.jobs.iter_mut().map(|j| &mut j.steps))
+                .chain(s.fragments.iter_mut().map(|f| &mut f.steps))
         })
+        .chain(
+            fragments
+                .iter_mut()
+                .filter(move |_| shared)
+                .map(|f| &mut f.steps),
+        )
 }
 
 pub fn message(p: &mut Project, from: &str, to: &str) {
@@ -187,7 +204,7 @@ pub fn message(p: &mut Project, from: &str, to: &str) {
             }
         }
     }
-    for steps in handlers(p, |_| true) {
+    for steps in handlers(p, true, |_| true) {
         rewrite(steps, |o| {
             match kind(o) {
                 "sql" => set_if(o, "into", from, to),
@@ -226,11 +243,24 @@ pub fn topic(p: &mut Project, from: &str, to: &str) {
                 t.event_type = to.into();
             }
         }
+        // The topic the service publishes the keys of its tokens on.
+        if let Some(publish) = &mut s.jwks_publish
+            && publish.topic == from
+        {
+            publish.topic = to.into();
+        }
     }
-    for steps in handlers(p, |_| true) {
+    for steps in handlers(p, true, |_| true) {
         rewrite(steps, |o| {
             if kind(o) == "publish" {
                 set_if(o, "topic", from, to);
+            }
+            // The topic a token is checked with the keys of.
+            if kind(o) == "verifyJwt"
+                && let Some(Value::Object(source)) = o.get_mut("source")
+                && source.get("kind").and_then(Value::as_str) == Some("topic")
+            {
+                set_if(source, "topic", from, to);
             }
             // The audit event of a refusing check.
             let field = match kind(o) {
@@ -263,7 +293,7 @@ pub fn service(p: &mut Project, from: &str, to: &str) {
             }
         }
     }
-    for steps in handlers(p, |_| true) {
+    for steps in handlers(p, true, |_| true) {
         rewrite(steps, |o| {
             if matches!(
                 kind(o),
@@ -284,7 +314,7 @@ pub fn rpc(p: &mut Project, service: &str, from: &str, to: &str) {
     {
         r.name = to.into();
     }
-    for steps in handlers(p, |_| true) {
+    for steps in handlers(p, true, |_| true) {
         rewrite(steps, |o| {
             if kind(o) == "callRpc" && o.get("service").and_then(Value::as_str) == Some(service) {
                 set_if(o, "method", from, to);
@@ -308,7 +338,7 @@ pub fn table(p: &mut Project, service: &str, from: &str, to: &str) {
         }
         s.dropped_tables.retain(|d| d != to);
     }
-    for steps in handlers(p, |n| n == service) {
+    for steps in handlers(p, false, |n| n == service) {
         rewrite(steps, |o| {
             if kind(o) == "sql" {
                 each_read(o, &mut |read| {
@@ -443,7 +473,7 @@ pub fn column(p: &mut Project, service: &str, table: &str, from: &str, to: &str)
         }
     }
     let mut fields = vec![];
-    for steps in handlers(p, |n| n == service) {
+    for steps in handlers(p, false, |n| n == service) {
         let mut rows = vec![];
         rewrite(steps, |o| {
             if kind(o) == "sql" {
@@ -760,7 +790,7 @@ fn drop_from_joins(o: &mut serde_json::Map<String, Value>, table: &str, column: 
 
 /// Runs [`drop_from_joins`] on the SQL steps of the service.
 fn clean_joins(p: &mut Project, service: &str, table: &str, column: Option<&str>) {
-    for steps in handlers(p, |n| n == service) {
+    for steps in handlers(p, false, |n| n == service) {
         rewrite(steps, |o| {
             if kind(o) == "sql" {
                 // A dropped table takes with it the aggregates and the children that read it.
@@ -986,6 +1016,7 @@ mod tests {
             id: "z1".into(),
             level: sb_model::LogLevel::Info,
             message: topic_name.clone(),
+            metric: None,
         };
         p.services[0].rpcs[0].steps.push(step.clone());
         topic(&mut p, &topic_name, "renamed.topic");
@@ -1099,6 +1130,7 @@ mod tests {
                 id: "z9".into(),
                 level: sb_model::LogLevel::Info,
                 message: "last by {last.authors_name}".into(),
+                metric: None,
             },
         );
         assert_eq!(errors(&p), 0, "{:?}", sb_codegen::diagnose(&p));

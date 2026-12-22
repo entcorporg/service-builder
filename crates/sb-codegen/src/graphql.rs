@@ -231,7 +231,8 @@ fn mutation_routes(service: &Service) -> Vec<&Route> {
     service
         .routes
         .iter()
-        .filter(|r| r.method != HttpMethod::Get && r.body_format != BodyFormat::Csv)
+        // An internal route is for the other services: a client has no mutation for it.
+        .filter(|r| r.method != HttpMethod::Get && r.body_format != BodyFormat::Csv && !r.internal)
         .collect()
 }
 
@@ -368,6 +369,10 @@ fn token_check(service: &Service) -> Option<(String, String)> {
                     sb_model::JwksSource::Url { url_env } => {
                         format!("eda_runtime::jwt::Source::Url({url_env:?})")
                     }
+                    sb_model::JwksSource::Topic { topic } => format!(
+                        "eda_runtime::jwt::Source::Topic(contracts::topics::{})",
+                        sb_model::names::topic_const(topic)
+                    ),
                 };
                 found = Some((source, format!("{issuer:?}")));
             }

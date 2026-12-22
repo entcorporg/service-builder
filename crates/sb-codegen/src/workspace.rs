@@ -30,6 +30,9 @@ const RUNTIME_API_KEY: &str = include_str!("../templates/runtime/api_key.rs");
 const RUNTIME_REFRESH: &str = include_str!("../templates/runtime/refresh.rs");
 const RUNTIME_CACHE: &str = include_str!("../templates/runtime/cache.rs");
 const RUNTIME_RESILIENCE: &str = include_str!("../templates/runtime/resilience.rs");
+const RUNTIME_LIMIT: &str = include_str!("../templates/runtime/limit.rs");
+const RUNTIME_METRICS: &str = include_str!("../templates/runtime/metrics.rs");
+const RUNTIME_TRACE: &str = include_str!("../templates/runtime/trace.rs");
 const RUNTIME_SEQUENCE: &str = include_str!("../templates/runtime/sequence.rs");
 const RUNTIME_SHORT_ID: &str = include_str!("../templates/runtime/short_id.rs");
 const RUNTIME_TIME_ZONE: &str = include_str!("../templates/runtime/time_zone.rs");
@@ -87,6 +90,9 @@ pub fn files(project: &Project) -> Vec<GeneratedFile> {
         GeneratedFile::new("runtime/src/sequence.rs", RUNTIME_SEQUENCE),
         GeneratedFile::new("runtime/src/short_id.rs", RUNTIME_SHORT_ID),
         GeneratedFile::new("runtime/src/resilience.rs", RUNTIME_RESILIENCE),
+        GeneratedFile::new("runtime/src/limit.rs", RUNTIME_LIMIT),
+        GeneratedFile::new("runtime/src/metrics.rs", RUNTIME_METRICS),
+        GeneratedFile::new("runtime/src/trace.rs", RUNTIME_TRACE),
         GeneratedFile::new("runtime/src/challenge.rs", RUNTIME_CHALLENGE),
         GeneratedFile::new("runtime/src/validation.rs", RUNTIME_VALIDATION),
         GeneratedFile::new("runtime/src/webauthn.rs", RUNTIME_WEBAUTHN),
@@ -555,7 +561,20 @@ fn readme(project: &Project) -> String {
          - Environment: `KAFKA_BROKERS`, `<SERVICE>_PORT` (gRPC), `<SERVICE>_HTTP_PORT`, `CORS_ORIGINS`, `<SERVICE>_URL` (address used to call \
          another service), `<SERVICE>_DATABASE_URL`, `OUTBOX_MAX_ATTEMPTS`, and `DRAGONFLY_URL` for a service that pushes events to the browsers, counts a shared rate limit \
          or keeps a cache (a `publishLive` step and the cache writes: sent right after the commit, best effort), and the key a service signs its proof-of-work challenges with \
-         (`CHALLENGE_HMAC_KEY` by default, the same on every replica, required in production).\n\
+         (`CHALLENGE_HMAC_KEY` by default, the same on every replica, required in production). `LIMIT_WAIT_MS` (10000) is how long a step with \
+         `maxConcurrent` waits for a place before it answers a 503, `JWKS_PUBLISH_EVERY_SECS` (300) how often a service publishes its keys again.\n\
+         - A step with a `metric` name is measured, when the project has a metrics exporter: `sb_step_runs_total{service, step, outcome}` \
+         (`ok`: the flow went on; `stopped`: the step ended it) and the histogram `sb_step_duration_seconds{service, step}`. Prometheus scrapes \
+         `GET /metrics` on `METRICS_PORT` (9464 for the first service, 9465 for the second...), with `Authorization: Bearer $METRICS_TOKEN` \
+         (or `METRICS_ALLOW_OPEN=true`); OTLP is pushed as HTTP/JSON to `OTEL_EXPORTER_OTLP_ENDPOINT` (`http://localhost:4318`) every \
+         `OTEL_METRIC_EXPORT_INTERVAL` ms (60000), with `OTEL_EXPORTER_OTLP_HEADERS`; Loki gets one line per run on `LOKI_URL` \
+         (`LOKI_TENANT`, `LOKI_AUTH`, `LOKI_PUSH_EVERY_MS`), with the `trace_id` of the request.\n\
+         - Every request has a trace (`eda_runtime::trace`, W3C `traceparent`): read from the header of an HTTP or gRPC request or of a \
+         Kafka record, or started there; written as `trace_id` on every log line of the request and in the `traceparent` header of the \
+         answer; sent on with the `httpCall` steps and the events of the outbox. A task spawned for a request must be handed the span \
+         (`eda_runtime::trace::spawn`, or `.in_current_span()`), or it loses the trace.\n\
+         - A route marked internal is for the other services: it answers 404 to a request that came through a proxy (`Forwarded`, \
+         `X-Forwarded-For` or `X-Forwarded-Host`), and neither the proxy of the stack nor the OpenAPI document knows it.\n\
          - Everything here is regenerated on export: edit the project in Service Builder, not these files.\n",
     );
     s
@@ -655,12 +674,17 @@ fn service_doc(project: &Project, svc: &Service) -> String {
     }
     for r in &svc.routes {
         s.push_str(&format!(
-            "- `{} {}` -> `{}` ({}, {})\n",
+            "- `{} {}` -> `{}` ({}, {}){}\n",
             r.method.as_str(),
             r.path,
             r.name,
             r.request,
-            r.response
+            r.response,
+            if r.internal {
+                ", internal: for the other services only"
+            } else {
+                ""
+            }
         ));
     }
     for r in &svc.rpcs {
@@ -671,6 +695,17 @@ fn service_doc(project: &Project, svc: &Service) -> String {
     }
     for c in &svc.consumers {
         s.push_str(&format!("- consumes `{}` with `{}`\n", c.topic, c.name));
+    }
+    if let Some(publish) = &svc.jwks_publish {
+        s.push_str(&format!(
+            "- publishes the public keys of its tokens (a JWKS) on `{}`, at start-up and every `JWKS_PUBLISH_EVERY_SECS`\n",
+            publish.topic
+        ));
+    }
+    for topic in svc.jwks_topics() {
+        s.push_str(&format!(
+            "- reads the keys that check its tokens from `{topic}` (from the start of the topic, kept in memory)\n"
+        ));
     }
     for t in project
         .topics

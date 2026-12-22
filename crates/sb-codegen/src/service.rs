@@ -82,10 +82,13 @@ pub fn generate(project: &Project, service: &Service) -> Result<Vec<GeneratedFil
     };
 
     let mut files = vec![
-        GeneratedFile::new(format!("{}/Cargo.toml", dir(service)), cargo_toml(service)),
+        GeneratedFile::new(
+            format!("{}/Cargo.toml", dir(service)),
+            cargo_toml(project, service),
+        ),
         file(
             "main.rs",
-            main_rs(service, has_topics, publishes, !queries.is_empty()),
+            main_rs(project, service, has_topics, publishes, !queries.is_empty()),
         ),
     ];
 
@@ -128,6 +131,10 @@ pub fn generate(project: &Project, service: &Service) -> Result<Vec<GeneratedFil
     }
     if has_jobs {
         transport.push("scheduler");
+    }
+    if carries_jwks(service) {
+        transport.push("jwks");
+        transport.sort_unstable();
     }
     files.push(file(
         "transport/mod.rs",
@@ -179,6 +186,9 @@ pub fn generate(project: &Project, service: &Service) -> Result<Vec<GeneratedFil
     }
     if has_jobs {
         files.push(file("transport/scheduler.rs", scheduler_rs(service)));
+    }
+    if carries_jwks(service) {
+        files.push(file("transport/jwks.rs", jwks_rs(project, service)?));
     }
 
     let mut flows = vec![];
@@ -233,7 +243,7 @@ fn mod_rs(doc: &str, modules: &[&str]) -> String {
     c.finish()
 }
 
-fn cargo_toml(service: &Service) -> String {
+fn cargo_toml(project: &Project, service: &Service) -> String {
     // The HTTP stack is only compiled by the services that have routes.
     let http = if service.routes.is_empty() {
         ""
@@ -293,6 +303,19 @@ fn cargo_toml(service: &Service) -> String {
     if service.uses_pdf() {
         features.push("\"pdf\"");
     }
+    if measures(project, service) {
+        let pushes = project.metrics.exporters.iter().any(|e| {
+            matches!(
+                e,
+                sb_model::MetricsExporter::Otlp | sb_model::MetricsExporter::Loki
+            )
+        });
+        features.push(if pushes {
+            "\"metrics-push\""
+        } else {
+            "\"metrics\""
+        });
+    }
     let passkeys = if features.is_empty() {
         String::new()
     } else {
@@ -338,6 +361,9 @@ fn called_services<'a>(project: &'a Project, service: &Service) -> BTreeSet<&'a 
 /// Topics this service produces (declared owner, or publishing) or consumes, in project order.
 fn used_topics<'a>(project: &'a Project, service: &Service) -> Vec<&'a sb_model::Topic> {
     let mut names: BTreeSet<&str> = service.consumers.iter().map(|c| c.topic.as_str()).collect();
+    // The topics its `verifyJwt` steps read their keys from, and the one it publishes its own on.
+    names.extend(service.jwks_topics());
+    names.extend(service.jwks_publish.iter().map(|j| j.topic.as_str()));
     names.extend(
         project
             .topics
@@ -391,7 +417,29 @@ fn has_schema(service: &Service) -> bool {
         || service.has_idempotent_consumers()
 }
 
-fn main_rs(service: &Service, has_topics: bool, publishes: bool, has_sql: bool) -> String {
+/// Whether the service measures a step: one of them has a `metric` name and the project sends the measures somewhere.
+pub(crate) fn measures(project: &Project, service: &Service) -> bool {
+    !project.metrics.exporters.is_empty() && !service.measured_steps().is_empty()
+}
+
+/// Where Prometheus scrapes the service when `METRICS_PORT` says nothing else: 9464 and up, one port per service, so
+/// that the services of a project run side by side on one machine.
+pub(crate) fn metrics_port(project: &Project, service: &Service) -> u16 {
+    let index = project
+        .services
+        .iter()
+        .position(|s| s.name == service.name)
+        .unwrap_or(0);
+    9464u16.saturating_add(index as u16)
+}
+
+fn main_rs(
+    project: &Project,
+    service: &Service,
+    has_topics: bool,
+    publishes: bool,
+    has_sql: bool,
+) -> String {
     let mut c = Code::new();
     c.line(HEADER);
     c.line("mod app;");
@@ -404,6 +452,22 @@ fn main_rs(service: &Service, has_topics: bool, publishes: bool, has_sql: bool) 
     c.line("#[tokio::main]");
     c.open("async fn main() -> anyhow::Result<()>");
     c.line("eda_runtime::init_tracing();");
+    if measures(project, service) {
+        let mut exporters = project.metrics.exporters.clone();
+        exporters.sort();
+        exporters.dedup();
+        let exporters: Vec<String> = exporters
+            .iter()
+            .map(|e| format!("eda_runtime::metrics::Exporter::{e:?}"))
+            .collect();
+        c.line("// The measured steps (`metric`): where their numbers go.");
+        c.line(format!(
+            "eda_runtime::metrics::init({:?}, &[{}], {});",
+            service.name,
+            exporters.join(", "),
+            metrics_port(project, service)
+        ));
+    }
     c.line("let config = app::config::Config::from_env()?;");
     if has_topics {
         c.line("app::bootstrap::provision_topics(&config).await?;");
@@ -415,6 +479,9 @@ fn main_rs(service: &Service, has_topics: bool, publishes: bool, has_sql: bool) 
     }
     if !service.consumers.is_empty() {
         c.line("transport::kafka::spawn_consumers(&config, &ctx);");
+    }
+    if carries_jwks(service) {
+        c.line("transport::jwks::spawn(&config)?;");
     }
     let has_jobs = !service.jobs.is_empty();
     if has_jobs {
@@ -975,7 +1042,7 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
     c.line("pub db: sqlx::PgPool,");
     for name in &called {
         c.line(format!(
-            "pub {}: pb::{}_client::{name}Client<tonic::transport::Channel>,",
+            "pub {}: pb::{}_client::{name}Client<Traced>,",
             snake(name),
             snake(name)
         ));
@@ -990,7 +1057,7 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
         let target = project.service(name).expect("validated");
         let env = format!("{}_URL", shouty(name));
         c.line(format!(
-            "{}: pb::{}_client::{name}Client::new(",
+            "{}: pb::{}_client::{name}Client::with_interceptor(",
             snake(name),
             snake(name)
         ));
@@ -998,11 +1065,25 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
             "    tonic::transport::Endpoint::from_shared(eda_runtime::env_or({env:?}, \"http://127.0.0.1:{}\"))?.connect_lazy(),",
             target.port
         ));
+        c.line("    send_trace as SendTrace,");
         c.line("),");
     }
     c.close_with(")");
     c.close();
     c.close();
+    if !called.is_empty() {
+        c.blank();
+        c.line("/// A channel to another service that sends the trace of the request with every call (`eda_runtime::trace`).");
+        c.line("pub type Traced = tonic::service::interceptor::InterceptedService<tonic::transport::Channel, SendTrace>;");
+        c.line("pub type SendTrace = fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>;");
+        c.blank();
+        c.open("fn send_trace(mut request: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>");
+        c.open("if let Some(value) = eda_runtime::trace::traceparent().and_then(|t| t.parse().ok())");
+        c.line("request.metadata_mut().insert(eda_runtime::trace::HEADER, value);");
+        c.close();
+        c.line("Ok(request)");
+        c.close();
+    }
     c.finish()
 }
 
@@ -1014,6 +1095,7 @@ fn grpc_rs(service: &Service) -> String {
     c.line(HEADER);
     c.line("use contracts::pb;");
     c.line("use tonic::{Request, Response, Status};");
+    c.line("use tracing::Instrument as _;");
     c.blank();
     c.line("use crate::{");
     c.line("    app::{config::Config, ctx::Ctx},");
@@ -1058,6 +1140,8 @@ fn grpc_rs(service: &Service) -> String {
             r.request,
             r.response
         ));
+        c.line("let trace = trace_of(&request);");
+        c.open("async");
         c.line(format!(
             "flows::rpc::{}(&self.ctx, request.into_inner())",
             snake(&r.name)
@@ -1072,7 +1156,16 @@ fn grpc_rs(service: &Service) -> String {
         c.line("Status::internal(format!(\"{e:#}\"))");
         c.close_with(")");
         c.close();
+        c.line(".instrument(trace.span())");
+        c.line(".await");
+        c.close();
     }
+    c.close();
+    c.blank();
+    c.line("/// The trace the call runs in (`eda_runtime::trace`): the one its `traceparent` metadata names, a new one without it.");
+    c.open("fn trace_of<T>(request: &Request<T>) -> eda_runtime::trace::Trace");
+    c.line("let parent = request.metadata().get(eda_runtime::trace::HEADER).and_then(|v| v.to_str().ok());");
+    c.line("eda_runtime::trace::Trace::incoming(parent)");
     c.close();
     c.finish()
 }
@@ -1136,6 +1229,88 @@ fn kafka_rs(project: &Project, service: &Service) -> String {
     c.finish()
 }
 
+/// Whether the keys of tokens travel by a topic for this service: it publishes its own, or reads those of another.
+fn carries_jwks(service: &Service) -> bool {
+    service.jwks_publish.is_some() || !service.jwks_topics().is_empty()
+}
+
+/// The event of a topic that carries a JWKS, and the schema of an item of its `keys`.
+fn jwks_event<'a>(
+    project: &'a Project,
+    topic: &str,
+) -> Result<(&'a sb_model::Topic, &'a str), CodegenError> {
+    let found = project.topic(topic).and_then(|t| {
+        let keys = project.message(&t.message)?.field("keys")?;
+        match &keys.ty {
+            FieldType::Message { name } => Some((t, name.as_str())),
+            _ => None,
+        }
+    });
+    found.ok_or_else(|| CodegenError::Internal(format!("`{topic}` does not carry a JWKS")))
+}
+
+/// `transport/jwks.rs`: the keys of the tokens on their topic. The service that signs publishes its public keys there, the
+/// ones that verify follow the topic and keep the keys in memory (see `eda_runtime::jwt::topic`).
+fn jwks_rs(project: &Project, service: &Service) -> Result<String, CodegenError> {
+    let mut c = Code::new();
+    c.line(HEADER);
+    c.line("//! The public keys of the access tokens, carried by a topic (see `eda_runtime::jwt::topic`): no service calls another to");
+    c.line("//! check a token, and a rotation reaches every instance as soon as it is published.");
+    c.blank();
+    c.line("use contracts::{pb, topics};");
+    c.blank();
+    c.line("use crate::app::config::Config;");
+    c.blank();
+    c.line("/// Starts the background tasks: one that publishes the keys of this service, one per topic it reads keys from.");
+    c.open("pub fn spawn(config: &Config) -> anyhow::Result<()>");
+    if let Some(publish) = &service.jwks_publish {
+        let (topic, item) = jwks_event(project, &publish.topic)?;
+        let list: Vec<String> = publish.key_envs.iter().map(|k| format!("{k:?}")).collect();
+        c.line(format!(
+            "// `{}` ({}): the public keys of these seeds, the first being the one that signs. Never a seed.",
+            topic.name, topic.message
+        ));
+        c.line(format!("let keys = pb::{} {{", topic.message));
+        c.line(format!(
+            "    keys: eda_runtime::jwt::public_keys(&[{}])?",
+            list.join(", ")
+        ));
+        c.line("        .into_iter()");
+        c.line(format!(
+            "        .map(|k| pb::{item} {{ kty: k.kty, crv: k.crv, alg: k.alg, kid: k.kid, x: k.x, ..Default::default() }})"
+        ));
+        c.line("        .collect(),");
+        c.line("    ..Default::default()");
+        c.line("};");
+        c.line(format!(
+            "tokio::spawn(eda_runtime::jwt::topic::publish(config.brokers.clone(), topics::{}, {:?}, keys));",
+            topic_const(&topic.name),
+            service.name
+        ));
+    }
+    for name in service.jwks_topics() {
+        let (topic, _) = jwks_event(project, name)?;
+        c.line(format!(
+            "// `{}` ({}): the keys the `verifyJwt` steps check the tokens with.",
+            topic.name, topic.message
+        ));
+        c.open(format!(
+            "tokio::spawn(eda_runtime::jwt::topic::follow(config.brokers.clone(), topics::{}, |event: pb::{}|",
+            topic_const(&topic.name),
+            topic.message
+        ));
+        c.line("event");
+        c.line("    .keys");
+        c.line("    .into_iter()");
+        c.line("    .map(|k| eda_runtime::jwt::Jwk { kty: k.kty, crv: k.crv, alg: k.alg, kid: k.kid, x: k.x })");
+        c.line("    .collect()");
+        c.close_with("));");
+    }
+    c.line("Ok(())");
+    c.close();
+    Ok(c.finish())
+}
+
 /// The outbound side of Kafka: relays the events the flows queued in the outbox table.
 fn outbox_rs() -> String {
     let mut c = Code::new();
@@ -1183,7 +1358,17 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     }
     let verb = |m: HttpMethod| m.as_str().to_lowercase();
     // Only the first method of a path is a free function; the others chain on the `MethodRouter`.
-    let mut verbs: Vec<String> = paths.iter().map(|(_, rs)| verb(rs[0].method)).collect();
+    // (A path with public and internal routes has two routers, merged: the first method of each is a free function.)
+    let mut verbs: Vec<String> = paths
+        .iter()
+        .flat_map(|(_, rs)| {
+            [false, true]
+                .into_iter()
+                .filter_map(|internal| rs.iter().find(|r| r.internal == internal))
+                .map(|r| verb(r.method))
+        })
+        .collect();
+    let any_internal = service.routes.iter().any(|r| r.internal);
     let serves_openapi = project.openapi.serve;
     if serves_openapi || service.challenge.is_some() {
         verbs.push("get".into());
@@ -1280,24 +1465,28 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     c.open("pub async fn serve(config: &Config, ctx: Ctx) -> anyhow::Result<()>");
     c.line("let app = Router::new()");
     for (path, routes) in &paths {
-        let mut chain = String::new();
-        for (i, r) in routes.iter().enumerate() {
-            if i == 0 {
+        let chain_of = |internal: bool| -> String {
+            let mut chain = String::new();
+            for r in routes.iter().filter(|r| r.internal == internal) {
                 chain.push_str(&format!(
-                    "{}({}::handle_{})",
-                    verb(r.method),
-                    module_of(r),
-                    r.name
-                ));
-            } else {
-                chain.push_str(&format!(
-                    ".{}({}::handle_{})",
+                    "{}{}({}::handle_{})",
+                    if chain.is_empty() { "" } else { "." },
                     verb(r.method),
                     module_of(r),
                     r.name
                 ));
             }
-        }
+            // An internal route is not served to a request that came through a proxy.
+            if internal && !chain.is_empty() {
+                chain.push_str(".layer(axum::middleware::from_fn(internal_only))");
+            }
+            chain
+        };
+        let mut chain = match (chain_of(false), chain_of(true)) {
+            (public, internal) if internal.is_empty() => public,
+            (public, internal) if public.is_empty() => internal,
+            (public, internal) => format!("{public}.merge({internal})"),
+        };
         // An image travels in base64 inside the JSON: the default limit of the body (2 MB) would refuse a 2 MB image.
         let mut limit = 0usize;
         for r in routes {
@@ -1338,6 +1527,8 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
         // The default predicate leaves out event streams, gRPC and images; a small answer is not worth the header it costs.
         c.line("    .layer(CompressionLayer::new().compress_when(DefaultPredicate::new().and(SizeAbove::new(256))))");
     }
+    // The outermost layer: whatever answers, a refusal of the CORS included, is in the trace of its request.
+    c.line("    .layer(axum::middleware::from_fn(traced))");
     c.line("    .with_state(ctx);");
     c.line("let listener = tokio::net::TcpListener::bind((\"0.0.0.0\", config.http_port)).await?;");
     c.line(format!(
@@ -1346,6 +1537,20 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     ));
     c.line("axum::serve(listener, app).await?;");
     c.line("Ok(())");
+    c.close();
+    c.blank();
+
+    c.line("/// Runs the request in its trace (`eda_runtime::trace`): the one its `traceparent` header names, a new one without it.");
+    c.line("/// Every log line of the request carries the `trace_id`, and the answer says it in its own `traceparent`.");
+    c.open("async fn traced(request: axum::extract::Request, next: axum::middleware::Next) -> Response");
+    c.line("use tracing::Instrument as _;");
+    c.line("let parent = request.headers().get(eda_runtime::trace::HEADER).and_then(|v| v.to_str().ok());");
+    c.line("let trace = eda_runtime::trace::Trace::incoming(parent);");
+    c.line("let mut response = next.run(request).instrument(trace.span()).await;");
+    c.open("if let Ok(value) = HeaderValue::from_str(&trace.traceparent())");
+    c.line("response.headers_mut().insert(eda_runtime::trace::HEADER, value);");
+    c.close();
+    c.line("response");
     c.close();
     c.blank();
 
@@ -1362,6 +1567,20 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     c.line("layer.allow_origin(origins)");
     c.close();
     c.close();
+
+    if any_internal {
+        c.blank();
+        c.line("/// An internal route is for the other services of the stack, which call this one directly. A request that came through a");
+        c.line("/// proxy carries what the proxy added (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`), which a caller from outside");
+        c.line("/// cannot take off: it is answered as if the route did not exist.");
+        c.open("async fn internal_only(request: axum::extract::Request, next: axum::middleware::Next) -> Response");
+        c.line("let headers = request.headers();");
+        c.open("if [\"forwarded\", \"x-forwarded-for\", \"x-forwarded-host\"].iter().any(|name| headers.contains_key(*name))");
+        c.line("return StatusCode::NOT_FOUND.into_response();");
+        c.close();
+        c.line("next.run(request).await");
+        c.close();
+    }
 
     if serves_openapi {
         c.blank();
@@ -2303,9 +2522,14 @@ fn jwt_settings(service: &Service) -> (BTreeSet<&str>, BTreeSet<&str>) {
                 sb_model::JwksSource::Url { url_env } => {
                     urls.insert(url_env.as_str());
                 }
+                // Nothing in the environment: the keys come by the topic.
+                sb_model::JwksSource::Topic { .. } => {}
             },
             _ => {}
         });
+    }
+    if let Some(publish) = &service.jwks_publish {
+        seeds.extend(publish.key_envs.iter().map(String::as_str));
     }
     (seeds, urls)
 }
@@ -2796,6 +3020,39 @@ fn steps(
             begin(c, service);
         }
         c.line(format!("// {}", describe(step)));
+        // A measured step: its run is timed from here. A step that always ends the flow is counted at once (an
+        // answer is a run that went well, a refusal one that stopped); for the others the run is over after their
+        // code, which is then never the value of the block.
+        let measured = step
+            .metric()
+            .filter(|_| !project.metrics.exporters.is_empty())
+            .map(|name| {
+                let var: String = step
+                    .id()
+                    .chars()
+                    .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+                    .collect();
+                (
+                    format!("eda_runtime::metrics::measure({name:?})"),
+                    format!("__metric_{var}"),
+                )
+            });
+        let measured = match (measured, step) {
+            (Some((run, _)), Step::Respond { .. }) => {
+                c.line(format!("{run}.done();"));
+                None
+            }
+            (Some((run, _)), Step::Fail { .. }) => {
+                c.line(format!("drop({run});"));
+                None
+            }
+            (Some((run, var)), _) => {
+                c.line(format!("let {var} = {run};"));
+                c.tail = false;
+                Some(var)
+            }
+            (None, _) => None,
+        };
         match step {
             Step::Log { level, message, .. } => {
                 c.line(log_code(project, scope, *level, message)?);
@@ -3031,6 +3288,7 @@ fn steps(
                 bind,
                 circuit,
                 max_concurrent,
+                metric: _,
             } => {
                 let target = project.service(service).ok_or_else(|| {
                     CodegenError::Internal(format!("unknown service `{service}`"))
@@ -3195,6 +3453,7 @@ fn steps(
                 max,
                 window_secs,
                 shared,
+                metric: _,
             } => {
                 let key = lower(project, scope, key, &TypeRef::scalar(FieldType::String))?;
                 if *shared {
@@ -3620,10 +3879,13 @@ fn steps(
                     Some(code) => format!("Some({code:?})"),
                     None => "None".to_string(),
                 };
-                let call = format!(
-                    "eda_runtime::password::check({password_ref}, &[{}], {min_score}, {refuse_breached}, ({min_length:?}, {max_length:?}), {code}).await?",
-                    words.join(", "),
-                    password_ref = crate::expr::by_ref(&password)
+                let call = limited(
+                    step,
+                    format!(
+                        "eda_runtime::password::check({password_ref}, &[{}], {min_score}, {refuse_breached}, ({min_length:?}, {max_length:?}), {code}).await?",
+                        words.join(", "),
+                        password_ref = crate::expr::by_ref(&password)
+                    ),
                 );
                 match bind {
                     Some(bind) => {
@@ -3716,7 +3978,11 @@ fn steps(
                 let input = lower(project, scope, input, &text)?;
                 weakness_line(c, project, scope, weakness, &input)?;
                 c.line(format!(
-                    "let {bind}: String = eda_runtime::crypto::hash_password({input}).await?;"
+                    "let {bind}: String = {};",
+                    limited(
+                        step,
+                        format!("eda_runtime::crypto::hash_password({input}).await?")
+                    )
                 ));
                 scope.bind(bind.clone(), text);
             }
@@ -3736,7 +4002,11 @@ fn steps(
                 let password = lower(project, scope, password, &text)?;
                 let stored = lower(project, scope, stored, &maybe)?;
                 c.line(format!(
-                    "let {bind}: bool = eda_runtime::crypto::verify_password({password}, {stored}).await;"
+                    "let {bind}: bool = {};",
+                    limited(
+                        step,
+                        format!("eda_runtime::crypto::verify_password({password}, {stored}).await")
+                    )
                 ));
                 scope.bind(bind.clone(), TypeRef::scalar(FieldType::Bool));
                 if let Some(on_fail) = on_fail {
@@ -3841,6 +4111,10 @@ fn steps(
                     sb_model::JwksSource::Url { url_env } => {
                         format!("eda_runtime::jwt::Source::Url({url_env:?})")
                     }
+                    sb_model::JwksSource::Topic { topic } => format!(
+                        "eda_runtime::jwt::Source::Topic(contracts::topics::{})",
+                        topic_const(topic)
+                    ),
                 };
                 c.open(format!("let {bind}: pb::{schema} ="));
                 c.line(format!("let token = {token};"));
@@ -4028,6 +4302,14 @@ fn steps(
                     PdfFormat::A5 => "A5",
                     PdfFormat::Letter => "Letter",
                 };
+                // The place is held for as long as the document lives: until the end of the flow it is started in.
+                if let Some((Some(places), group)) = step.work_limit() {
+                    c.line(format!(
+                        "let {doc}_slot = eda_runtime::limit::enter({:?}, {places}).await?;",
+                        group.unwrap_or(step.id()),
+                        doc = pdf_var(bind),
+                    ));
+                }
                 // A document that is only rendered is never changed.
                 c.line("#[allow(unused_mut)]");
                 c.line(format!(
@@ -4219,7 +4501,16 @@ fn steps(
                 let body = lower(project, scope, body, &text)?;
                 let content_type = lower(project, scope, content_type, &text)?;
                 c.line(format!(
-                    "eda_runtime::s3::put({bucket_env:?}, {key_ref}, {body_ref}, {content_type_ref}).await?;", key_ref = crate::expr::by_ref(&key), body_ref = crate::expr::by_ref(&body), content_type_ref = crate::expr::by_ref(&content_type)
+                    "{};",
+                    limited(
+                        step,
+                        format!(
+                            "eda_runtime::s3::put({bucket_env:?}, {key_ref}, {body_ref}, {content_type_ref}).await?",
+                            key_ref = crate::expr::by_ref(&key),
+                            body_ref = crate::expr::by_ref(&body),
+                            content_type_ref = crate::expr::by_ref(&content_type)
+                        )
+                    )
                 ));
             }
             Step::ObjectGet {
@@ -4231,7 +4522,14 @@ fn steps(
                 let text = TypeRef::scalar(FieldType::String);
                 let key = lower(project, scope, key, &text)?;
                 c.line(format!(
-                    "let {bind}: Option<String> = eda_runtime::s3::get({bucket_env:?}, {key_ref}).await?;", key_ref = crate::expr::by_ref(&key)
+                    "let {bind}: Option<String> = {};",
+                    limited(
+                        step,
+                        format!(
+                            "eda_runtime::s3::get({bucket_env:?}, {key_ref}).await?",
+                            key_ref = crate::expr::by_ref(&key)
+                        )
+                    )
                 ));
                 scope.bind(
                     bind.clone(),
@@ -4351,6 +4649,11 @@ fn steps(
             Step::Code { code, .. } => {
                 c.line(code.trim_end());
             }
+        }
+        if let Some(var) = measured {
+            // Not reached when every path of the step ends the flow (a condition whose two sides answer).
+            c.line("#[allow(unreachable_code)]");
+            c.line(format!("{var}.done();"));
         }
     }
     c.tail = outer_tail;
@@ -4508,6 +4811,18 @@ fn placeholder(n: usize, col: &Column) -> String {
     }
 }
 
+/// `work` (an expression) run while holding a place of the step's limit (`maxConcurrent`, in its `concurrencyGroup` or in a
+/// group of its own), or as it is when the step has none. The place is given back as soon as the work is done.
+fn limited(step: &Step, work: String) -> String {
+    match step.work_limit() {
+        Some((Some(places), group)) => format!(
+            "{{ let _slot = eda_runtime::limit::enter({:?}, {places}).await?; {work} }}",
+            group.unwrap_or(step.id())
+        ),
+        _ => work,
+    }
+}
+
 /// The `eda_runtime::resilience::Policy` of a call: its circuit and its bulkhead, or none of either.
 pub(crate) fn resilience_policy(
     circuit: &Option<sb_model::CircuitConfig>,
@@ -4608,6 +4923,7 @@ fn sql_step(
         group_by: _,
         measures: _,
         dictionary: _,
+        metric: _,
     } = step
     else {
         return Ok(());

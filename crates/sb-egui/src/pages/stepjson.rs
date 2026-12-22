@@ -81,6 +81,7 @@ pub fn has_editor(kind: &str, key: &str, spec_kind: &Kind, table: bool) -> bool 
         ("refreshRotate", "onReplay") => true,
         ("passwordStrength", "inputs") => true,
         ("verifyJwt", "otherIssuer") => true,
+        ("include", "fragment") => true,
         ("pdfTable", "columns") => true,
         ("pdfDocument", "format") | ("pdfSeparator", "kind") => true,
         (k, "align" | "rightAlign") if k.starts_with("pdf") => true,
@@ -116,6 +117,7 @@ pub fn structured(
         ("respond", "cookies") => cookies(app, ui, id, text, vars),
         ("respond", "headers") => response_headers(app, ui, id, text, vars),
         ("sql", "table") => table_pick(app, ui, id, service, text),
+        ("include", "fragment") => fragment_pick(app, ui, id, service, text),
         ("sql", "columns" | "conflict") => columns_ticks(ui, &query?, text),
         ("sql", "columnAs") => column_as(ui, id, &v, text),
         ("sql", "orderBy") => order_pick(ui, id, &query?, text),
@@ -139,7 +141,9 @@ pub fn structured(
         ("sql", "aggregates") => {
             super::stepshape::aggregates(app, ui, id, service, &query?, text, vars)
         }
-        ("sql", "children") => super::stepshape::children(app, ui, id, service, &query?, text, vars),
+        ("sql", "children") => {
+            super::stepshape::children(app, ui, id, service, &query?, text, vars)
+        }
         ("callRpc" | "httpCall", "circuit") => super::stepshape::circuit(ui, id, text),
         ("checkQuota", "period") => super::stepshape::period(ui, id, text),
         ("verifyPassword" | "totpVerify" | "recoveryCodeUse", "onFail")
@@ -155,7 +159,7 @@ pub fn structured(
         ("pdfSeparator", "kind") => labelled(ui, id, text, &PDF_SEPARATORS),
         (k, "align" | "rightAlign") if k.starts_with("pdf") => labelled(ui, id, text, &PDF_ALIGNS),
         ("sql", "values") => column_values(app, ui, id, &table?, text, vars),
-        ("verifyJwt", "source") => jwks_source(ui, id, text),
+        ("verifyJwt", "source") => jwks_source(app, ui, id, text),
         ("verifyJwt", "schema") => schema_pick(app, ui, id, text, false),
         ("cacheGet" | "cacheSet" | "cacheUpdate", "schema") => {
             schema_pick(app, ui, id, text, false)
@@ -947,21 +951,43 @@ fn response_headers(
 
 // ---- where the keys of a token come from ----
 
-fn jwks_source(ui: &mut Ui, id: egui::Id, text: &str) -> Option<String> {
+fn jwks_source(app: &mut App, ui: &mut Ui, id: egui::Id, text: &str) -> Option<String> {
     let current: JwksSource = serde_json::from_str(text).unwrap_or(JwksSource::Keys {
         key_envs: vec!["JWT_SIGNING_KEY".into()],
     });
     let kinds = [
         "les graines de ce service".to_string(),
         "le JWKS du service qui signe".to_string(),
+        "un topic où les clés sont publiées".to_string(),
     ];
     let shown = match current {
         JwksSource::Keys { .. } => &kinds[0],
         JwksSource::Url { .. } => &kinds[1],
+        JwksSource::Topic { .. } => &kinds[2],
+    };
+    // The topics a service publishes its keys on first, then the others (one that is fed from outside the project).
+    let topics: Vec<String> = {
+        let p = app.project();
+        let published = |name: &str| {
+            p.services
+                .iter()
+                .any(|s| s.jwks_publish.as_ref().is_some_and(|j| j.topic == name))
+        };
+        let (mut first, rest): (Vec<String>, Vec<String>) = p
+            .topics
+            .iter()
+            .map(|t| t.name.clone())
+            .partition(|name| published(name));
+        first.extend(rest);
+        first
     };
     let mut out = None;
     if let Some(v) = super::assignments::pick(ui, id.with("kind"), shown, &kinds, f32::MAX) {
-        out = Some(push(&if v == kinds[1] {
+        out = Some(push(&if v == kinds[2] {
+            JwksSource::Topic {
+                topic: topics.first().cloned().unwrap_or_default(),
+            }
+        } else if v == kinds[1] {
             JwksSource::Url {
                 url_env: "AUTH_JWKS_URL".into(),
             }
@@ -972,6 +998,20 @@ fn jwks_source(ui: &mut Ui, id: egui::Id, text: &str) -> Option<String> {
         }));
     }
     match current {
+        JwksSource::Topic { topic } => {
+            ui.horizontal(|ui| {
+                small(ui, "Topic");
+                if let Some(v) =
+                    super::assignments::pick(ui, id.with("topic"), &topic, &topics, f32::MAX)
+                {
+                    out = Some(push(&JwksSource::Topic { topic: v }));
+                }
+            });
+            small(
+                ui,
+                "Lu depuis son début au démarrage, puis gardé en mémoire : aucun appel pour vérifier un jeton.",
+            );
+        }
         JwksSource::Url { url_env } => {
             ui.horizontal(|ui| {
                 small(ui, "URL dans");
@@ -1048,7 +1088,11 @@ impl Query {
         table: &str,
         joins: &[SqlJoin],
     ) -> Option<Query> {
-        Query::of(app, service, &serde_json::json!({ "table": table, "joins": joins }))
+        Query::of(
+            app,
+            service,
+            &serde_json::json!({ "table": table, "joins": joins }),
+        )
     }
 
     fn column(&self, name: &str) -> Option<&Column> {
@@ -1077,6 +1121,55 @@ impl Query {
             })
             .collect()
     }
+}
+
+/// The fragment an `include` step plays, picked among those of the service and the shared ones of the project (in a
+/// shared fragment, `service` is no service: the shared ones only).
+fn fragment_pick(
+    app: &mut App,
+    ui: &mut Ui,
+    id: egui::Id,
+    service: usize,
+    text: &str,
+) -> Option<String> {
+    let p = app.project();
+    let svc = p.services.get(service);
+    let names = p.fragment_names(svc);
+    let label = |name: &str, shared: bool| {
+        if shared {
+            format!("{name}  ·  partagé")
+        } else {
+            name.to_string()
+        }
+    };
+    let current = names.iter().find(|(n, _)| *n == text);
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(id.with("fragment"))
+        .selected_text(match current {
+            Some((n, shared)) => label(n, *shared),
+            None if text.is_empty() => "—".to_string(),
+            None => format!("{text}  ·  introuvable"),
+        })
+        .width(ui.available_width().max(30.0))
+        .truncate()
+        .show_ui(ui, |ui| {
+            for (n, shared) in &names {
+                if ui.selectable_label(*n == text, label(n, *shared)).clicked() && *n != text {
+                    picked = Some(n.to_string());
+                }
+            }
+        });
+    if names.is_empty() {
+        small(
+            ui,
+            if svc.is_some() {
+                "Aucun fragment : créez-en un dans le service (Fragments d’étapes) ou, pour tous les services, dans le panneau du projet (Fragments partagés)."
+            } else {
+                "Aucun autre fragment partagé."
+            },
+        );
+    }
+    picked
 }
 
 fn table_pick(
@@ -1520,7 +1613,9 @@ mod tests {
         let mut missing = vec![];
         for kind in stepform::kinds() {
             for spec in stepform::specs(&kind) {
-                if matches!(spec.kind, Kind::Json) && !has_editor(&kind, &spec.key, &spec.kind, true) {
+                if matches!(spec.kind, Kind::Json)
+                    && !has_editor(&kind, &spec.key, &spec.kind, true)
+                {
                     missing.push(format!("{kind}.{}", spec.key));
                 }
             }

@@ -165,6 +165,74 @@ fn project(app: &mut App, ui: &mut Ui) {
     if let Some(v) = path {
         app.edit(|p| p.openapi.path = v);
     }
+
+    metrics(app, ui);
+    fragments(app, ui, None);
+}
+
+/// Where the measures of the steps go: the exporters of the project, each one ticked or not.
+fn metrics(app: &mut App, ui: &mut Ui) {
+    use sb_model::MetricsExporter;
+    separator(ui);
+    let project = app.project();
+    let on = project.metrics.exporters.clone();
+    let measured: usize = project
+        .with_fragments()
+        .services
+        .iter()
+        .map(|s| s.measured_steps().len())
+        .sum();
+    let mut toggled: Option<(MetricsExporter, bool)> = None;
+    section(
+        ui,
+        "Métriques",
+        "publish",
+        |_| {},
+        |ui| {
+            for (exporter, name, label, hint) in [
+                (
+                    MetricsExporter::Prometheus,
+                    "Prometheus",
+                    "Chaque service répond à GET /metrics",
+                    "Format texte de Prometheus, sur un port à part : METRICS_PORT (9464 pour le premier service, 9465 pour le suivant…). Demande « Authorization: Bearer $METRICS_TOKEN », ou METRICS_ALLOW_OPEN=true pour l’ouvrir.",
+                ),
+                (
+                    MetricsExporter::Otlp,
+                    "OTLP",
+                    "Chaque service pousse vers OpenTelemetry",
+                    "OTLP/HTTP (JSON) vers OTEL_EXPORTER_OTLP_ENDPOINT (http://localhost:4318 par défaut : un collecteur OpenTelemetry ou tout outil qui parle OTLP), toutes les OTEL_METRIC_EXPORT_INTERVAL ms (60000). En-têtes : OTEL_EXPORTER_OTLP_HEADERS.",
+                ),
+                (
+                    MetricsExporter::Loki,
+                    "Loki",
+                    "Chaque service pousse une ligne par exécution",
+                    "Vers LOKI_URL, dans le flux {service, step, outcome}, avec la durée en ms : à interroger en LogQL (quantile_over_time, count_over_time). LOKI_TENANT et LOKI_AUTH pour un Loki protégé.",
+                ),
+            ] {
+                let was = on.contains(&exporter);
+                if let Some(v) = field(ui, name, hint, |ui| crate::widgets::check(ui, was, label)) {
+                    toggled = Some((exporter, v));
+                }
+            }
+            empty(
+                ui,
+                &match (measured, on.is_empty()) {
+                    (0, _) => "Aucune étape n’est mesurée : donnez un nom au champ « Mesurer sous le nom » d’un bloc de logique.".to_string(),
+                    (n, true) => format!("{n} mesure(s) nommée(s) dans les blocs, mais aucun exporteur coché : rien n’est mesuré."),
+                    (n, false) => format!("{n} mesure(s) : sb_step_runs_total{{service, step, outcome}} et sb_step_duration_seconds{{service, step}}."),
+                },
+            );
+        },
+    );
+    if let Some((exporter, v)) = toggled {
+        app.edit(move |p| {
+            p.metrics.exporters.retain(|e| *e != exporter);
+            if v {
+                p.metrics.exporters.push(exporter);
+                p.metrics.exporters.sort();
+            }
+        });
+    }
 }
 
 fn service(app: &mut App, ui: &mut Ui, name: &str) {
@@ -255,9 +323,10 @@ fn service(app: &mut App, ui: &mut Ui, name: &str) {
     compression(app, ui, svc, &sname);
     graphql(app, ui, svc, &sname);
     challenge(app, ui, svc, &sname);
+    jwks_publish(app, ui, &project, svc, &sname);
     consumers(app, ui, &project, si);
     jobs(app, ui, svc, si);
-    fragments(app, ui, svc, si);
+    fragments(app, ui, Some((svc, si)));
     delete_service_button(app, ui, si);
 }
 
@@ -415,6 +484,119 @@ fn graphql(app: &mut App, ui: &mut Ui, svc: &Service, sname: &str) {
                     } else {
                         s.graphql_mutation_roles.insert(name, list);
                     }
+                }
+            }
+        });
+    }
+}
+
+/// The public keys of the tokens the service signs, published on a topic for the services that check them: which topic,
+/// which seeds. Ticking it finds the topic that carries keys, or makes one with its schemas.
+fn jwks_publish(app: &mut App, ui: &mut Ui, project: &Project, svc: &Service, sname: &str) {
+    separator(ui);
+    let current = svc.jwks_publish.clone();
+    // The seeds its steps already sign with: what a first tick publishes.
+    let signing: Vec<String> = {
+        let mut seeds: Vec<String> = vec![];
+        for step in svc.handler_steps() {
+            step.walk(&mut |s| {
+                let found: Vec<&String> = match s {
+                    sb_model::Step::Jwks { key_envs, .. } => key_envs.iter().collect(),
+                    sb_model::Step::SignJwt { key_env, .. } => vec![key_env],
+                    _ => vec![],
+                };
+                for seed in found {
+                    if !seeds.contains(seed) {
+                        seeds.push(seed.clone());
+                    }
+                }
+            });
+        }
+        if seeds.is_empty() {
+            seeds.push("JWT_SIGNING_KEY".into());
+        }
+        seeds
+    };
+    let topics: Vec<String> = project
+        .topics
+        .iter()
+        .filter(|t| project.is_jwks(&t.message))
+        .map(|t| t.name.clone())
+        .collect();
+    let (on, topic, seeds) = section(
+        ui,
+        "Clés des jetons (JWKS)",
+        "publish",
+        |_| {},
+        |ui| {
+            let on = field(
+                ui,
+                "Publier",
+                "Les clés publiques des jetons que le service signe sont publiées sur un topic, au démarrage puis toutes les 5 minutes (JWKS_PUBLISH_EVERY_SECS). Les services qui vérifient les jetons (« Vérifier un jeton », clés lues sur un topic) les gardent en mémoire : aucun appel entre services, et une rotation arrive dès que ce service redémarre. Jamais une clé privée.",
+                |ui| {
+                    crate::widgets::check(
+                        ui,
+                        current.is_some(),
+                        "Le service publie ses clés sur un topic",
+                    )
+                },
+            );
+            let (mut topic, mut seeds) = (None, None);
+            if let Some(c) = &current {
+                topic = field(
+                    ui,
+                    "Topic",
+                    "Un topic dont l’événement a la forme d’un JWKS : « keys », une liste d’un schéma aux textes kty, crv, alg, kid et x. Le service doit en être producteur.",
+                    |ui| choice(ui, ("jwks-topic", sname), &topics, &c.topic),
+                );
+                seeds = field(
+                    ui,
+                    "Graines",
+                    "Variables d’environnement des graines, séparées par des virgules. La première signe ; pour une rotation, mettre la nouvelle en tête et garder l’ancienne tant que ses jetons circulent.",
+                    |ui| {
+                        commit_entry(
+                            ui,
+                            ("jwks-seeds", sname),
+                            &c.key_envs.join(", "),
+                            true,
+                            "JWT_SIGNING_KEY",
+                            false,
+                        )
+                    },
+                );
+            }
+            (on, topic, seeds)
+        },
+    );
+    let sname = sname.to_string();
+    if let Some(on) = on {
+        app.edit(move |p| {
+            if on {
+                p.publish_jwks(&sname, signing);
+            } else if let Some(s) = svc_mut(p, &sname) {
+                s.jwks_publish = None;
+            }
+        });
+        return;
+    }
+    if topic.is_some() || seeds.is_some() {
+        app.edit(move |p| {
+            if let Some(name) = &topic
+                && let Some(t) = p.topics.iter_mut().find(|t| t.name == *name)
+                && !t.producers.contains(&sname)
+            {
+                t.producers.push(sname.clone());
+            }
+            if let Some(c) = svc_mut(p, &sname).and_then(|s| s.jwks_publish.as_mut()) {
+                if let Some(v) = topic {
+                    c.topic = v;
+                }
+                if let Some(v) = seeds {
+                    c.key_envs = v
+                        .split(',')
+                        .map(|seed| seed.trim().to_string())
+                        .filter(|seed| !seed.is_empty())
+                        .collect();
                 }
             }
         });
@@ -803,6 +985,7 @@ fn routes(app: &mut App, ui: &mut Ui, svc: &Service, sname: &str) {
                     response_format: Default::default(),
                     body_format: Default::default(),
                     csv_mode: Default::default(),
+                    internal: false,
                     path: format!("/{}", name.replace('_', "-")),
                     name,
                     method: HttpMethod::Get,
@@ -1092,31 +1275,80 @@ fn jobs(app: &mut App, ui: &mut Ui, svc: &Service, si: usize) {
     }
 }
 
-/// The fragments of the service: steps written once, played by an `include` step wherever they are needed.
-fn fragments(app: &mut App, ui: &mut Ui, svc: &Service, si: usize) {
+/// Fragments: steps written once, played by an `include` step wherever they are needed. Those of a service
+/// (`owner`: the service and its index) are played by its handlers; the shared ones of the project (`None`) by any
+/// service.
+fn fragments(app: &mut App, ui: &mut Ui, owner: Option<(&Service, usize)>) {
     separator(ui);
-    let sname = svc.name.clone();
+    let project = app.project();
+    let sname = owner.map(|(s, _)| s.name.clone());
+    let list: &[sb_model::Fragment] = match owner {
+        Some((svc, _)) => &svc.fragments,
+        None => &project.fragments,
+    };
+    // The fragments an `include` could mean: a name is one fragment, in the service and in the project.
+    let taken: Vec<String> = project
+        .fragments
+        .iter()
+        .chain(project.services.iter().flat_map(|s| &s.fragments))
+        .map(|f| f.name.clone())
+        .collect();
     let mut add = false;
     section(
         ui,
-        "Fragments d’étapes",
+        if owner.is_some() {
+            "Fragments d’étapes"
+        } else {
+            "Fragments partagés"
+        },
         "include",
         |ui| add = add_button(ui, "Ajouter un fragment", true),
         |ui| {
-            if svc.fragments.is_empty() {
+            if list.is_empty() {
                 empty(
                     ui,
-                    "Aucun fragment : une suite d’étapes répétée dans plusieurs routes (jeton, droits, enveloppe d’événement) peut s’écrire une fois ici.",
+                    if owner.is_some() {
+                        "Aucun fragment : une suite d’étapes répétée dans plusieurs routes (jeton, droits, enveloppe d’événement) peut s’écrire une fois ici. Pour la partager entre les services, créez-la dans le panneau du projet (rien de sélectionné)."
+                    } else {
+                        "Aucun fragment partagé : une suite d’étapes commune à plusieurs services (vérifier le jeton, exiger un rôle) s’écrit une fois ici ; l’étape « Fragment » de n’importe quel service la joue."
+                    },
                 );
             }
-            for (fi, f) in svc.fragments.iter().enumerate() {
+            for (fi, f) in list.iter().enumerate() {
+                let key = match &sname {
+                    Some(n) => format!("{n}/fragment/{}", f.name),
+                    None => format!("/shared-fragment/{}", f.name),
+                };
+                let users = if owner.is_none() {
+                    let n = project
+                        .services
+                        .iter()
+                        .filter(|s| {
+                            !s.fragments.iter().any(|g| g.name == f.name) && {
+                                let mut hit = false;
+                                for step in s
+                                    .handler_steps()
+                                    .chain(s.fragments.iter().flat_map(|g| &g.steps))
+                                {
+                                    step.walk(&mut |x| {
+                                        hit |= matches!(x, sb_model::Step::Include { fragment, .. } if *fragment == f.name)
+                                    });
+                                }
+                                hit
+                            }
+                        })
+                        .count();
+                    format!(" · joué par {n} service(s)")
+                } else {
+                    String::new()
+                };
                 card(
                     app,
                     ui,
-                    &format!("{}/fragment/{}", svc.name, f.name),
+                    &key,
                     Some(OK),
                     &f.name,
-                    &format!("{} étape(s)", f.steps.len()),
+                    &format!("{} étape(s){users}", f.steps.len()),
                     |app, ui| {
                         if icon_btn(
                             ui,
@@ -1126,11 +1358,16 @@ fn fragments(app: &mut App, ui: &mut Ui, svc: &Service, si: usize) {
                         )
                         .clicked()
                         {
-                            app.edit(|p| {
-                                if let Some(s) = svc_mut(p, &sname)
-                                    && fi < s.fragments.len()
+                            let sname = sname.clone();
+                            app.edit(move |p| {
+                                let list = match &sname {
+                                    Some(n) => svc_mut(p, n).map(|s| &mut s.fragments),
+                                    None => Some(&mut p.fragments),
+                                };
+                                if let Some(list) = list
+                                    && fi < list.len()
                                 {
-                                    s.fragments.remove(fi);
+                                    list.remove(fi);
                                 }
                             });
                         }
@@ -1151,17 +1388,27 @@ fn fragments(app: &mut App, ui: &mut Ui, svc: &Service, si: usize) {
                                 )
                             },
                         ) {
-                            let old = f.name.clone();
                             let valid = v.starts_with(|c: char| c.is_ascii_lowercase())
                                 && v.bytes().all(|b| {
                                     b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
                                 });
                             if !valid {
                                 app.say("Nom de fragment invalide (minuscules, chiffres, _).");
-                            } else if svc.fragments.iter().any(|g| g.name == v) {
-                                app.say(&format!("Le fragment {v} existe déjà."));
+                            } else if taken.contains(&v) {
+                                app.say(&format!("Le fragment {v} existe déjà (dans un service ou parmi les fragments partagés)."));
                             } else {
-                                app.edit(|p| rename_fragment(p, &sname, fi, &old, &v));
+                                let (sname, old) = (sname.clone(), f.name.clone());
+                                app.edit(move |p| match &sname {
+                                    Some(n) => {
+                                        if let Some(s) = svc_mut(p, n)
+                                            && fi < s.fragments.len()
+                                        {
+                                            s.fragments[fi].name = v.clone();
+                                            s.rename_includes(&old, &v);
+                                        }
+                                    }
+                                    None => p.rename_shared_fragment(fi, &v),
+                                });
                             }
                         }
                         steps_title(ui);
@@ -1169,10 +1416,17 @@ fn fragments(app: &mut App, ui: &mut Ui, svc: &Service, si: usize) {
                             app,
                             ui,
                             &f.steps,
-                            &Loc {
-                                service: si,
-                                flow: Flow::Fragment(fi),
-                                nest: vec![],
+                            &match owner {
+                                Some((_, si)) => Loc {
+                                    service: si,
+                                    flow: Flow::Fragment(fi),
+                                    nest: vec![],
+                                },
+                                None => Loc {
+                                    service: super::steps::NO_SERVICE,
+                                    flow: Flow::Shared(fi),
+                                    nest: vec![],
+                                },
                             },
                         );
                     },
@@ -1181,57 +1435,20 @@ fn fragments(app: &mut App, ui: &mut Ui, svc: &Service, si: usize) {
         },
     );
     if add {
-        app.edit(|p| {
-            if let Some(s) = svc_mut(p, &sname) {
-                let taken: Vec<String> = s.fragments.iter().map(|f| f.name.clone()).collect();
-                let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
-                s.fragments.push(sb_model::Fragment {
-                    name: unique("fragment", &refs),
+        app.edit(move |p| {
+            let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
+            let name = unique("fragment", &refs);
+            let list = match &sname {
+                Some(n) => svc_mut(p, n).map(|s| &mut s.fragments),
+                None => Some(&mut p.fragments),
+            };
+            if let Some(list) = list {
+                list.push(sb_model::Fragment {
+                    name,
                     steps: vec![],
                 });
             }
         });
-    }
-}
-
-/// Renames a fragment and the `include` steps of the service that play it.
-fn rename_fragment(p: &mut sb_model::Project, service: &str, index: usize, old: &str, new: &str) {
-    let Some(s) = svc_mut(p, service) else { return };
-    let Some(f) = s.fragments.get_mut(index) else {
-        return;
-    };
-    f.name = new.to_string();
-    fn visit(steps: &mut [sb_model::Step], old: &str, new: &str) {
-        for step in steps {
-            match step {
-                sb_model::Step::Include { fragment, .. } if fragment == old => {
-                    *fragment = new.to_string()
-                }
-                sb_model::Step::Branch {
-                    then, otherwise, ..
-                } => {
-                    visit(then, old, new);
-                    visit(otherwise, old, new);
-                }
-                sb_model::Step::ForEach { steps, .. } => visit(steps, old, new),
-                _ => {}
-            }
-        }
-    }
-    for r in &mut s.rpcs {
-        visit(&mut r.steps, old, new);
-    }
-    for r in &mut s.routes {
-        visit(&mut r.steps, old, new);
-    }
-    for c in &mut s.consumers {
-        visit(&mut c.steps, old, new);
-    }
-    for j in &mut s.jobs {
-        visit(&mut j.steps, old, new);
-    }
-    for f in &mut s.fragments {
-        visit(&mut f.steps, old, new);
     }
 }
 

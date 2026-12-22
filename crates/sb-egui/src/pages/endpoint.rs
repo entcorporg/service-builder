@@ -617,6 +617,24 @@ fn header(
                 });
             }
         });
+        // Who the route is for: the outside (through the proxy), or only the other services of the stack.
+        let access: Vec<String> = ["Publique", "Interne"].map(String::from).to_vec();
+        labelled_field(ui, "Accès", 120.0, |ui| {
+            let current = if route.internal { "Interne" } else { "Publique" };
+            let shown = ui.scope(|ui| choice(ui, ("ep-access", si, ri), &access, current));
+            shown.response.on_hover_text(
+                "Interne : pour les autres services seulement (un JWKS, une recherche entre services). Le proxy ne la sert pas, elle n’est ni dans le document OpenAPI ni dans les mutations GraphQL, et le service répond 404 à une requête passée par un proxy.",
+            );
+            let picked = shown.inner;
+            if let Some(v) = picked {
+                let (s, r, internal) = (sname.to_string(), rname.to_string(), v == "Interne");
+                app.edit(move |p| {
+                    if let Some(r) = route_mut(p, &s, &r) {
+                        r.internal = internal;
+                    }
+                });
+            }
+        });
         labelled_field(ui, "Nom", 150.0, |ui| {
             if let Some(v) = commit_entry(ui, ("ep-name", si, ri), &route.name, true, "", false) {
                 if !sb_model::names::is_snake_ident(&v) {
@@ -847,7 +865,9 @@ fn response_body(
         .iter()
         .rposition(|s| matches!(s, Step::Respond { .. }));
     let scope_end = respond_at.unwrap_or(route.steps.len());
-    let vars = variables(project, Some(&route.request), &route.steps[..scope_end]);
+    // What a fragment binds is read after its `include`.
+    let before = sb_app::scope::played(project, project.service(sname), &route.steps[..scope_end]);
+    let vars = variables(project, Some(&route.request), &before);
     let nested = route
         .steps
         .iter()
@@ -979,6 +999,7 @@ fn build_by_logic(p: &mut Project, service: &str, route: &str, taken: &[String])
         repeated: false,
         mutable: false,
         value: Expr::Raw { code },
+        metric: None,
     };
     if let Some(r) = route_mut(p, service, route) {
         let at = r

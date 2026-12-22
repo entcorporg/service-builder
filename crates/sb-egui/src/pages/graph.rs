@@ -23,6 +23,8 @@ pub enum Tag {
     Kafka,
     Mail,
     Job,
+    /// An event a real-time service pushes to the browsers: sent to it by a `publishLive` step.
+    Live,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +56,8 @@ pub enum EdgeKind {
     Publish,
     Consume,
     Rpc,
+    /// A service sends events to a real-time service (`publishLive`, through the pub/sub of the key-value server).
+    Live,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +72,15 @@ pub struct Edge {
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+}
+
+/// A line the node being moved is aligned on, from end to end of the two nodes it joins (canvas units).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Guide {
+    /// `x`, from `y0` to `y1`.
+    Vertical(f64, f64, f64),
+    /// `y`, from `x0` to `x1`.
+    Horizontal(f64, f64, f64),
 }
 
 pub const HEADER: f64 = 34.0;
@@ -87,6 +100,61 @@ impl Graph {
             .rev()
             .find(|n| x >= n.x && x <= n.x + n.w && y >= n.y && y <= n.y + n.h)
             .map(|n| n.id)
+    }
+
+    /// Where the node `id`, dragged to `at` (its top left corner), comes to rest: on each axis, when one of its edges
+    /// or its middle is within `tolerance` of an edge or the middle of another node, it is pulled onto that line (the
+    /// closest one wins). An edge is aligned on edges and a middle on middles: the arrows between a service and a topic
+    /// join their middles, so they are straight when the middles are level. Gives the place and the lines to show.
+    pub fn snap(&self, id: Id, at: (f64, f64), tolerance: f64) -> ((f64, f64), Vec<Guide>) {
+        let Some(me) = self.node(id) else {
+            return (at, vec![]);
+        };
+        // (distance to move by, the line, the other node)
+        let mut best_x: Option<(f64, f64, &Node)> = None;
+        let mut best_y: Option<(f64, f64, &Node)> = None;
+        let closer = |best: &Option<(f64, f64, &Node)>, d: f64| {
+            d.abs() <= tolerance && best.is_none_or(|(b, _, _)| d.abs() < b.abs())
+        };
+        for other in self.nodes.iter().filter(|n| n.id != id) {
+            let mine_x = [at.0, at.0 + me.w / 2.0, at.0 + me.w];
+            let theirs_x = [other.x, other.x + other.w / 2.0, other.x + other.w];
+            let mine_y = [at.1, at.1 + me.h / 2.0, at.1 + me.h];
+            let theirs_y = [other.y, other.y + other.h / 2.0, other.y + other.h];
+            for (i, m) in mine_x.iter().enumerate() {
+                for (j, t) in theirs_x.iter().enumerate() {
+                    // A middle only goes with a middle.
+                    if (i == 1) == (j == 1) && closer(&best_x, t - m) {
+                        best_x = Some((t - m, *t, other));
+                    }
+                }
+            }
+            for (i, m) in mine_y.iter().enumerate() {
+                for (j, t) in theirs_y.iter().enumerate() {
+                    if (i == 1) == (j == 1) && closer(&best_y, t - m) {
+                        best_y = Some((t - m, *t, other));
+                    }
+                }
+            }
+        }
+        let x = at.0 + best_x.map_or(0.0, |(d, _, _)| d);
+        let y = at.1 + best_y.map_or(0.0, |(d, _, _)| d);
+        let mut guides = vec![];
+        if let Some((_, line, other)) = best_x {
+            guides.push(Guide::Vertical(
+                line,
+                y.min(other.y),
+                (y + me.h).max(other.y + other.h),
+            ));
+        }
+        if let Some((_, line, other)) = best_y {
+            guides.push(Guide::Horizontal(
+                line,
+                x.min(other.x),
+                (x + me.w).max(other.x + other.w),
+            ));
+        }
+        ((x, y), guides)
     }
 
     /// `(min x, min y, max x, max y)`, or nothing for an empty graph.
@@ -125,8 +193,42 @@ pub fn build(project: &Project, diagnostics: &[Diagnostic]) -> Graph {
         .map(|(i, s)| (s.name.as_str(), i))
         .collect();
 
+    // The steps a fragment brings publish, call and read keys like the others.
+    let played = project.with_fragments();
+    // The events each real-time service is sent, by the service that sends them (`publishLive`).
+    let mut live: BTreeMap<&str, BTreeMap<&str, BTreeSet<usize>>> = BTreeMap::new();
+    for (i, svc) in played.services.iter().enumerate() {
+        for step in svc.handler_steps() {
+            step.walk(&mut |s| {
+                if let Step::PublishLive { service, event, .. } = s
+                    && !service.is_empty()
+                    && !event.is_empty()
+                {
+                    live.entry(service)
+                        .or_default()
+                        .entry(event)
+                        .or_default()
+                        .insert(i);
+                }
+            });
+        }
+    }
+
     for (i, svc) in project.services.iter().enumerate() {
         let mut rows = vec![];
+        // A real-time service consumes no topic: what it pushes to the browsers comes from the pub/sub.
+        // (Who sends each one is said by the arrow that arrives.)
+        for event in live
+            .get(svc.name.as_str())
+            .into_iter()
+            .flat_map(|e| e.keys())
+        {
+            rows.push(Row {
+                tag: Tag::Live,
+                label: "LIVE",
+                text: event.to_string(),
+            });
+        }
         for r in &svc.rpcs {
             rows.push(Row {
                 tag: Tag::Rpc,
@@ -215,7 +317,7 @@ pub fn build(project: &Project, diagnostics: &[Diagnostic]) -> Graph {
         });
     }
 
-    for (i, svc) in project.services.iter().enumerate() {
+    for (i, svc) in played.services.iter().enumerate() {
         // Declared producers and publishing steps both draw the arrow (a step without a declaration is also an error).
         let mut published: BTreeSet<&str> = project
             .topics
@@ -263,6 +365,35 @@ pub fn build(project: &Project, diagnostics: &[Diagnostic]) -> Graph {
                     to: Id::Service(i),
                     kind: EdgeKind::Consume,
                     label: String::new(),
+                });
+            }
+        }
+        // The keys of the tokens it checks, read from a topic: drawn like a consumer, which is what it is.
+        for topic in svc.jwks_topics() {
+            if let Some(&t) = topic_index.get(topic)
+                && !svc.consumers.iter().any(|c| c.topic == topic)
+            {
+                g.edges.push(Edge {
+                    from: Id::Topic(t),
+                    to: Id::Service(i),
+                    kind: EdgeKind::Consume,
+                    label: String::new(),
+                });
+            }
+        }
+        // The events it sends to a real-time service.
+        for (target, events) in &live {
+            let mine: Vec<&str> = events
+                .iter()
+                .filter(|(_, senders)| senders.contains(&i))
+                .map(|(event, _)| *event)
+                .collect();
+            if let (false, Some(&t)) = (mine.is_empty(), service_index.get(target)) {
+                g.edges.push(Edge {
+                    from: Id::Service(i),
+                    to: Id::Service(t),
+                    kind: EdgeKind::Live,
+                    label: mine.join(", "),
                 });
             }
         }
@@ -324,6 +455,97 @@ pub fn connect(p: &mut Project, from: Id, to: Id) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dragged_node_is_pulled_onto_the_lines_of_its_neighbours() {
+        let node = |id, x: f64, y: f64, w: f64, h: f64| Node {
+            id,
+            name: String::new(),
+            x,
+            y,
+            w,
+            h,
+            badge: String::new(),
+            rows: vec![],
+            meta: vec![],
+            errors: 0,
+            warnings: 0,
+        };
+        let g = Graph {
+            nodes: vec![
+                node(Id::Service(0), 100.0, 100.0, 220.0, 100.0),
+                node(Id::Topic(0), 500.0, 300.0, 210.0, 78.0),
+            ],
+            edges: vec![],
+        };
+        // Nothing near: it stays where it is dropped.
+        assert_eq!(
+            g.snap(Id::Topic(0), (500.0, 300.0), 8.0),
+            ((500.0, 300.0), vec![])
+        );
+        // Its middle 5 under the middle of the service (150): pulled level, the arrow between them is straight.
+        let (at, guides) = g.snap(Id::Topic(0), (500.0, 116.0), 8.0);
+        assert_eq!(at, (500.0, 111.0));
+        assert_eq!(guides, vec![Guide::Horizontal(150.0, 100.0, 710.0)]);
+        // Its left edge 6 from the left edge of the service, far below: pulled on the column.
+        let (at, guides) = g.snap(Id::Topic(0), (94.0, 400.0), 8.0);
+        assert_eq!(at, (100.0, 400.0));
+        assert_eq!(guides, vec![Guide::Vertical(100.0, 100.0, 478.0)]);
+        // Both axes at once, and the closest line wins: top edges 2 apart rather than the middles 9 apart.
+        let (at, guides) = g.snap(Id::Topic(0), (323.0, 102.0), 8.0);
+        assert_eq!(at, (320.0, 100.0));
+        assert_eq!(guides.len(), 2);
+        // Out of reach, or a node that is gone: nothing moves.
+        assert_eq!(g.snap(Id::Topic(0), (500.0, 140.0), 8.0).0, (500.0, 140.0));
+        assert_eq!(g.snap(Id::Topic(9), (1.0, 2.0), 8.0), ((1.0, 2.0), vec![]));
+    }
+
+    #[test]
+    fn a_realtime_service_shows_the_events_it_is_sent_and_who_sends_them() {
+        let p = sb_model::sample::showcase();
+        let g = build(&p, &[]);
+        let (ri, rt) = p
+            .services
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.kind == ServiceKind::Realtime)
+            .unwrap();
+        let mut sent: BTreeSet<String> = BTreeSet::new();
+        for svc in &p.with_fragments().services {
+            for step in svc.handler_steps() {
+                step.walk(&mut |s| {
+                    if let Step::PublishLive { service, event, .. } = s
+                        && *service == rt.name
+                    {
+                        sent.insert(event.clone());
+                    }
+                });
+            }
+        }
+        assert!(
+            !sent.is_empty(),
+            "the showcase sends events to its real-time service"
+        );
+        let node = g.node(Id::Service(ri)).unwrap();
+        let shown: BTreeSet<String> = node
+            .rows
+            .iter()
+            .filter(|r| r.tag == Tag::Live)
+            .map(|r| r.text.clone())
+            .collect();
+        assert_eq!(shown, sent);
+        let arrows: Vec<&Edge> = g
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Live)
+            .collect();
+        assert!(!arrows.is_empty());
+        assert!(
+            arrows
+                .iter()
+                .all(|e| e.to == Id::Service(ri) && !e.label.is_empty())
+        );
+    }
 
     #[test]
     fn the_sample_draws_six_nodes_and_seven_arrows() {

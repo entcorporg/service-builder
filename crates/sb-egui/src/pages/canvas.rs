@@ -15,7 +15,7 @@ use sb_app::Analysis;
 use sb_model::{Position, Project};
 
 use super::editors::{service_form, topic_form};
-use super::graph::{self, Edge, EdgeKind, Graph, HEADER, Id, Node, ROW, Tag, connect};
+use super::graph::{self, Edge, EdgeKind, Graph, Guide, HEADER, Id, Node, ROW, Tag, connect};
 use crate::app::App;
 use crate::icons;
 use crate::theme::{self, *};
@@ -35,6 +35,8 @@ enum Drag {
         origin: (f64, f64),
         /// Where it is now.
         now: (f64, f64),
+        /// The lines of the other nodes it is aligned on, shown while it moves.
+        guides: Vec<Guide>,
     },
     Pan {
         origin: (f64, f64),
@@ -73,6 +75,12 @@ impl Default for CanvasState {
     }
 }
 
+/// The colour of what goes to the browsers through a real-time service.
+const LIVE: Color32 = hex(0x4cc9f0);
+
+/// How close (in pixels of the screen) a moved node has to be to a line of another one to be pulled onto it.
+const SNAP_PIXELS: f64 = 8.0;
+
 fn tag_color(t: Tag) -> Color32 {
     match t {
         Tag::Rpc => SERVICE,
@@ -82,6 +90,7 @@ fn tag_color(t: Tag) -> Color32 {
         Tag::Kafka => OK,
         Tag::Mail => ACCENT2,
         Tag::Job => MUTED,
+        Tag::Live => LIVE,
     }
 }
 
@@ -257,6 +266,7 @@ fn stage(app: &mut App, ui: &mut Ui) {
                 id: *id,
                 origin: *origin,
                 now: *origin,
+                guides: vec![],
             }
         } else {
             Drag::Pan { origin: st.offset }
@@ -279,7 +289,20 @@ fn stage(app: &mut App, ui: &mut Ui) {
         st.auto_fit = false;
         match &mut st.drag {
             Some(Drag::Connect { start, to, .. }) => *to = (start.0 + dx / z, start.1 + dy / z),
-            Some(Drag::Node { origin, now, .. }) => *now = (origin.0 + dx / z, origin.1 + dy / z),
+            Some(Drag::Node {
+                id,
+                origin,
+                now,
+                guides,
+            }) => {
+                let free = (origin.0 + dx / z, origin.1 + dy / z);
+                // Magnetism: within 8 pixels of a line of another node, whatever the zoom. Alt moves freely.
+                (*now, *guides) = if ui.input(|i| i.modifiers.alt) {
+                    (free, vec![])
+                } else {
+                    st.graph.snap(*id, free, SNAP_PIXELS / z)
+                };
+            }
             Some(Drag::Pan { origin }) => {
                 let o = *origin;
                 st.offset = (o.0 + dx, o.1 + dy);
@@ -458,6 +481,17 @@ fn paint_graph(p: &egui::Painter, v: &View, st: &CanvasState) {
         let color = if is_topic(n.id) { TOPIC } else { SERVICE };
         p.circle_filled(v.pt(x + n.w, y + n.h / 2.0), v.s(5.0), alpha(color, 230));
     }
+    // The lines the node being moved is aligned on.
+    if let Some(Drag::Node { guides, .. }) = &st.drag {
+        let stroke = Stroke::new(1.0, alpha(ACCENT, 200));
+        for guide in guides {
+            let (a, b) = match *guide {
+                Guide::Vertical(x, y0, y1) => (v.pt(x, y0 - 24.0), v.pt(x, y1 + 24.0)),
+                Guide::Horizontal(y, x0, x1) => (v.pt(x0 - 24.0, y), v.pt(x1 + 24.0, y)),
+            };
+            p.line_segment([a, b], stroke);
+        }
+    }
     if let Some(Drag::Connect { from, start, to }) = &st.drag
         && st.graph.node(*from).is_some()
     {
@@ -529,6 +563,7 @@ fn edge(p: &egui::Painter, v: &View, e: &Edge, a: Anchor, b: Anchor) {
         EdgeKind::Publish => (TOPIC, false),
         EdgeKind::Consume => (OK, false),
         EdgeKind::Rpc => (SERVICE, true),
+        EdgeKind::Live => (LIVE, true),
     };
     // Horizontal arrows leave on the right and arrive on the left; calls leave at the bottom and arrive on top.
     let (p0, c0, c1, p1) = if e.kind == EdgeKind::Rpc {
@@ -731,7 +766,12 @@ fn node(p: &egui::Painter, v: &View, n: &Node, x: f64, y: f64, selected: bool) {
 
 /// The legend of the colours, at the bottom left; returns its rectangle.
 fn legend(ui: &Ui, stage: Rect, pad: f32) -> Rect {
-    let items = [("publie", TOPIC), ("consomme", OK), ("appel gRPC", SERVICE)];
+    let items = [
+        ("publie", TOPIC),
+        ("consomme", OK),
+        ("appel gRPC", SERVICE),
+        ("temps réel", LIVE),
+    ];
     let p = ui.painter();
     let galleys: Vec<Arc<Galley>> = items
         .iter()

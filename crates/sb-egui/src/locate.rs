@@ -19,6 +19,8 @@ pub enum Target {
     Topic(String),
     Message(String),
     Infra,
+    /// The panel of the project (nothing selected on the canvas): its shared fragments.
+    Project,
     Nowhere,
 }
 
@@ -124,6 +126,9 @@ pub fn place(project: &Project, pointer: &str) -> Place {
         if i == 0 && matches!(key, "pods" | "openapi" | "outbox") {
             target = Target::Infra;
         }
+        if i == 0 && matches!(key, "fragments" | "metrics") {
+            target = Target::Project;
+        }
         if let (2, Target::Service(service)) = (i, &target)
             && key.starts_with("graphql")
         {
@@ -138,7 +143,10 @@ pub fn place(project: &Project, pointer: &str) -> Place {
             break;
         };
         let index = segments.get(i + 1).and_then(|s| s.parse::<usize>().ok());
-        match (child.as_array(), index.and_then(|n| Some((n, child.get(n)?)))) {
+        match (
+            child.as_array(),
+            index.and_then(|n| Some((n, child.get(n)?))),
+        ) {
             (Some(_), Some((n, el))) => {
                 parts.extend(element(key, n, el));
                 let name = text(el, "name").unwrap_or_default().to_string();
@@ -192,6 +200,10 @@ pub fn go(app: &mut App, target: &Target) {
             select(app, Some(Sel::Messages(name.clone())));
         }
         Target::Infra => app.page = Page::Infra,
+        Target::Project => {
+            app.page = Page::Architecture;
+            select(app, None);
+        }
         Target::Nowhere => {}
     }
 }
@@ -215,11 +227,21 @@ mod tests {
             .enumerate()
             .find(|(_, r)| !r.steps.is_empty())
             .unwrap();
-        let found = place(&p, &format!("/services/{si}/routes/{ri}/steps/0/fields/0/value"));
-        assert_eq!(found.target, Target::Route(svc.name.clone(), route.name.clone()));
+        let found = place(
+            &p,
+            &format!("/services/{si}/routes/{ri}/steps/0/fields/0/value"),
+        );
+        assert_eq!(
+            found.target,
+            Target::Route(svc.name.clone(), route.name.clone())
+        );
         assert_eq!(found.parts[0], format!("Service {}", svc.name));
         assert!(found.parts[1].starts_with("Route ") && found.parts[1].ends_with(&route.path));
-        assert!(found.parts[2].starts_with("Étape 1 · "), "{:?}", found.parts);
+        assert!(
+            found.parts[2].starts_with("Étape 1 · "),
+            "{:?}",
+            found.parts
+        );
         // What the step does not hold is kept as the pointer says it.
         assert_eq!(found.parts.last().unwrap(), "value");
 
@@ -250,6 +272,9 @@ mod tests {
         assert_eq!(place(&p, "/pods/traefik").target, Target::Infra);
         assert_eq!(place(&p, "").text(), "Projet");
         // An element that is gone: no panic, the rest as it is.
-        assert_eq!(place(&p, "/services/99/port").parts, ["services", "99", "port"]);
+        assert_eq!(
+            place(&p, "/services/99/port").parts,
+            ["services", "99", "port"]
+        );
     }
 }

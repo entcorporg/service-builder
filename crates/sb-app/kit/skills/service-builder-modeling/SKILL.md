@@ -35,6 +35,24 @@ A `standard` service holds:
 | `jobs` | Run every `everySecs` seconds |
 | `fragments` | Named step sequences shared by the handlers of the service (`include`) |
 
+**Metrics.** Any step (but `include`) takes an optional `"metric": "hash_password"` (lower case, digits, `_`): each of its
+runs is then counted in `sb_step_runs_total{service, step, outcome}` (`ok`: the flow went on; `stopped`: the step ended it,
+by an error, a refusal or an answer) and timed in the histogram `sb_step_duration_seconds{service, step}`. Two steps with the
+same name add up in one series. Nothing is measured until the project says where the numbers go:
+`"metrics": {"exporters": ["prometheus", "otlp", "loki"]}` at its root, any of the three (`GET /metrics` on a port of the
+service; OTLP/HTTP pushed to a collector; one line per run pushed to Loki). Addresses and tokens are environment variables of
+the deployment, listed in the README of the export.
+
+Nothing to model for tracing: every generated service follows a request with a W3C `traceparent` (read from the HTTP or gRPC
+header or the Kafka record, sent on by `httpCall`, the calls of other services and the events of the outbox), writes its
+`trace_id` on every log line of the request and on the Loki lines of the measured steps. Do not add a `traceparent` header to
+an `httpCall` by hand: a header of that name replaces the one of the request.
+
+The project itself has `fragments` too, at its root: **shared fragments**, played by the `include` steps of any service (the
+token check every service repeats, a role guard). Each service gets its own copy of the steps, so a shared fragment only reads
+what every handler that plays it gives (`input.token` if each of those routes has a text `token` in its request) and only
+includes other shared fragments. A name is one fragment: a service cannot have a fragment named like a shared one.
+
 Every RPC, route, consumer, job and fragment is a list of `steps`.
 
 ## Steps
@@ -57,6 +75,19 @@ Each step has a `type` and an `id` unique in the project. The families:
 | PDF documents (invoices, quotes) | `pdfDocument` (starts one, named by `bind`), then `pdfText`, `pdfColumns`, `pdfTable`, `pdfFields`, `pdfImage`, `pdfSeparator` (each names it in `doc`), and `pdfRender` (the file in base64, for `objectPut` or the response) |
 | Audit and numbering | `audit`, `auditRead`, `nextNumber` |
 | Escape hatch | `code` (raw Rust, not checked by the validator) |
+
+Heavy steps (`hashPassword`, `verifyPassword`, `passwordStrength`, `pdfDocument`, `objectPut`, `objectGet`) take
+`maxConcurrent` (at most that many at a time in an instance, the next ones wait, a `503` after `LIMIT_WAIT_MS`) and
+`concurrencyGroup` (steps of the service naming the same group share its places and ask for the same count). Put every
+argon2 step of a service in one group (`"maxConcurrent": 4, "concurrencyGroup": "argon2"`): each hash takes 19 MiB.
+
+A route with `"internal": true` is for the other services only (a JWKS, a lookup between services): not routed by the
+proxy, not in the OpenAPI document, not a GraphQL mutation, and a `404` for a request that came through a proxy.
+
+To share the keys of the tokens without calls between services: on the service that signs,
+`"jwksPublish": { "topic": "auth.jwks", "keyEnvs": ["JWT_SIGNING_KEY"] }` (the topic's event has `keys`, a list of a
+schema with the texts `kty`, `crv`, `alg`, `kid`, `x`; the service is a producer of the topic); on a `verifyJwt` of
+another service, `"source": { "kind": "topic", "topic": "auth.jwks" }`.
 
 The list of this build is `sb schema Step`; a build may know more steps than this table.
 

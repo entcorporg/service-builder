@@ -30,7 +30,8 @@ pub fn openapi(project: &Project, service: &Service) -> Option<Value> {
     let mut schemas = Schemas::default();
     let error_name = schemas.error_name(project);
     let mut paths: Map<String, Value> = Map::new();
-    for route in &service.routes {
+    // An internal route is not part of what the service offers the outside: the document does not tell it exists.
+    for route in service.routes.iter().filter(|r| !r.internal) {
         let operation = operation(project, service, route, &error_name, &mut schemas);
         let item = paths
             .entry(route.path.clone())

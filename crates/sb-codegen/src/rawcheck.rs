@@ -6,6 +6,9 @@ use sb_model::{Condition, Diagnostic, Expr, Project, Severity, Step};
 
 pub fn check(project: &Project) -> Vec<Diagnostic> {
     let mut out = Vec::new();
+    for (fi, f) in project.fragments.iter().enumerate() {
+        steps(&format!("/fragments/{fi}/steps"), &f.steps, &mut out);
+    }
     for (si, s) in project.services.iter().enumerate() {
         mail_templates(si, s, &mut out);
         for (ri, r) in s.rpcs.iter().enumerate() {
@@ -568,6 +571,7 @@ mod tests {
         p.services[1].consumers[0].steps.push(Step::Code {
             id: "x".into(),
             code: "let a = ;".into(),
+            metric: None,
         });
         let d = check(&p);
         assert_eq!(d.len(), 2);

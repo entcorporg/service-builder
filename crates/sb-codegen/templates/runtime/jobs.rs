@@ -5,6 +5,8 @@
 use std::future::Future;
 use std::time::Duration;
 
+use tracing::Instrument as _;
+
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
@@ -32,7 +34,8 @@ where
                 break;
             }
             tokio::select! {
-                _ = ticker.tick() => match job().await {
+                // Each run is a trace of its own: its logs and the events it queues can be followed together.
+                _ = ticker.tick() => match job().instrument(crate::trace::Trace::new().span()).await {
                     Ok(()) => tracing::debug!(job = %name, "job done"),
                     Err(e) => tracing::warn!(job = %name, error = %e, "job failed"),
                 },

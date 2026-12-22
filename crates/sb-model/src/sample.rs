@@ -213,6 +213,7 @@ pub fn orders() -> Project {
         graphql_roots: Vec::new(),
         graphql_mutation_roles: Default::default(),
         fragments: Vec::new(),
+        jwks_publish: None,
         rpcs: vec![
             Rpc {
                 name: "CreateOrder".into(),
@@ -227,11 +228,13 @@ pub fn orders() -> Project {
                         repeated: false,
                         mutable: false,
                         value: new_uuid(),
+                        metric: None,
                     },
                     Step::Log {
                         id: "o2".into(),
                         level: LogLevel::Info,
                         message: "creating order {order_id} for {input.customer.name}".into(),
+                        metric: None,
                     },
                     Step::Publish {
                         id: "o3".into(),
@@ -242,6 +245,7 @@ pub fn orders() -> Project {
                             set("amount", path("input.amount")),
                             set("items", path("input.items")),
                         ],
+                        metric: None,
                     },
                     Step::Respond {
                         id: "o4".into(),
@@ -253,6 +257,7 @@ pub fn orders() -> Project {
                         status: None,
                         cookies: vec![],
                         headers: vec![],
+                        metric: None,
                     },
                 ],
             },
@@ -265,6 +270,7 @@ pub fn orders() -> Project {
                         id: "c1".into(),
                         level: LogLevel::Warn,
                         message: "cancelling order {input.order_id}: {input.reason}".into(),
+                        metric: None,
                     },
                     Step::Respond {
                         id: "c2".into(),
@@ -272,6 +278,7 @@ pub fn orders() -> Project {
                         status: None,
                         cookies: vec![],
                         headers: vec![],
+                        metric: None,
                     },
                 ],
             },
@@ -284,6 +291,7 @@ pub fn orders() -> Project {
                 response_format: Default::default(),
                 body_format: Default::default(),
                 csv_mode: Default::default(),
+                internal: false,
                 name: "place_order".into(),
                 method: HttpMethod::Post,
                 path: "/orders".into(),
@@ -298,6 +306,7 @@ pub fn orders() -> Project {
                         max: 100,
                         window_secs: 60,
                         shared: false,
+                        metric: None,
                     },
                     Step::Branch {
                         id: "h0".into(),
@@ -314,8 +323,10 @@ pub fn orders() -> Project {
                             message: "the amount must be positive".into(),
                             code: None,
                             retry_after: None,
+                            metric: None,
                         }],
                         otherwise: vec![],
+                        metric: None,
                     },
                     Step::Let {
                         id: "h1".into(),
@@ -325,6 +336,7 @@ pub fn orders() -> Project {
                         repeated: false,
                         mutable: false,
                         value: new_uuid(),
+                        metric: None,
                     },
                     Step::Sql {
                         id: "h5".into(),
@@ -359,6 +371,7 @@ pub fn orders() -> Project {
                         group_by: vec![],
                         measures: vec![],
                         dictionary: false,
+                        metric: None,
                     },
                     Step::Publish {
                         id: "h2".into(),
@@ -368,6 +381,7 @@ pub fn orders() -> Project {
                             set("amount", path("input.amount")),
                             set("items", path("input.items")),
                         ],
+                        metric: None,
                     },
                     Step::Respond {
                         id: "h3".into(),
@@ -383,6 +397,7 @@ pub fn orders() -> Project {
                             c
                         }],
                         headers: vec![],
+                        metric: None,
                     },
                 ],
             },
@@ -390,6 +405,7 @@ pub fn orders() -> Project {
                 response_format: Default::default(),
                 body_format: Default::default(),
                 csv_mode: Default::default(),
+                internal: false,
                 name: "get_order".into(),
                 method: HttpMethod::Get,
                 path: "/orders/{order_id}".into(),
@@ -433,6 +449,7 @@ pub fn orders() -> Project {
                         group_by: vec![],
                         measures: vec![],
                         dictionary: false,
+                        metric: None,
                     },
                     Step::Respond {
                         id: "h4".into(),
@@ -443,6 +460,7 @@ pub fn orders() -> Project {
                         status: None,
                         cookies: vec![],
                         headers: vec![],
+                        metric: None,
                     },
                 ],
             },
@@ -455,6 +473,7 @@ pub fn orders() -> Project {
                 id: "j1".into(),
                 level: LogLevel::Info,
                 message: "orders service is running".into(),
+                metric: None,
             }],
         }],
     };
@@ -478,6 +497,7 @@ pub fn orders() -> Project {
         graphql_roots: Vec::new(),
         graphql_mutation_roles: Default::default(),
         fragments: Vec::new(),
+        jwks_publish: None,
         rpcs: vec![],
         http_port: None,
         routes: vec![],
@@ -499,6 +519,7 @@ pub fn orders() -> Project {
                     repeated: false,
                     mutable: false,
                     value: raw("input.amount < 100_000"),
+                    metric: None,
                 },
                 Step::Branch {
                     id: "p2".into(),
@@ -514,6 +535,7 @@ pub fn orders() -> Project {
                             set("order_id", path("input.order_id")),
                             set("reference", new_uuid()),
                         ],
+                        metric: None,
                     }],
                     otherwise: vec![Step::Publish {
                         id: "p4".into(),
@@ -522,7 +544,9 @@ pub fn orders() -> Project {
                             set("order_id", path("input.order_id")),
                             set("reason", lit("amount over the card limit")),
                         ],
+                        metric: None,
                     }],
+                    metric: None,
                 },
             ],
         }],
@@ -547,6 +571,7 @@ pub fn orders() -> Project {
         graphql_roots: Vec::new(),
         graphql_mutation_roles: Default::default(),
         fragments: Vec::new(),
+        jwks_publish: None,
         rpcs: vec![],
         http_port: None,
         routes: vec![],
@@ -563,6 +588,7 @@ pub fn orders() -> Project {
                     id: "n1".into(),
                     level: LogLevel::Info,
                     message: "order {input.order_id} paid (ref {input.reference})".into(),
+                    metric: None,
                 }],
             },
             Consumer {
@@ -584,11 +610,13 @@ pub fn orders() -> Project {
                         // Orders is asked to cancel; while it fails, the event waits (and is retried) instead of piling calls on it.
                         circuit: Some(CircuitConfig::default()),
                         max_concurrent: None,
+                        metric: None,
                     },
                     Step::Log {
                         id: "n3".into(),
                         level: LogLevel::Warn,
                         message: "order {input.order_id} is now {cancelled.status}".into(),
+                        metric: None,
                     },
                 ],
             },
@@ -632,6 +660,7 @@ pub fn add_single_use_token(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "verify_email".into(),
         method: HttpMethod::Post,
         path: "/verify-email".into(),
@@ -643,6 +672,7 @@ pub fn add_single_use_token(p: &mut Project) {
                 id: "t1".into(),
                 input: path("input.token"),
                 bind: "token_hash".into(),
+                metric: None,
             },
             // Unknown, expired or already used: the same answer, whichever it is.
             Step::Sql {
@@ -708,6 +738,7 @@ pub fn add_single_use_token(p: &mut Project) {
                 group_by: vec![],
                 measures: vec![],
                 dictionary: false,
+                metric: None,
             },
             Step::Respond {
                 id: "t3".into(),
@@ -715,6 +746,7 @@ pub fn add_single_use_token(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -731,6 +763,7 @@ pub fn add_cleaner_job(p: &mut Project) {
                 id: "c1".into(),
                 level: LogLevel::Debug,
                 message: "purging the expired tokens".into(),
+                metric: None,
             },
             Step::Sql {
                 id: "c2".into(),
@@ -768,6 +801,7 @@ pub fn add_cleaner_job(p: &mut Project) {
                 group_by: vec![],
                 measures: vec![],
                 dictionary: false,
+                metric: None,
             },
         ],
     });
@@ -783,6 +817,7 @@ pub fn add_fragments(p: &mut Project) {
             id: "n1".into(),
             level: LogLevel::Debug,
             message: "a task of the service starts".into(),
+            metric: None,
         }],
     });
     if let Some(job) = svc.jobs.iter_mut().find(|j| j.name == "cleaner") {
@@ -812,6 +847,7 @@ pub fn add_stripe_webhook(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "stripe_webhook".into(),
         method: HttpMethod::Post,
         path: "/webhook/stripe".into(),
@@ -824,11 +860,13 @@ pub fn add_stripe_webhook(p: &mut Project) {
                 header: "Stripe-Signature".into(),
                 secret_env: "STRIPE_WEBHOOK_SECRET".into(),
                 tolerance_secs: 300,
+                metric: None,
             },
             Step::Log {
                 id: "w2".into(),
                 level: LogLevel::Info,
                 message: "stripe event {input.event_type} ({input.id})".into(),
+                metric: None,
             },
             Step::Respond {
                 id: "w3".into(),
@@ -836,6 +874,7 @@ pub fn add_stripe_webhook(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -851,6 +890,7 @@ pub fn add_raw_archive(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "archive_event".into(),
         method: HttpMethod::Post,
         path: "/webhook/archive".into(),
@@ -864,6 +904,9 @@ pub fn add_raw_archive(p: &mut Project) {
                 key: lit("events/last.json"),
                 body: path("input.raw"),
                 content_type: lit("application/json"),
+                concurrency_group: None,
+                max_concurrent: None,
+                metric: None,
             },
             Step::Respond {
                 id: "a2".into(),
@@ -871,6 +914,7 @@ pub fn add_raw_archive(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -892,6 +936,7 @@ pub fn add_sealed_text(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "seal_text".into(),
         method: HttpMethod::Post,
         path: "/notes/seal".into(),
@@ -904,12 +949,14 @@ pub fn add_sealed_text(p: &mut Project) {
                 key_env: "NOTES_KEY".into(),
                 input: path("input.text"),
                 bind: "sealed".into(),
+                metric: None,
             },
             Step::Decrypt {
                 id: "e2".into(),
                 key_env: "NOTES_KEY".into(),
                 input: path("sealed"),
                 bind: "opened".into(),
+                metric: None,
             },
             Step::Respond {
                 id: "e3".into(),
@@ -917,6 +964,7 @@ pub fn add_sealed_text(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -958,6 +1006,7 @@ pub fn add_signup(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "signup".into(),
         method: HttpMethod::Post,
         path: "/signup".into(),
@@ -976,12 +1025,18 @@ pub fn add_signup(p: &mut Project) {
                 max_length: None,
                 code: None,
                 bind: None,
+                concurrency_group: None,
+                max_concurrent: None,
+                metric: None,
             },
             Step::HashPassword {
                 id: "s1".into(),
                 input: path("input.password"),
                 bind: "password_hash".into(),
                 weakness: None,
+                concurrency_group: None,
+                max_concurrent: None,
+                metric: None,
             },
             Step::Respond {
                 id: "s2".into(),
@@ -989,6 +1044,7 @@ pub fn add_signup(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -1014,6 +1070,7 @@ pub fn add_challenge(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "contact".into(),
         method: HttpMethod::Post,
         path: "/contact".into(),
@@ -1025,6 +1082,7 @@ pub fn add_challenge(p: &mut Project) {
             Step::VerifyChallenge {
                 id: "c1".into(),
                 payload: path("input.challenge"),
+                metric: None,
             },
             Step::Respond {
                 id: "c2".into(),
@@ -1032,6 +1090,7 @@ pub fn add_challenge(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -1179,6 +1238,7 @@ pub fn add_login(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
  csv_mode: Default::default(),
+ internal: false,
         name: "login".into(),
         method: HttpMethod::Post,
         path: "/login".into(),
@@ -1193,6 +1253,7 @@ pub fn add_login(p: &mut Project) {
                 max: 5,
                 window_secs: 900,
                 shared: true,
+                metric: None,
             },
             // None for an unknown account: the check below then runs against a dummy hash.
             Step::Let {
@@ -1205,6 +1266,7 @@ pub fn add_login(p: &mut Project) {
                 value: raw(
                     "sqlx::query_scalar::<_, String>(\"SELECT password_hash FROM accounts WHERE email = $1\").bind(input.email.clone()).fetch_optional(&mut *tx).await?",
                 ),
+                metric: None,
             },
             Step::VerifyPassword {
                 id: "g3".into(),
@@ -1213,6 +1275,9 @@ pub fn add_login(p: &mut Project) {
                 bind: "password_ok".into(),
                 weakness: None,
                 on_fail: None,
+                concurrency_group: None,
+                max_concurrent: None,
+                metric: None,
             },
             // The same answer whether the e-mail or the password was wrong.
             Step::Branch {
@@ -1228,22 +1293,27 @@ pub fn add_login(p: &mut Project) {
                     message: "invalid credentials".into(),
                     code: None,
                     retry_after: None,
+                    metric: None,
                 }],
                 otherwise: vec![],
+                metric: None,
             },
             Step::RandomToken {
                 id: "g6".into(),
                 bind: "session_token".into(),
+                metric: None,
             },
             // What a session table would store: the hash of the token, never the token.
             Step::Sha256 {
                 id: "g7".into(),
                 input: path("session_token"),
                 bind: "session_hash".into(),
+                metric: None,
             },
             Step::Code {
                 id: "g8".into(),
                 code: "tracing::info!(session = %session_hash, \"login\");".into(),
+                metric: None,
             },
             // A short access token, verifiable by anyone who has the published public key.
             Step::SignJwt {
@@ -1257,6 +1327,7 @@ pub fn add_login(p: &mut Project) {
                     set("tid", lit("acme")),
                 ],
                 bind: "access_token".into(),
+                metric: None,
             },
             Step::Respond {
                 id: "g9".into(),
@@ -1267,6 +1338,7 @@ pub fn add_login(p: &mut Project) {
                 status: None,
                 cookies: vec![session, access],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -1329,6 +1401,7 @@ pub fn add_jwt(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "whoami".into(),
         method: HttpMethod::Get,
         path: "/whoami".into(),
@@ -1348,6 +1421,7 @@ pub fn add_jwt(p: &mut Project) {
                 schema: "AccessClaims".into(),
                 bind: "claims".into(),
                 other_issuer: None,
+                metric: None,
             },
             Step::Respond {
                 id: "k2".into(),
@@ -1358,6 +1432,7 @@ pub fn add_jwt(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -1365,6 +1440,7 @@ pub fn add_jwt(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "jwks".into(),
         method: HttpMethod::Get,
         path: "/.well-known/jwks.json".into(),
@@ -1376,6 +1452,7 @@ pub fn add_jwt(p: &mut Project) {
                 id: "k3".into(),
                 key_envs: vec!["JWT_SIGNING_KEY".into()],
                 bind: "published".into(),
+                metric: None,
             },
             Step::Respond {
                 id: "k4".into(),
@@ -1383,6 +1460,7 @@ pub fn add_jwt(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -1391,6 +1469,7 @@ pub fn add_jwt(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "session".into(),
         method: HttpMethod::Get,
         path: "/session".into(),
@@ -1409,6 +1488,7 @@ pub fn add_jwt(p: &mut Project) {
                 schema: "AccessClaims".into(),
                 bind: "claims".into(),
                 other_issuer: None,
+                metric: None,
             },
             Step::Respond {
                 id: "k6".into(),
@@ -1419,6 +1499,7 @@ pub fn add_jwt(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -1502,6 +1583,7 @@ pub fn add_totp(p: &mut Project) {
         group_by: vec![],
         measures: vec![],
         dictionary: false,
+        metric: None,
     };
     let ack = |id: &str| Step::Respond {
         id: id.into(),
@@ -1509,11 +1591,13 @@ pub fn add_totp(p: &mut Project) {
         status: None,
         cookies: vec![],
         headers: vec![],
+        metric: None,
     };
     let route = |name: &str, path: &str, request: &str, response: &str, steps| Route {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: name.into(),
         method: HttpMethod::Post,
         path: path.into(),
@@ -1534,6 +1618,7 @@ pub fn add_totp(p: &mut Project) {
                 issuer: "Orders".into(),
                 account: path("input.account"),
                 bind: "setup".into(),
+                metric: None,
             },
             // Only the sealed secret is kept: the URI and the base32 text are shown once.
             sql(
@@ -1551,6 +1636,7 @@ pub fn add_totp(p: &mut Project) {
                 account: path("input.account"),
                 count: 8,
                 bind: "codes".into(),
+                metric: None,
             },
             Step::Respond {
                 id: "f4".into(),
@@ -1562,6 +1648,7 @@ pub fn add_totp(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     ));
@@ -1585,6 +1672,7 @@ pub fn add_totp(p: &mut Project) {
                 max: 5,
                 window_secs: 900,
                 shared: false,
+                metric: None,
             },
             // An account that never enrolled gets the answer of a wrong code.
             sql("f6", SqlOp::Select, &["secret_sealed"], vec![], refused()),
@@ -1595,6 +1683,7 @@ pub fn add_totp(p: &mut Project) {
                 code: path("input.code"),
                 account: path("input.account"),
                 on_fail: audit_on_fail("CODE_REFUSE"),
+                metric: None,
             },
             ack("f8"),
         ],
@@ -1611,12 +1700,14 @@ pub fn add_totp(p: &mut Project) {
                 max: 5,
                 window_secs: 900,
                 shared: false,
+                metric: None,
             },
             Step::RecoveryCodeUse {
                 id: "f10".into(),
                 account: path("input.account"),
                 code: path("input.code"),
                 on_fail: audit_on_fail("CODE_REFUSE"),
+                metric: None,
             },
             ack("f11"),
         ],
@@ -1679,11 +1770,13 @@ pub fn add_passkeys(p: &mut Project) {
         schema: "AccessClaims".into(),
         bind: "claims".into(),
         other_issuer: None,
+        metric: None,
     };
     let route = |name: &str, route: &str, request: &str, response: &str, steps| Route {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: name.into(),
         method: HttpMethod::Post,
         path: route.into(),
@@ -1701,6 +1794,7 @@ pub fn add_passkeys(p: &mut Project) {
         status: None,
         cookies: vec![],
         headers: vec![],
+        metric: None,
     };
     let routes = &mut p.services[0].routes;
     routes.push(route(
@@ -1716,6 +1810,7 @@ pub fn add_passkeys(p: &mut Project) {
                 name: path("input.name"),
                 app_url: None,
                 bind: "challenge".into(),
+                metric: None,
             },
             challenge_back("p3"),
         ],
@@ -1733,6 +1828,7 @@ pub fn add_passkeys(p: &mut Project) {
                 credential: path("input.credential"),
                 account: path("claims.sub"),
                 app_url: None,
+                metric: None,
             },
             Step::Respond {
                 id: "p6".into(),
@@ -1740,6 +1836,7 @@ pub fn add_passkeys(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     ));
@@ -1756,12 +1853,14 @@ pub fn add_passkeys(p: &mut Project) {
                 max: 10,
                 window_secs: 900,
                 shared: false,
+                metric: None,
             },
             Step::PasskeyLoginStart {
                 id: "p8".into(),
                 account: Some(path("input.account")),
                 app_url: None,
                 bind: "challenge".into(),
+                metric: None,
             },
             challenge_back("p9"),
         ],
@@ -1778,6 +1877,7 @@ pub fn add_passkeys(p: &mut Project) {
                 credential: path("input.credential"),
                 app_url: None,
                 bind: "account".into(),
+                metric: None,
             },
             Step::SignJwt {
                 id: "p11".into(),
@@ -1789,6 +1889,7 @@ pub fn add_passkeys(p: &mut Project) {
                     set("roles", lit(serde_json::json!(["member"]))),
                 ],
                 bind: "access_token".into(),
+                metric: None,
             },
             Step::Respond {
                 id: "p12".into(),
@@ -1796,6 +1897,7 @@ pub fn add_passkeys(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     ));
@@ -1812,12 +1914,14 @@ pub fn add_passkeys(p: &mut Project) {
                 max: 30,
                 window_secs: 900,
                 shared: false,
+                metric: None,
             },
             Step::PasskeyLoginStart {
                 id: "p14".into(),
                 account: None,
                 app_url: None,
                 bind: "challenge".into(),
+                metric: None,
             },
             challenge_back("p15"),
         ],
@@ -1872,11 +1976,13 @@ pub fn add_avatars(p: &mut Project) {
         schema: "AccessClaims".into(),
         bind: "claims".into(),
         other_issuer: None,
+        metric: None,
     };
     let route = |name: &str, method, request: &str, response: &str, steps| Route {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: name.into(),
         method,
         path: "/avatar".into(),
@@ -1900,6 +2006,7 @@ pub fn add_avatars(p: &mut Project) {
                 allow: vec![ImageKind::Png, ImageKind::Jpeg],
                 max_bytes: 2 * 1024 * 1024,
                 bind: "content_type".into(),
+                metric: None,
             },
             Step::ObjectPut {
                 id: "v3".into(),
@@ -1907,6 +2014,9 @@ pub fn add_avatars(p: &mut Project) {
                 key: path("claims.sub"),
                 body: path("input.image"),
                 content_type: path("content_type"),
+                concurrency_group: None,
+                max_concurrent: None,
+                metric: None,
             },
             Step::Respond {
                 id: "v4".into(),
@@ -1914,6 +2024,7 @@ pub fn add_avatars(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     ));
@@ -1929,6 +2040,9 @@ pub fn add_avatars(p: &mut Project) {
                 bucket_env: "AVATAR_BUCKET".into(),
                 key: path("claims.sub"),
                 bind: "avatar".into(),
+                concurrency_group: None,
+                max_concurrent: None,
+                metric: None,
             },
             Step::Respond {
                 id: "v7".into(),
@@ -1936,6 +2050,7 @@ pub fn add_avatars(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     ));
@@ -1950,6 +2065,7 @@ pub fn add_avatars(p: &mut Project) {
                 id: "v9".into(),
                 bucket_env: "AVATAR_BUCKET".into(),
                 key: path("claims.sub"),
+                metric: None,
             },
             Step::Respond {
                 id: "v10".into(),
@@ -1957,6 +2073,7 @@ pub fn add_avatars(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     ));
@@ -1977,6 +2094,7 @@ pub fn add_avatars(p: &mut Project) {
                 max_bytes: 2 * 1024 * 1024,
                 expires_secs: 300,
                 bind: "url".into(),
+                metric: None,
             },
             Step::Respond {
                 id: "v13".into(),
@@ -1984,6 +2102,7 @@ pub fn add_avatars(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     );
@@ -2002,6 +2121,7 @@ pub fn add_avatars(p: &mut Project) {
                 key: path("claims.sub"),
                 expires_secs: 300,
                 bind: "url".into(),
+                metric: None,
             },
             Step::Respond {
                 id: "v16".into(),
@@ -2009,6 +2129,7 @@ pub fn add_avatars(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     );
@@ -2035,6 +2156,7 @@ pub fn add_refresh_tokens(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: name.into(),
         method: HttpMethod::Post,
         path: url.into(),
@@ -2052,6 +2174,7 @@ pub fn add_refresh_tokens(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     };
@@ -2068,6 +2191,7 @@ pub fn add_refresh_tokens(p: &mut Project) {
             bind: "refresh".into(),
             subject_bind: None,
             on_replay: None,
+            metric: None,
         },
     ));
     routes.push(route(
@@ -2090,6 +2214,7 @@ pub fn add_refresh_tokens(p: &mut Project) {
                     code: Some("SESSION_COMPROMISE".into()),
                 }),
             }),
+            metric: None,
         },
     ));
     // The logout: the family of the presented token ends, whatever the token is.
@@ -2097,6 +2222,7 @@ pub fn add_refresh_tokens(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "logout".into(),
         method: HttpMethod::Post,
         path: "/auth/logout".into(),
@@ -2108,6 +2234,7 @@ pub fn add_refresh_tokens(p: &mut Project) {
                 id: "l1".into(),
                 token: path("input.refresh_token"),
                 subject: None,
+                metric: None,
             },
             Step::Respond {
                 id: "l2".into(),
@@ -2115,6 +2242,7 @@ pub fn add_refresh_tokens(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -2167,6 +2295,7 @@ pub fn add_cached_account(p: &mut Project) {
         schema: "AccessClaims".into(),
         bind: "claims".into(),
         other_issuer: None,
+        metric: None,
     };
     let key = || template("me:{claims.sub}");
     let mine = || SqlCondition {
@@ -2210,6 +2339,7 @@ pub fn add_cached_account(p: &mut Project) {
         group_by: vec![],
         measures: vec![],
         dictionary: false,
+        metric: None,
     };
     let answer = |id: &str, from: &str| Step::Respond {
         id: id.into(),
@@ -2220,11 +2350,13 @@ pub fn add_cached_account(p: &mut Project) {
         status: None,
         cookies: vec![],
         headers: vec![],
+        metric: None,
     };
     let route = |name: &str, method: HttpMethod, request: &str, steps: Vec<Step>| Route {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: name.into(),
         method,
         path: "/me".into(),
@@ -2246,6 +2378,7 @@ pub fn add_cached_account(p: &mut Project) {
                 schema: "MeView".into(),
                 bind: "cached".into(),
                 found_bind: "hit".into(),
+                metric: None,
             },
             Step::Branch {
                 id: "m3".into(),
@@ -2259,9 +2392,11 @@ pub fn add_cached_account(p: &mut Project) {
                         schema: "MeView".into(),
                         value: path("me"),
                         ttl_ms: 300_000,
+                        metric: None,
                     },
                     answer("m7", "me"),
                 ],
+                metric: None,
             },
         ],
     ));
@@ -2283,6 +2418,7 @@ pub fn add_cached_account(p: &mut Project) {
                 key: key(),
                 schema: "MeView".into(),
                 fields: vec![set("display_name", path("input.display_name"))],
+                metric: None,
             },
             sql("m11", SqlOp::Select, Some("me"), vec![]),
             answer("m12", "me"),
@@ -2299,6 +2435,7 @@ pub fn add_cached_account(p: &mut Project) {
             Step::CacheDelete {
                 id: "m16".into(),
                 key: key(),
+                metric: None,
             },
             answer("m17", "me"),
         ],
@@ -2349,12 +2486,14 @@ pub fn add_api_keys(p: &mut Project) {
         schema: "AccessClaims".into(),
         bind: "claims".into(),
         other_issuer: None,
+        metric: None,
     };
     let routes = &mut p.services[0].routes;
     routes.push(Route {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "issue_api_key".into(),
         method: HttpMethod::Post,
         path: "/tenant/api-keys".into(),
@@ -2372,6 +2511,7 @@ pub fn add_api_keys(p: &mut Project) {
                 expires_in_secs: None,
                 bind: "api_key".into(),
                 key_id_bind: Some("api_key_id".into()),
+                metric: None,
             },
             Step::Respond {
                 id: "k3".into(),
@@ -2382,6 +2522,7 @@ pub fn add_api_keys(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -2389,6 +2530,7 @@ pub fn add_api_keys(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "revoke_api_key".into(),
         method: HttpMethod::Delete,
         path: "/tenant/api-keys/{key_id}".into(),
@@ -2402,6 +2544,7 @@ pub fn add_api_keys(p: &mut Project) {
                 id: "k5".into(),
                 key_id: path("input.key_id"),
                 owner: Some(path("claims.tid")),
+                metric: None,
             },
             Step::Respond {
                 id: "k6".into(),
@@ -2409,6 +2552,7 @@ pub fn add_api_keys(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -2416,6 +2560,7 @@ pub fn add_api_keys(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "machine_orders".into(),
         method: HttpMethod::Get,
         path: "/machine/orders".into(),
@@ -2429,6 +2574,7 @@ pub fn add_api_keys(p: &mut Project) {
                 scope: Some("orders:read".into()),
                 bind: "owner".into(),
                 key_id_bind: None,
+                metric: None,
             },
             Step::Respond {
                 id: "k8".into(),
@@ -2436,6 +2582,7 @@ pub fn add_api_keys(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -2465,6 +2612,7 @@ pub fn add_calendar(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "calendar".into(),
         method: HttpMethod::Get,
         path: "/calendar/{zone}".into(),
@@ -2480,6 +2628,7 @@ pub fn add_calendar(p: &mut Project) {
                 repeated: false,
                 mutable: false,
                 value: call(Func::NowSeconds, vec![]),
+                metric: None,
             },
             Step::Respond {
                 id: "t2".into(),
@@ -2509,6 +2658,7 @@ pub fn add_calendar(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -2570,12 +2720,14 @@ pub fn add_audit(p: &mut Project) {
         schema: "AccessClaims".into(),
         bind: "claims".into(),
         other_issuer: None,
+        metric: None,
     };
     let routes = &mut p.services[0].routes;
     routes.push(Route {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "send_invoice".into(),
         method: HttpMethod::Post,
         path: "/tenant/invoices/{invoice_id}/send".into(),
@@ -2594,6 +2746,7 @@ pub fn add_audit(p: &mut Project) {
                 tenant: Some(path("claims.tid")),
                 before: vec![set("status", lit("draft"))],
                 after: vec![set("status", lit("sent"))],
+                metric: None,
             },
             Step::Respond {
                 id: "a3".into(),
@@ -2601,6 +2754,7 @@ pub fn add_audit(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -2608,6 +2762,7 @@ pub fn add_audit(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "audit_journal".into(),
         method: HttpMethod::Get,
         path: "/tenant/audit".into(),
@@ -2630,6 +2785,7 @@ pub fn add_audit(p: &mut Project) {
                 limit: DEFAULT_AUDIT_PAGE,
                 bind: "entries".into(),
                 next_cursor_bind: Some("next_cursor".into()),
+                metric: None,
             },
             Step::Respond {
                 id: "a6".into(),
@@ -2640,6 +2796,7 @@ pub fn add_audit(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -2666,6 +2823,7 @@ pub fn add_flags(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "checkout_flag".into(),
         method: HttpMethod::Get,
         path: "/checkout/flag".into(),
@@ -2684,6 +2842,7 @@ pub fn add_flags(p: &mut Project) {
                 schema: "AccessClaims".into(),
                 bind: "claims".into(),
                 other_issuer: None,
+                metric: None,
             },
             Step::Flag {
                 id: "f2".into(),
@@ -2694,6 +2853,7 @@ pub fn add_flags(p: &mut Project) {
                 rollout: 25,
                 bind: "new_checkout".into(),
                 variant_bind: Some("variant".into()),
+                metric: None,
             },
             Step::Respond {
                 id: "f3".into(),
@@ -2704,6 +2864,7 @@ pub fn add_flags(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -2732,6 +2893,7 @@ pub fn add_invoices(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "issue_invoice".into(),
         method: HttpMethod::Post,
         path: "/tenant/invoices".into(),
@@ -2750,6 +2912,7 @@ pub fn add_invoices(p: &mut Project) {
                 schema: "AccessClaims".into(),
                 bind: "claims".into(),
                 other_issuer: None,
+                metric: None,
             },
             Step::Let {
                 id: "v2".into(),
@@ -2759,6 +2922,7 @@ pub fn add_invoices(p: &mut Project) {
                 repeated: false,
                 mutable: false,
                 value: call(Func::NewUuidV7, vec![]),
+                metric: None,
             },
             // Last before the write: the runs of this company and year wait for one another from here.
             Step::NextNumber {
@@ -2767,6 +2931,7 @@ pub fn add_invoices(p: &mut Project) {
                 scope: Some(template("{claims.tid}-2026")),
                 start: DEFAULT_SEQUENCE_START,
                 bind: "number".into(),
+                metric: None,
             },
             Step::Let {
                 id: "v4".into(),
@@ -2776,6 +2941,7 @@ pub fn add_invoices(p: &mut Project) {
                 repeated: false,
                 mutable: false,
                 value: call(Func::ShortId, vec![path("number")]),
+                metric: None,
             },
             Step::Respond {
                 id: "v5".into(),
@@ -2787,6 +2953,7 @@ pub fn add_invoices(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -2810,6 +2977,7 @@ pub fn add_usage(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "usage_report".into(),
         method: HttpMethod::Get,
         path: "/tenant/usage".into(),
@@ -2828,6 +2996,7 @@ pub fn add_usage(p: &mut Project) {
                 schema: "AccessClaims".into(),
                 bind: "claims".into(),
                 other_issuer: None,
+                metric: None,
             },
             Step::CheckQuota {
                 id: "u2".into(),
@@ -2837,6 +3006,7 @@ pub fn add_usage(p: &mut Project) {
                 period: UsagePeriod::Month,
                 wanted: None,
                 bind: Some("calls_left".into()),
+                metric: None,
             },
             Step::Meter {
                 id: "u3".into(),
@@ -2844,6 +3014,7 @@ pub fn add_usage(p: &mut Project) {
                 tenant: path("claims.tid"),
                 amount: lit(1),
                 idempotency_key: None,
+                metric: None,
             },
             Step::Respond {
                 id: "u4".into(),
@@ -2851,6 +3022,7 @@ pub fn add_usage(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -2914,6 +3086,7 @@ pub fn add_notes(p: &mut Project) {
                 schema: "AccessClaims".into(),
                 bind: "claims".into(),
                 other_issuer: None,
+                metric: None,
             },
             Step::Branch {
                 id: branch.into(),
@@ -2928,8 +3101,10 @@ pub fn add_notes(p: &mut Project) {
                     message: "this account has no tenant".into(),
                     code: None,
                     retry_after: None,
+                    metric: None,
                 }],
                 otherwise: vec![],
+                metric: None,
             },
             Step::Let {
                 id: format!("{id}t"),
@@ -2939,6 +3114,7 @@ pub fn add_notes(p: &mut Project) {
                 repeated: false,
                 mutable: false,
                 value: path("claims.tid"),
+                metric: None,
             },
         ]
     };
@@ -2981,6 +3157,7 @@ pub fn add_notes(p: &mut Project) {
         group_by: vec![],
         measures: vec![],
         dictionary: false,
+        metric: None,
     };
     let by_id = || {
         vec![SqlCondition {
@@ -2995,6 +3172,7 @@ pub fn add_notes(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: name.into(),
         method,
         path: route.into(),
@@ -3015,6 +3193,7 @@ pub fn add_notes(p: &mut Project) {
             repeated: false,
             mutable: false,
             value: new_uuid(),
+            metric: None,
         },
         // The body is rich text: what is stored (and answered) has lost its scripts and its event attributes.
         sql(
@@ -3037,6 +3216,7 @@ pub fn add_notes(p: &mut Project) {
             status: None,
             cookies: vec![],
             headers: vec![],
+            metric: None,
         },
     ]);
     routes.push(route(
@@ -3067,6 +3247,7 @@ pub fn add_notes(p: &mut Project) {
             status: None,
             cookies: vec![],
             headers: vec![],
+            metric: None,
         },
     ]);
     routes.push(route(
@@ -3095,6 +3276,7 @@ pub fn add_notes(p: &mut Project) {
             status: None,
             cookies: vec![],
             headers: vec![],
+            metric: None,
         },
     ]);
     routes.push(route(
@@ -3221,6 +3403,7 @@ pub fn add_sql_reads(p: &mut Project) {
             schema: "AccessClaims".into(),
             bind: "claims".into(),
             other_issuer: None,
+            metric: None,
         },
         Step::Branch {
             id: "q2".into(),
@@ -3235,8 +3418,10 @@ pub fn add_sql_reads(p: &mut Project) {
                 message: "this account has no tenant".into(),
                 code: None,
                 retry_after: None,
+                metric: None,
             }],
             otherwise: vec![],
+            metric: None,
         },
         // The rights of the caller: the token must carry the `reader` role.
         Step::RequirePermission {
@@ -3245,6 +3430,7 @@ pub fn add_sql_reads(p: &mut Project) {
             permission: "reader".into(),
             status: 403,
             message: "this account cannot read posts".into(),
+            metric: None,
         },
         Step::Let {
             id: "q4".into(),
@@ -3254,6 +3440,7 @@ pub fn add_sql_reads(p: &mut Project) {
             repeated: false,
             mutable: false,
             value: path("claims.tid"),
+            metric: None,
         },
         Step::Sql {
             id: "q5".into(),
@@ -3303,6 +3490,7 @@ pub fn add_sql_reads(p: &mut Project) {
             group_by: vec![],
             measures: vec![],
             dictionary: false,
+            metric: None,
         },
         Step::Respond {
             id: "q6".into(),
@@ -3316,12 +3504,14 @@ pub fn add_sql_reads(p: &mut Project) {
             status: None,
             cookies: vec![],
             headers: vec![],
+            metric: None,
         },
     ];
     p.services[0].routes.push(Route {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "list_posts".into(),
         method: HttpMethod::Get,
         path: "/tenant/posts".into(),
@@ -3364,6 +3554,7 @@ fn sql_read(id: &str, op: SqlOp, table: &str, bind: &str) -> Step {
         group_by: vec![],
         measures: vec![],
         dictionary: false,
+        metric: None,
     }
 }
 
@@ -3656,6 +3847,7 @@ pub fn add_nested_reads(p: &mut Project) {
                 schema: "AccessClaims".into(),
                 bind: "claims".into(),
                 other_issuer: None,
+                metric: None,
             },
             Step::Branch {
                 id: format!("{prefix}2"),
@@ -3670,8 +3862,10 @@ pub fn add_nested_reads(p: &mut Project) {
                     message: "this account has no tenant".into(),
                     code: None,
                     retry_after: None,
+                    metric: None,
                 }],
                 otherwise: vec![],
+                metric: None,
             },
             Step::Let {
                 id: format!("{prefix}4"),
@@ -3681,6 +3875,7 @@ pub fn add_nested_reads(p: &mut Project) {
                 repeated: false,
                 mutable: false,
                 value: path("claims.tid"),
+                metric: None,
             },
         ]
     };
@@ -3692,6 +3887,7 @@ pub fn add_nested_reads(p: &mut Project) {
         repeated: false,
         mutable: false,
         value,
+        metric: None,
     };
     // The supplier and the warehouse of an order, as nested fields: `supplier.code` fills `supplier { code }`.
     let order_columns = || -> Vec<String> {
@@ -3990,12 +4186,14 @@ pub fn add_nested_reads(p: &mut Project) {
             status: None,
             cookies: vec![],
             headers: vec![],
+            metric: None,
         },
     ]);
     let route = |name: &str, path: &str, request: &str, response: &str, steps: Vec<Step>| Route {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: name.into(),
         method: HttpMethod::Get,
         path: path.into(),
@@ -4109,6 +4307,7 @@ pub fn add_nested_reads(p: &mut Project) {
             repeated: true,
             mutable: true,
             value: lit(Value::Array(vec![])),
+            metric: None,
         },
         Step::ForEach {
             id: "d9".into(),
@@ -4137,9 +4336,12 @@ pub fn add_nested_reads(p: &mut Project) {
                             ),
                         ],
                     },
+                    metric: None,
                 }],
                 otherwise: vec![],
+                metric: None,
             }],
+            metric: None,
         },
         Step::Respond {
             id: "d12".into(),
@@ -4152,6 +4354,7 @@ pub fn add_nested_reads(p: &mut Project) {
             status: None,
             cookies: vec![],
             headers: vec![],
+            metric: None,
         },
     ]);
     p.services[0].routes.push(route(
@@ -4200,6 +4403,7 @@ pub fn add_mailer(p: &mut Project) {
             repeated: false,
             mutable: false,
             value: new_uuid(),
+            metric: None,
         },
     );
     signup.steps.insert(
@@ -4212,6 +4416,7 @@ pub fn add_mailer(p: &mut Project) {
                 set("email", path("input.email")),
                 set("name", path("input.company.name")),
             ],
+            metric: None,
         },
     );
     p.services.push(Service {
@@ -4261,6 +4466,7 @@ pub fn add_mailer(p: &mut Project) {
         graphql_roots: Vec::new(),
         graphql_mutation_roles: Default::default(),
         fragments: Vec::new(),
+        jwks_publish: None,
     });
 }
 
@@ -4333,6 +4539,7 @@ pub fn add_realtime(p: &mut Project) {
         graphql_roots: Vec::new(),
         graphql_mutation_roles: Default::default(),
         fragments: Vec::new(),
+        jwks_publish: None,
     });
 }
 
@@ -4369,6 +4576,7 @@ pub fn add_live_events(p: &mut Project) {
             account_ids: None,
             origin: None,
             data: vec![set("id", path("order_id"))],
+            metric: None,
         },
     );
     // The rights of an account changed: its open streams read them again (without `permissions`, they would close).
@@ -4382,6 +4590,7 @@ pub fn add_live_events(p: &mut Project) {
             permissions: Some(Expr::Literal {
                 value: serde_json::json!(["orders.view"]),
             }),
+            metric: None,
         },
     );
     // The trace the real-time service reads to keep a stream open, and its deletion at logout.
@@ -4396,6 +4605,7 @@ pub fn add_live_events(p: &mut Project) {
             ttl_seconds: Expr::Literal {
                 value: serde_json::json!(900),
             },
+            metric: None,
         },
     );
     create.steps.insert(
@@ -4404,6 +4614,7 @@ pub fn add_live_events(p: &mut Project) {
             id: "o3d".into(),
             service: "Realtime".into(),
             session_id: path("order_id"),
+            metric: None,
         },
     );
 }
@@ -4485,8 +4696,10 @@ pub fn add_basket_lines(p: &mut Project) {
                 message: "an order has at least one line".into(),
                 code: None,
                 retry_after: None,
+                metric: None,
             }],
             otherwise: vec![],
+            metric: None,
         },
         // A coupon is optional: absent, a fixed word stands for it.
         Step::Let {
@@ -4500,6 +4713,7 @@ pub fn add_basket_lines(p: &mut Project) {
                 Func::Upper,
                 vec![call(Func::Default, vec![path("input.coupon"), lit("none")])],
             ),
+            metric: None,
         },
         // `coupon` is `mutable`: an `assign` step, here in a condition, gives it another value.
         Step::Branch {
@@ -4511,8 +4725,10 @@ pub fn add_basket_lines(p: &mut Project) {
                 id: "l3b".into(),
                 name: "coupon".into(),
                 value: lit("NONE"),
+                metric: None,
             }],
             otherwise: vec![],
+            metric: None,
         },
         Step::ForEach {
             id: "l4".into(),
@@ -4528,8 +4744,10 @@ pub fn add_basket_lines(p: &mut Project) {
                         message: "a line needs a sku and a quantity from 1 to 1000".into(),
                         code: None,
                         retry_after: None,
+                        metric: None,
                     }],
                     otherwise: vec![],
+                    metric: None,
                 },
                 Step::Sql {
                     id: "l7".into(),
@@ -4574,8 +4792,10 @@ pub fn add_basket_lines(p: &mut Project) {
                     group_by: vec![],
                     measures: vec![],
                     dictionary: false,
+                    metric: None,
                 },
             ],
+            metric: None,
         },
         Step::Respond {
             id: "l8".into(),
@@ -4599,12 +4819,14 @@ pub fn add_basket_lines(p: &mut Project) {
             status: None,
             cookies: vec![],
             headers: vec![],
+            metric: None,
         },
     ];
     p.services[0].routes.push(Route {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "add_lines".into(),
         method: HttpMethod::Post,
         path: "/orders/{order_id}/lines".into(),
@@ -4651,6 +4873,7 @@ pub fn add_basket_lines(p: &mut Project) {
             group_by: vec![],
             measures: vec![],
             dictionary: false,
+            metric: None,
         },
         Step::ForEach {
             id: "l10".into(),
@@ -4665,13 +4888,17 @@ pub fn add_basket_lines(p: &mut Project) {
                     id: "l12".into(),
                     level: LogLevel::Info,
                     message: "line {row.sku} x {row.qty} has a note".into(),
+                    metric: None,
                 }],
                 otherwise: vec![Step::Log {
                     id: "l13".into(),
                     level: LogLevel::Info,
                     message: "line {row.sku} x {row.qty}".into(),
+                    metric: None,
                 }],
+                metric: None,
             }],
+            metric: None,
         },
         Step::Respond {
             id: "l14".into(),
@@ -4682,12 +4909,14 @@ pub fn add_basket_lines(p: &mut Project) {
             status: None,
             cookies: vec![],
             headers: vec![],
+            metric: None,
         },
     ];
     p.services[0].routes.push(Route {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "get_lines".into(),
         method: HttpMethod::Get,
         path: "/orders/{order_id}/lines".into(),
@@ -4794,6 +5023,7 @@ pub fn add_receipts(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "put_receipt".into(),
         method: HttpMethod::Put,
         path: "/orders/{order_id}/receipt".into(),
@@ -4825,6 +5055,7 @@ pub fn add_receipts(p: &mut Project) {
                     value: template("receipt-{input.order_id}"),
                 },
             ],
+            metric: None,
         }],
     });
 }
@@ -4887,6 +5118,7 @@ pub fn add_invoice_pdf(p: &mut Project) {
         doc: "doc".into(),
         kind: PdfSeparatorKind::Space,
         height_mm,
+        metric: None,
     };
     let column = |header: &str, value: Expr, align: PdfAlign, weight: u32| PdfColumn {
         header: header.into(),
@@ -4898,6 +5130,7 @@ pub fn add_invoice_pdf(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "invoice_pdf".into(),
         method: HttpMethod::Post,
         path: "/invoices/pdf".into(),
@@ -4916,6 +5149,9 @@ pub fn add_invoice_pdf(p: &mut Project) {
                     "Exemple SAS au capital de 10 000 € · SIRET 123 456 789 00012 · TVA FR12 123456789\nPénalités de retard : trois fois le taux d’intérêt légal. Indemnité forfaitaire de recouvrement : 40 €.",
                 )),
                 page_numbers: true,
+                concurrency_group: None,
+                max_concurrent: None,
+                metric: None,
             },
             Step::Branch {
                 id: "pd2".into(),
@@ -4931,10 +5167,12 @@ pub fn add_invoice_pdf(p: &mut Project) {
                         image: path("input.logo"),
                         width_mm: 35,
                         align: PdfAlign::Left,
+                        metric: None,
                     },
                     space("pd4", 4),
                 ],
                 otherwise: vec![],
+                metric: None,
             },
             Step::PdfText {
                 id: "pd5".into(),
@@ -4945,6 +5183,7 @@ pub fn add_invoice_pdf(p: &mut Project) {
                 italic: false,
                 align: PdfAlign::Right,
                 color: Some("#1a3c6e".into()),
+                metric: None,
             },
             Step::PdfText {
                 id: "pd6".into(),
@@ -4955,6 +5194,7 @@ pub fn add_invoice_pdf(p: &mut Project) {
                 italic: false,
                 align: PdfAlign::Right,
                 color: None,
+                metric: None,
             },
             space("pd7", 8),
             Step::PdfColumns {
@@ -4965,6 +5205,7 @@ pub fn add_invoice_pdf(p: &mut Project) {
                 right_align: PdfAlign::Left,
                 size: 10,
                 bold: false,
+                metric: None,
             },
             space("pd9", 8),
             Step::PdfTable {
@@ -4979,6 +5220,7 @@ pub fn add_invoice_pdf(p: &mut Project) {
                     column("Total HT", euros("line.total_cents"), PdfAlign::Right, 2),
                 ],
                 size: 9,
+                metric: None,
             },
             space("pd11", 6),
             Step::PdfFields {
@@ -4993,12 +5235,14 @@ pub fn add_invoice_pdf(p: &mut Project) {
                 width_mm: 70,
                 bold_last: true,
                 size: 10,
+                metric: None,
             },
             Step::PdfSeparator {
                 id: "pd13".into(),
                 doc: "doc".into(),
                 kind: PdfSeparatorKind::Line,
                 height_mm: 8,
+                metric: None,
             },
             Step::PdfText {
                 id: "pd14".into(),
@@ -5009,11 +5253,13 @@ pub fn add_invoice_pdf(p: &mut Project) {
                 italic: true,
                 align: PdfAlign::Left,
                 color: None,
+                metric: None,
             },
             Step::PdfRender {
                 id: "pd15".into(),
                 doc: "doc".into(),
                 bind: "pdf".into(),
+                metric: None,
             },
             Step::Respond {
                 id: "pd16".into(),
@@ -5025,6 +5271,7 @@ pub fn add_invoice_pdf(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -5074,6 +5321,7 @@ pub fn add_http_calls(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "create_payment_intent".into(),
         method: HttpMethod::Post,
         path: "/payments/intents".into(),
@@ -5110,6 +5358,7 @@ pub fn add_http_calls(p: &mut Project) {
                 // Five failures in thirty seconds cut the calls for thirty seconds; twenty payments at a time at most.
                 circuit: Some(CircuitConfig::default()),
                 max_concurrent: Some(20),
+                metric: None,
             },
             Step::Respond {
                 id: "i2".into(),
@@ -5120,6 +5369,7 @@ pub fn add_http_calls(p: &mut Project) {
                 status: None,
                 cookies: vec![],
                 headers: vec![],
+                metric: None,
             },
         ],
     });
@@ -5127,6 +5377,7 @@ pub fn add_http_calls(p: &mut Project) {
         response_format: Default::default(),
         body_format: Default::default(),
         csv_mode: Default::default(),
+        internal: false,
         name: "send_sms".into(),
         method: HttpMethod::Post,
         path: "/sms".into(),
@@ -5168,6 +5419,7 @@ pub fn add_http_calls(p: &mut Project) {
                     open_secs: 20,
                 }),
                 max_concurrent: None,
+                metric: None,
             },
             Step::Branch {
                 id: "s2".into(),
@@ -5182,6 +5434,7 @@ pub fn add_http_calls(p: &mut Project) {
                     status: None,
                     cookies: vec![],
                     headers: vec![],
+                    metric: None,
                 }],
                 otherwise: vec![Step::Fail {
                     id: "s4".into(),
@@ -5189,7 +5442,9 @@ pub fn add_http_calls(p: &mut Project) {
                     message: "the SMS provider refused the message".into(),
                     code: None,
                     retry_after: None,
+                    metric: None,
                 }],
+                metric: None,
             },
         ],
     });
@@ -5208,4 +5463,137 @@ fn audit_on_fail(code: &str) -> Option<OnFail> {
             code: Some(code.into()),
         }),
     })
+}
+
+/// Adds to a project that has `add_signup`, `add_login`, `add_jwt`, `add_avatars` and `add_invoice_pdf` what keeps a service
+/// standing under load and its keys inside the stack:
+/// * the argon2 steps share four places (`concurrencyGroup: argon2`): a burst of logins hashes four passwords at a time and
+///   the others wait; the estimator, the PDF documents and the objects read or written have places of their own;
+/// * the route of the JWKS is internal: the other services fetch it, the proxy does not serve it;
+/// * the first service publishes its keys on a topic, and the second one checks the tokens of a route with the keys it read
+///   there, without calling anyone.
+pub fn add_shared_keys(p: &mut Project) {
+    for svc in &mut p.services {
+        let lists = svc
+            .routes
+            .iter_mut()
+            .map(|r| &mut r.steps)
+            .chain(svc.rpcs.iter_mut().map(|r| &mut r.steps))
+            .chain(svc.consumers.iter_mut().map(|c| &mut c.steps))
+            .chain(svc.jobs.iter_mut().map(|j| &mut j.steps));
+        for steps in lists {
+            limit_steps(steps);
+        }
+    }
+    for route in &mut p.services[0].routes {
+        if route.path == "/.well-known/jwks.json" {
+            route.internal = true;
+        }
+    }
+    let signer = p.services[0].name.clone();
+    let topic = p
+        .publish_jwks(&signer, vec!["JWT_SIGNING_KEY".into()])
+        .unwrap_or_default();
+    // Another service checks the tokens the first one signs, with the keys of the topic.
+    let string = || FieldType::String;
+    let mut token = field("token", string());
+    token.lenient = true;
+    token.source = Some(RequestSource::Header {
+        name: "Authorization".into(),
+    });
+    p.messages.push(api("PayerRequest", vec![token]));
+    p.messages
+        .push(api("PayerView", vec![field("sub", string())]));
+    if p.message("AccessClaims").is_none() {
+        p.messages
+            .push(api("AccessClaims", vec![field("sub", string())]));
+    }
+    let top = p
+        .services
+        .iter()
+        .flat_map(|s| [Some(s.port), s.http_port])
+        .flatten()
+        .filter(|port| (8080..9000).contains(port))
+        .max()
+        .unwrap_or(8080);
+    let issuer = crate::names::snake(&signer);
+    let verifier = &mut p.services[1];
+    verifier.http_port.get_or_insert(top + 1);
+    verifier.routes.push(Route {
+        response_format: Default::default(),
+        body_format: Default::default(),
+        csv_mode: Default::default(),
+        internal: false,
+        name: "payer".into(),
+        method: HttpMethod::Get,
+        path: "/payments/me".into(),
+        request: "PayerRequest".into(),
+        response: "PayerView".into(),
+        status: 200,
+        steps: vec![
+            Step::VerifyJwt {
+                id: "sk1".into(),
+                token: path("input.token"),
+                bearer: true,
+                source: JwksSource::Topic { topic },
+                issuer,
+                schema: "AccessClaims".into(),
+                bind: "claims".into(),
+                other_issuer: None,
+                metric: None,
+            },
+            Step::Respond {
+                id: "sk2".into(),
+                fields: vec![set("sub", path("claims.sub"))],
+                status: None,
+                cookies: vec![],
+                headers: vec![],
+                metric: None,
+            },
+        ],
+    });
+}
+
+/// Gives every heavy step of `steps` (nested ones included) its places: see [`add_shared_keys`].
+fn limit_steps(steps: &mut [Step]) {
+    for step in steps {
+        match step {
+            Step::HashPassword {
+                max_concurrent,
+                concurrency_group,
+                ..
+            }
+            | Step::VerifyPassword {
+                max_concurrent,
+                concurrency_group,
+                ..
+            } => {
+                *max_concurrent = Some(4);
+                *concurrency_group = Some("argon2".into());
+            }
+            Step::PasswordStrength { max_concurrent, .. } => *max_concurrent = Some(8),
+            Step::PdfDocument { max_concurrent, .. } => *max_concurrent = Some(2),
+            Step::ObjectPut {
+                max_concurrent,
+                concurrency_group,
+                ..
+            }
+            | Step::ObjectGet {
+                max_concurrent,
+                concurrency_group,
+                ..
+            } => {
+                *max_concurrent = Some(6);
+                *concurrency_group = Some("objects".into());
+            }
+            Step::Branch {
+                then, otherwise, ..
+            } => {
+                limit_steps(then);
+                limit_steps(otherwise);
+            }
+            Step::ForEach { steps, .. } => limit_steps(steps),
+            _ => {}
+        }
+    }
 }

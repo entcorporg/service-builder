@@ -15,6 +15,9 @@ pub mod jobs;
 pub mod html;
 pub mod flags;
 pub mod jwt;
+pub mod limit;
+#[cfg(feature = "metrics")]
+pub mod metrics;
 pub mod api_key;
 pub mod audit;
 #[cfg(feature = "cache")]
@@ -39,6 +42,7 @@ pub mod s3;
 #[cfg(feature = "time-zones")]
 pub mod time_zone;
 pub mod totp;
+pub mod trace;
 pub mod usage;
 pub mod validation;
 #[cfg(feature = "webauthn")]
@@ -418,7 +422,8 @@ use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
-use rdkafka::message::{Header, Message as _, OwnedHeaders};
+use rdkafka::message::{Header, Headers as _, Message as _, OwnedHeaders};
+use tracing::Instrument as _;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::types::RDKafkaErrorCode;
 
@@ -427,8 +432,10 @@ const MAX_ATTEMPTS: u32 = 3;
 
 pub fn init_tracing() {
     use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::util::SubscriberInitExt;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    // Every line written for a request carries its `trace_id` (see `trace`).
+    trace::subscriber(filter).init();
 }
 
 pub fn env_or(key: &str, default: &str) -> String {
@@ -551,6 +558,9 @@ impl Producer {
 /// after the record was parked on `<topic>.dlq` once `MAX_ATTEMPTS` attempts failed
 /// (or when it cannot be decoded). If the dead-letter publish itself fails it is retried
 /// until it succeeds. Make handlers idempotent.
+///
+/// Each record is handled in the trace its `traceparent` header names (a new one without it): the logs of the handler
+/// carry its `trace_id`, and so do the events it queues. A parked record keeps the header.
 pub async fn consume<M, F, Fut>(
     brokers: &str,
     group_id: &str,
@@ -584,24 +594,39 @@ where
             }
         };
         let payload = record.payload().unwrap_or_default();
+        let parent = record
+            .headers()
+            .and_then(|headers| headers.iter().find(|h| h.key == trace::HEADER))
+            .and_then(|h| h.value)
+            .and_then(|v| std::str::from_utf8(v).ok());
+        let trace = trace::Trace::incoming(parent);
+        let traceparent = trace.traceparent();
 
-        let outcome = match M::decode(payload) {
-            Err(e) => Err(anyhow::anyhow!("cannot decode record: {e}")),
-            Ok(event) => run_with_retries(&handler, event).await,
-        };
-        if let Err(e) = outcome {
-            tracing::error!(
-                "giving up on record {topic}[{}]@{}: {e:#}; parking it on {dlq_topic}",
-                record.partition(),
-                record.offset()
-            );
-            // Never drop a record silently: keep trying until the dead-letter topic accepts it.
-            // This blocks the partition, which is the safe choice for at-least-once delivery.
-            while let Err(e) = dlq.publish_bytes(&dlq_topic, record.key(), payload).await {
-                tracing::error!("cannot publish to {dlq_topic}: {e:#}; retrying");
-                tokio::time::sleep(Duration::from_secs(2)).await;
+        async {
+            let outcome = match M::decode(payload) {
+                Err(e) => Err(anyhow::anyhow!("cannot decode record: {e}")),
+                Ok(event) => run_with_retries(&handler, event).await,
+            };
+            if let Err(e) = outcome {
+                tracing::error!(
+                    "giving up on record {topic}[{}]@{}: {e:#}; parking it on {dlq_topic}",
+                    record.partition(),
+                    record.offset()
+                );
+                // Never drop a record silently: keep trying until the dead-letter topic accepts it.
+                // This blocks the partition, which is the safe choice for at-least-once delivery.
+                let headers = [(trace::HEADER, traceparent.as_str())];
+                while let Err(e) = dlq
+                    .publish_bytes_with_headers(&dlq_topic, record.key(), payload, &headers)
+                    .await
+                {
+                    tracing::error!("cannot publish to {dlq_topic}: {e:#}; retrying");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
             }
         }
+        .instrument(trace.span())
+        .await;
         // A failed commit only means the record may be redelivered, which at-least-once allows.
         if let Err(e) = consumer.commit_message(&record, CommitMode::Async) {
             tracing::warn!("cannot commit offset on {topic}: {e}");

@@ -96,10 +96,17 @@ pub fn asyncapi(project: &Project) -> Option<Value> {
                     "action": "send",
                     "channel": channel_ref,
                     "title": format!("{} publishes `{}`", service.name, topic.name),
-                    "summary": format!(
-                        "Written to the outbox in the transaction that makes the change, then published to `{}` by the relay of {}.",
-                        topic.name, service.name
-                    ),
+                    "summary": if service.jwks_publish.as_ref().is_some_and(|j| j.topic == topic.name) {
+                        format!(
+                            "The public keys of the tokens {} signs (a JWKS), keyed by the name of the service: published when it starts, then every `JWKS_PUBLISH_EVERY_SECS`.",
+                            service.name
+                        )
+                    } else {
+                        format!(
+                            "Written to the outbox in the transaction that makes the change, then published to `{}` by the relay of {}.",
+                            topic.name, service.name
+                        )
+                    },
                     "messages": message_ref,
                     "bindings": { "kafka": { "bindingVersion": KAFKA_BINDING } },
                 }),
@@ -107,6 +114,23 @@ pub fn asyncapi(project: &Project) -> Option<Value> {
         }
         // Who receives: a consumer per service and flow.
         for service in &project.services {
+            // The keys of the tokens, read by every instance for itself.
+            if service.jwks_topics().contains(topic.name.as_str()) {
+                operations.insert(
+                    operation_id(&service.name, "jwks", &topic.name),
+                    json!({
+                        "action": "receive",
+                        "channel": channel_ref,
+                        "title": format!("{} reads its keys from `{}`", service.name, topic.name),
+                        "summary": format!(
+                            "Every instance of {} reads the topic from its start, without a consumer group, and keeps the last keys of each publisher in memory to check the access tokens.",
+                            service.name
+                        ),
+                        "messages": message_ref,
+                        "bindings": { "kafka": { "bindingVersion": KAFKA_BINDING } },
+                    }),
+                );
+            }
             for consumer in service.consumers.iter().filter(|c| c.topic == topic.name) {
                 let group = crate::service::group_id(service, consumer);
                 let mut summary = format!(

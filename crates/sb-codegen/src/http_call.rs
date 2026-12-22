@@ -131,6 +131,7 @@ pub fn http_call_step(
         error_message,
         circuit,
         max_concurrent,
+        metric: _,
     } = step
     else {
         return Err(CodegenError::Internal("not an httpCall".into()));

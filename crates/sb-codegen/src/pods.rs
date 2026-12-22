@@ -162,12 +162,13 @@ fn grpc_port(service: &Service) -> Option<u16> {
 }
 
 /// The paths of a service the proxy sends to it: its routes, or the stream of a real-time service. A mail service has
-/// nothing for a browser.
+/// nothing for a browser, and an internal route is for the other services, which call the service by its name.
 fn public_paths(service: &Service) -> Vec<String> {
     match service.kind {
         ServiceKind::Standard => service
             .routes
             .iter()
+            .filter(|r| !r.internal)
             .map(|r| r.path.clone())
             .chain(service.challenge.iter().map(|c| c.path.clone()))
             .collect(),
@@ -961,6 +962,39 @@ fn traefik_services(project: &Project) -> String {
     y.out
 }
 
+/// What matches an internal route in a rule of the proxy, under `prefix` (the one of a frontend, or nothing): its method
+/// and its path, a `{param}` being one segment.
+fn internal_matcher(route: &sb_model::Route, prefix: &str) -> String {
+    let path = if route.path.contains('{') {
+        let segments: Vec<String> = route
+            .path
+            .split('/')
+            .skip(1)
+            .map(|segment| {
+                if segment.starts_with('{') {
+                    "[^/]+".to_string()
+                } else {
+                    // What a regular expression would read as something else than itself.
+                    segment
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                                c.to_string()
+                            } else {
+                                format!("\\{c}")
+                            }
+                        })
+                        .collect()
+                }
+            })
+            .collect();
+        format!("PathRegexp(`^{prefix}/{}$`)", segments.join("/"))
+    } else {
+        format!("Path(`{prefix}{}`)", route.path)
+    };
+    format!("({path} && Method(`{}`))", route.method.as_str())
+}
+
 /// The literal start of a route path, up to its first parameter: `/orders/{id}/items` gives `/orders`.
 fn static_prefix(path: &str) -> String {
     let kept: Vec<&str> = path
@@ -985,7 +1019,7 @@ fn covers(short: &str, long: &str) -> bool {
 }
 
 /// What the proxy sends to one service.
-struct Routed {
+struct Routed<'a> {
     service: String,
     /// The service reads [`FRONTEND_HEADER`]: it is served once per frontend, under `/<frontend>`.
     by_frontend: bool,
@@ -993,11 +1027,14 @@ struct Routed {
     groups: BTreeMap<usize, Vec<String>>,
     /// `/.well-known/...` paths: the same for every frontend, so they are served without a prefix.
     well_known: Vec<String>,
+    /// The internal routes one of the prefixes covers (`/orders/sync` under `/orders`): the rules leave them out, so
+    /// that the proxy answers them a 404 itself.
+    hidden: Vec<&'a sb_model::Route>,
 }
 
 /// The path prefixes of each service. A service alone under a first segment gets the whole segment (`/orders`);
 /// services that share one (`/auth/login` here, `/auth/me` there) each keep their own paths.
-fn routed(project: &Project) -> Vec<Routed> {
+fn routed(project: &Project) -> Vec<Routed<'_>> {
     let paths: Vec<(&Service, Vec<String>)> = project
         .services
         .iter()
@@ -1043,7 +1080,20 @@ fn routed(project: &Project) -> Vec<Routed> {
                     .push(prefix.clone());
             }
         }
+        let hidden = service
+            .routes
+            .iter()
+            .filter(|r| r.internal)
+            .filter(|r| {
+                groups
+                    .values()
+                    .flatten()
+                    .any(|prefix| covers(prefix, &r.path))
+                    || well_known.contains(&r.path)
+            })
+            .collect();
         out.push(Routed {
+            hidden,
             service: crate_name(service),
             by_frontend: reads_frontend(project, service),
             groups,
@@ -1214,6 +1264,20 @@ fn traefik_routers(project: &Project) -> String {
                 middlewares.push(format!("api-{}-prefix", f.name));
                 middlewares.push(format!("frontend-{}-identity", f.name));
             }
+            // The internal routes under these prefixes are not for the outside.
+            let hidden = if r.hidden.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " && !{}",
+                    any_of(
+                        r.hidden
+                            .iter()
+                            .map(|route| internal_matcher(route, &prefix))
+                            .collect()
+                    )
+                )
+            };
             for (i, (depth, prefixes)) in r.groups.iter().enumerate() {
                 let matchers = prefixes
                     .iter()
@@ -1241,7 +1305,7 @@ fn traefik_routers(project: &Project) -> String {
                     t,
                     Router {
                         name,
-                        rule: format!("{api} && {}", any_of(matchers)),
+                        rule: format!("{api} && {}{hidden}", any_of(matchers)),
                         // Above the hosts alone, and a deeper prefix above a shorter one (the prefix of a
                         // frontend counts: `/admin/orders` wins over a service that owns `/admin`).
                         priority: Some(90 + 10 * (depth + usize::from(caller.is_some()))),
@@ -1263,7 +1327,23 @@ fn traefik_routers(project: &Project) -> String {
                 t,
                 Router {
                     name: format!("api-{}-well-known", r.service),
-                    rule: format!("{api} && {}", any_of(matchers)),
+                    rule: format!(
+                        "{api} && {}{}",
+                        any_of(matchers),
+                        if r.hidden.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " && !{}",
+                                any_of(
+                                    r.hidden
+                                        .iter()
+                                        .map(|route| internal_matcher(route, ""))
+                                        .collect()
+                                )
+                            )
+                        }
+                    ),
                     priority: Some(200),
                     service: &r.service,
                     middlewares: base(false),

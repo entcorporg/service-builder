@@ -409,6 +409,7 @@ impl Player<'_> {
                     title,
                     footer,
                     page_numbers,
+                    ..
                 } if id == self.doc_id => {
                     let value = |e: &Option<Expr>| {
                         e.as_ref().map(|e| text(&self.eval(e))).unwrap_or_default()

@@ -267,10 +267,396 @@ pub fn variables(project: &Project, initial: Option<&str>, before: &[Step]) -> V
     out
 }
 
+/// The variable a loop binds for its body, as a `let` the scope reads. Its type is the one of the list's elements,
+/// found among the variables known before the loop (a list of schemas, of texts...).
+pub fn loop_item(known: &[Var], item: &str, list: &sb_model::Expr) -> Step {
+    let element = match list {
+        sb_model::Expr::Path { path } => known
+            .iter()
+            .find(|v| v.path == *path)
+            .and_then(|v| v.ty.strip_prefix("liste de "))
+            .map(str::to_string),
+        // `split` and the like give texts.
+        _ => Some("string".to_string()),
+    };
+    let ty = match element.as_deref() {
+        Some(n @ ("string" | "bool" | "int32" | "int64" | "float" | "double" | "uuid")) => {
+            serde_json::from_value(serde_json::json!({ "kind": n }))
+        }
+        Some(n) => serde_json::from_value(serde_json::json!({ "kind": "message", "name": n })),
+        None => serde_json::from_value(serde_json::json!({ "kind": "string" })),
+    }
+    .unwrap_or(sb_model::FieldType::String);
+    Step::Let {
+        id: String::new(),
+        name: item.to_string(),
+        value_type: ty,
+        optional: false,
+        repeated: false,
+        mutable: false,
+        value: sb_model::Expr::Raw {
+            code: String::new(),
+        },
+        metric: None,
+    }
+}
+
+/// `steps` with every `include` replaced by the steps of its fragment (of `service`, or shared), as they bind: what a
+/// fragment binds at its top is visible after its include. An include that plays nothing is left out.
+pub fn played(project: &Project, service: Option<&sb_model::Service>, steps: &[Step]) -> Vec<Step> {
+    fn go(
+        project: &Project,
+        service: Option<&sb_model::Service>,
+        steps: &[Step],
+        depth: usize,
+        out: &mut Vec<Step>,
+    ) {
+        for step in steps {
+            match step {
+                Step::Include { fragment, .. } => {
+                    if depth < MAX_FRAGMENT_DEPTH
+                        && let Some(f) = project.fragment(service, fragment)
+                    {
+                        go(project, service, &f.steps, depth + 1, out);
+                    }
+                }
+                other => out.push(other.clone()),
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(steps.len());
+    go(project, service, steps, 0, &mut out);
+    out
+}
+
+/// Fragments that include each other deeper than this are not followed (the validator refuses them anyway).
+const MAX_FRAGMENT_DEPTH: usize = 8;
+
+/// What a fragment can read from the handlers that play it. A fragment is played in place by its `include` steps, so its
+/// steps read the variables of each handler at that point: `input` and its fields, and what ran before the include.
+/// `service` is the one the fragment belongs to, `None` for a shared fragment of the project, played by any service.
+///
+/// * Included somewhere: what **every** place that includes it gives, with the same type. `input.token` is offered when
+///   each route that plays the fragment has a text `token` in its request, whatever the schema of that request; `input`
+///   itself only when they all share one schema.
+/// * Included nowhere yet (it is being written): the `input` fields of the routes (of the service, or of every service
+///   for a shared fragment), any of them: the route that will include it has to have the ones the fragment reads, which
+///   the validator checks there.
+pub fn fragment_ambient(
+    project: &Project,
+    service: Option<&sb_model::Service>,
+    fragment: &str,
+) -> Vec<Var> {
+    let mut sites: Vec<Vec<Var>> = vec![];
+    let services: Vec<&sb_model::Service> = match service {
+        Some(s) => vec![s],
+        // A service with a fragment of that name plays its own.
+        None => project
+            .services
+            .iter()
+            .filter(|s| !s.fragments.iter().any(|f| f.name == fragment))
+            .collect(),
+    };
+    for svc in &services {
+        let handlers = svc
+            .rpcs
+            .iter()
+            .map(|r| (Some(r.request.clone()), &r.steps))
+            .chain(
+                svc.routes
+                    .iter()
+                    .map(|r| (Some(r.request.clone()), &r.steps)),
+            )
+            .chain(
+                svc.consumers
+                    .iter()
+                    .map(|c| (project.topic(&c.topic).map(|t| t.message.clone()), &c.steps)),
+            )
+            .chain(svc.jobs.iter().map(|j| (None, &j.steps)));
+        for (initial, steps) in handlers {
+            include_sites(
+                project,
+                svc,
+                fragment,
+                initial.as_deref(),
+                steps,
+                &mut vec![],
+                0,
+                &mut sites,
+            );
+        }
+    }
+    let Some((first, others)) = sites.split_first() else {
+        // Not played yet: what a route could give it.
+        let mut seen = std::collections::BTreeSet::new();
+        return services
+            .iter()
+            .flat_map(|s| &s.routes)
+            .flat_map(|r| variables(project, Some(&r.request), &[]))
+            .filter(|v| v.path != "input" && seen.insert(v.path.clone()))
+            .collect();
+    };
+    first
+        .iter()
+        .filter(|v| others.iter().all(|site| site.contains(v)))
+        .cloned()
+        .collect()
+}
+
+/// Walks `steps` as they run and, at each `include` of `fragment`, records what can be read there. The steps of the
+/// fragments met on the way are played too: what they bind stays visible after their include.
+#[allow(clippy::too_many_arguments)]
+fn include_sites(
+    project: &Project,
+    service: &sb_model::Service,
+    fragment: &str,
+    initial: Option<&str>,
+    steps: &[Step],
+    before: &mut Vec<Step>,
+    depth: usize,
+    sites: &mut Vec<Vec<Var>>,
+) {
+    for step in steps {
+        match step {
+            Step::Include { fragment: name, .. } => {
+                if name == fragment {
+                    sites.push(variables(project, initial, before));
+                } else if depth < MAX_FRAGMENT_DEPTH
+                    && let Some(played) = project.fragment(Some(service), name)
+                {
+                    include_sites(
+                        project,
+                        service,
+                        fragment,
+                        initial,
+                        &played.steps,
+                        before,
+                        depth + 1,
+                        sites,
+                    );
+                }
+            }
+            // A block has its own scope: what it binds is gone after it.
+            Step::Branch {
+                then, otherwise, ..
+            } => {
+                for side in [then, otherwise] {
+                    let mut inner = before.clone();
+                    include_sites(
+                        project, service, fragment, initial, side, &mut inner, depth, sites,
+                    );
+                }
+            }
+            Step::ForEach {
+                item,
+                list,
+                steps: body,
+                ..
+            } => {
+                let mut inner = before.clone();
+                let known = variables(project, initial, &inner);
+                inner.push(loop_item(&known, item, list));
+                include_sites(
+                    project, service, fragment, initial, body, &mut inner, depth, sites,
+                );
+            }
+            other => before.push(other.clone()),
+        }
+    }
+}
+
+/// The variables of a step of a fragment: what the handlers give it (`ambient`, see [`fragment_ambient`]), then what the
+/// steps of the fragment before it bound, which hide a variable of the same name.
+pub fn fragment_variables(project: &Project, ambient: &[Var], before: &[Step]) -> Vec<Var> {
+    let own = variables(project, None, before);
+    let root = |path: &str| path.split('.').next().unwrap_or_default().to_string();
+    let rebound: std::collections::BTreeSet<String> = own.iter().map(|v| root(&v.path)).collect();
+    ambient
+        .iter()
+        .filter(|v| !rebound.contains(&root(&v.path)))
+        .cloned()
+        .chain(own)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sb_model::sample;
+
+    #[test]
+    fn a_fragment_reads_what_every_handler_that_plays_it_gives() {
+        let mut p = sample::showcase();
+        let svc = &mut p.services[0];
+        svc.fragments.push(sb_model::Fragment {
+            name: "token_guard".into(),
+            steps: vec![],
+        });
+        let paths = |p: &Project| -> Vec<String> {
+            fragment_ambient(p, Some(&p.services[0]), "token_guard")
+                .into_iter()
+                .map(|v| v.path)
+                .collect()
+        };
+        // Written before any route plays it: the fields a route could give, `input.token` among them.
+        let free = paths(&p);
+        assert!(free.contains(&"input.token".to_string()), "{free:?}");
+        assert!(!free.contains(&"input".to_string()));
+        // Played by `whoami` (WhoamiRequest) and `session` (SessionRequest): two schemas, one text `token` in each.
+        let include = |id: &str| Step::Include {
+            id: id.into(),
+            fragment: "token_guard".into(),
+        };
+        for (name, id) in [("whoami", "i1"), ("session", "i2")] {
+            let route = p.services[0]
+                .routes
+                .iter_mut()
+                .find(|r| r.name == name)
+                .unwrap();
+            route.steps.insert(0, include(id));
+        }
+        assert_eq!(paths(&p), vec!["input.token".to_string()]);
+        // One route alone: its whole request, by its schema.
+        p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "session")
+            .unwrap()
+            .steps
+            .remove(0);
+        let one = fragment_ambient(&p, Some(&p.services[0]), "token_guard");
+        assert!(
+            one.contains(&Var {
+                path: "input".into(),
+                ty: "WhoamiRequest".into()
+            }),
+            "{one:?}"
+        );
+        // What ran before the include is given too, and a route without the field takes it away from all.
+        let route = p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "whoami")
+            .unwrap();
+        route.steps.remove(0);
+        let end = route.steps.len() - 1;
+        route.steps.insert(end, include("i3"));
+        assert!(paths(&p).contains(&"claims.sub".to_string()));
+        let other = p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "place_order")
+            .unwrap();
+        other.steps.insert(0, include("i4"));
+        let both = paths(&p);
+        assert!(
+            !both.contains(&"input.token".to_string()) && !both.contains(&"claims.sub".to_string()),
+            "{both:?}"
+        );
+    }
+
+    #[test]
+    fn a_shared_fragment_reads_what_the_routes_of_every_service_that_plays_it_give() {
+        let mut p = sample::showcase();
+        p.fragments.push(sb_model::Fragment {
+            name: "auth".into(),
+            steps: vec![],
+        });
+        let paths = |p: &Project| -> Vec<String> {
+            fragment_ambient(p, None, "auth")
+                .into_iter()
+                .map(|v| v.path)
+                .collect()
+        };
+        // Played nowhere: the fields of the routes of every service.
+        assert!(paths(&p).contains(&"input.token".to_string()));
+        // Played by a route of the first service, through a fragment of that service.
+        p.services[0].fragments.push(sb_model::Fragment {
+            name: "guard".into(),
+            steps: vec![Step::Include {
+                id: "a".into(),
+                fragment: "auth".into(),
+            }],
+        });
+        let route = p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "whoami")
+            .unwrap();
+        route.steps.insert(
+            0,
+            Step::Include {
+                id: "g".into(),
+                fragment: "guard".into(),
+            },
+        );
+        let given = paths(&p);
+        assert!(given.contains(&"input.token".to_string()), "{given:?}");
+        assert!(given.contains(&"input".to_string()), "{given:?}");
+    }
+
+    #[test]
+    fn what_a_fragment_binds_is_read_after_its_include() {
+        let mut p = sample::showcase();
+        let route = p.services[0]
+            .routes
+            .iter()
+            .find(|r| r.name == "whoami")
+            .unwrap()
+            .clone();
+        let check = route
+            .steps
+            .iter()
+            .find(|s| matches!(s, Step::VerifyJwt { .. }))
+            .unwrap()
+            .clone();
+        p.fragments.push(sb_model::Fragment {
+            name: "auth".into(),
+            steps: vec![check],
+        });
+        let before = [Step::Include {
+            id: "i".into(),
+            fragment: "auth".into(),
+        }];
+        let direct = variables(&p, Some(&route.request), &before);
+        assert!(!direct.iter().any(|v| v.path == "claims.sub"));
+        let steps = played(&p, Some(&p.services[0]), &before);
+        let vars = variables(&p, Some(&route.request), &steps);
+        assert!(vars.iter().any(|v| v.path == "claims.sub"), "{vars:?}");
+    }
+
+    #[test]
+    fn what_a_fragment_binds_comes_after_what_it_is_given_and_hides_the_same_name() {
+        let p = sample::showcase();
+        let ambient = vec![
+            Var {
+                path: "input.token".into(),
+                ty: "string".into(),
+            },
+            Var {
+                path: "claims".into(),
+                ty: "Other".into(),
+            },
+            Var {
+                path: "claims.old".into(),
+                ty: "string".into(),
+            },
+        ];
+        let verify: Step = serde_json::from_value(serde_json::json!({
+            "type": "verifyJwt", "id": "v", "token": { "kind": "path", "path": "input.token" }, "bearer": true,
+            "source": { "kind": "keys", "keyEnvs": ["JWT_SIGNING_KEY"] }, "issuer": "orders",
+            "schema": "AccessClaims", "bind": "claims"
+        }))
+        .unwrap();
+        let vars = fragment_variables(&p, &ambient, &[verify]);
+        let paths: Vec<&str> = vars.iter().map(|v| v.path.as_str()).collect();
+        assert_eq!(paths[0], "input.token");
+        assert!(
+            paths.contains(&"claims.sub") && !paths.contains(&"claims.old"),
+            "{paths:?}"
+        );
+        assert_eq!(vars.iter().filter(|v| v.path == "claims").count(), 1);
+    }
 
     #[test]
     fn input_and_its_fields_are_offered_then_what_a_step_bound() {

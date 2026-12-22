@@ -47,6 +47,9 @@ CREATE TABLE IF NOT EXISTS outbox (
     dead_at         TIMESTAMPTZ
 );
 
+-- The trace of the request that queued the event: it goes out as the `traceparent` header of the record.
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS traceparent TEXT;
+
 CREATE INDEX IF NOT EXISTS outbox_pending_idx ON outbox (id) WHERE dead_at IS NULL;
 
 CREATE OR REPLACE FUNCTION outbox_notify() RETURNS trigger AS $$
@@ -64,7 +67,7 @@ CREATE TRIGGER outbox_notify AFTER INSERT ON outbox
 /// Rows to publish now, oldest first. A row waits while an older row with the same key is itself
 /// waiting for its retry, so a retry never lets a newer event overtake it.
 const SELECT_DUE: &str = r#"
-SELECT o.id, o.topic, o.message_key, o.payload, o.attempts
+SELECT o.id, o.topic, o.message_key, o.payload, o.attempts, o.traceparent
 FROM outbox o
 WHERE o.dead_at IS NULL
   AND o.next_attempt_at <= now()
@@ -140,17 +143,19 @@ pub async fn migrate(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
-/// Queues `message` for `topic`. It is published after `tx` commits, and never if `tx` rolls back.
+/// Queues `message` for `topic`. It is published after `tx` commits, and never if `tx` rolls back. The event keeps the
+/// trace of the request that queues it (see [`crate::trace`]).
 pub async fn enqueue<M: prost::Message>(
     tx: &mut Transaction<'_, Postgres>,
     topic: &str,
     key: Option<&str>,
     message: &M,
 ) -> Result<()> {
-    sqlx::query("INSERT INTO outbox (topic, message_key, payload) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO outbox (topic, message_key, payload, traceparent) VALUES ($1, $2, $3, $4)")
         .bind(topic)
         .bind(key)
         .bind(message.encode_to_vec())
+        .bind(crate::trace::traceparent())
         .execute(&mut **tx)
         .await
         .with_context(|| format!("cannot queue an event for {topic}"))?;
@@ -260,6 +265,11 @@ impl Relay {
             let key: Option<String> = row.get("message_key");
             let payload: Vec<u8> = row.get("payload");
             let attempts: i32 = row.get("attempts");
+            let traceparent: Option<String> = row.get("traceparent");
+            let trace: Vec<(&str, &str)> = traceparent
+                .iter()
+                .map(|t| (crate::trace::HEADER, t.as_str()))
+                .collect();
             if let Some(k) = &key
                 && blocked.contains(&(topic.clone(), k.clone()))
             {
@@ -268,7 +278,7 @@ impl Relay {
 
             let published = self
                 .producer
-                .publish_bytes(&topic, key.as_deref().map(str::as_bytes), &payload)
+                .publish_bytes_with_headers(&topic, key.as_deref().map(str::as_bytes), &payload, &trace)
                 .await;
             let Err(error) = published else {
                 sqlx::query("DELETE FROM outbox WHERE id = $1")
@@ -281,7 +291,7 @@ impl Relay {
             let attempts = attempts as u32 + 1;
             let error = format!("{error:#}");
             let parked = attempts >= self.settings.max_attempts
-                && self.park(&topic, key.as_deref(), &payload, attempts, &error).await;
+                && self.park(&topic, key.as_deref(), &payload, attempts, &error, &trace).await;
             if parked {
                 tracing::error!(
                     "outbox: {topic} event #{id} failed {attempts} times ({error}); parked on {topic}.dlq"
@@ -329,19 +339,22 @@ impl Relay {
         payload: &[u8],
         attempts: u32,
         error: &str,
+        trace: &[(&str, &str)],
     ) -> bool {
         let attempts = attempts.to_string();
+        let mut headers = vec![
+            ("x-origin", "outbox"),
+            ("x-attempts", attempts.as_str()),
+            ("x-error", error),
+        ];
+        headers.extend_from_slice(trace);
         let result = self
             .producer
             .publish_bytes_with_headers(
                 &format!("{topic}.dlq"),
                 key.map(str::as_bytes),
                 payload,
-                &[
-                    ("x-origin", "outbox"),
-                    ("x-attempts", &attempts),
-                    ("x-error", error),
-                ],
+                &headers,
             )
             .await;
         if let Err(e) = &result {

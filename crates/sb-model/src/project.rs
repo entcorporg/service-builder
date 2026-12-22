@@ -42,6 +42,45 @@ pub struct Project {
     /// Whether the services answer with their own OpenAPI document, and where.
     #[serde(default, skip_serializing_if = "OpenApiConfig::is_default")]
     pub openapi: OpenApiConfig,
+    /// Sequences of steps shared by every service (check the token, require a role...): an `include` step of any
+    /// service plays them, like a fragment of its own. Each service gets its own copy of the steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fragments: Vec<Fragment>,
+    /// Where the measures of the steps that have a `metric` go.
+    #[serde(default, skip_serializing_if = "MetricsConfig::is_default")]
+    pub metrics: MetricsConfig,
+}
+
+/// Where the services send what their measured steps tell (a step is measured when it has a `metric` name): each run
+/// counts in `sb_step_runs_total{service, step, outcome}` (`ok`: the flow went on; `stopped`: the step ended it, by an
+/// error, a refusal or a response) and its duration in `sb_step_duration_seconds{service, step}`. Several exporters can
+/// be on at once; with none, nothing is measured. The addresses are those of the deployment, read from the environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricsConfig {
+    #[serde(default)]
+    pub exporters: Vec<MetricsExporter>,
+}
+
+impl MetricsConfig {
+    pub fn is_default(&self) -> bool {
+        self.exporters.is_empty()
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum MetricsExporter {
+    /// The service answers `GET /metrics` in the Prometheus text format, on a port of its own (`METRICS_PORT`).
+    Prometheus,
+    /// The service pushes its metrics in OTLP/HTTP (JSON) to `OTEL_EXPORTER_OTLP_ENDPOINT`, every
+    /// `OTEL_METRIC_EXPORT_INTERVAL` milliseconds: an OpenTelemetry collector, or any backend that speaks OTLP.
+    Otlp,
+    /// The service pushes one line per run to Loki (`LOKI_URL`), labelled by service and step: durations and
+    /// outcomes are then queried with LogQL.
+    Loki,
 }
 
 /// A challenge in the manner of [ALTCHA](https://altcha.org): a proof of work, with no third-party service and no tracking. The
@@ -587,7 +626,30 @@ pub struct Service {
     /// Named sequences of steps, written once and played by an `include` step in any handler of the service.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fragments: Vec<Fragment>,
+    /// Publish the public keys of the tokens this service signs on a topic, for the services that check them to keep in
+    /// memory (see [`JwksPublish`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_publish: Option<JwksPublish>,
 }
+
+/// The public keys of a service that signs tokens, published as a JWKS on a topic: when the service starts, then every
+/// `JWKS_PUBLISH_EVERY_SECS` (300 by default), so that a topic that forgets its old records still holds them. The record is
+/// the topic's event, keyed by the name of the service: a `keys` list whose items have the texts `kty`, `crv`, `alg`, `kid`
+/// and `x` (the shape of the API schema `Jwks`). A service whose `verifyJwt` has the source `topic` reads the topic from
+/// its start, on its own (no consumer group: every instance reads everything), and keeps the last keys of each publisher:
+/// it checks a token without calling anyone, and a rotation reaches it as soon as the publisher restarts with its new
+/// seeds. Nothing private is ever published.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JwksPublish {
+    /// The topic the keys go to. This service must be one of its producers.
+    pub topic: String,
+    /// The seeds whose public keys are published, the first being the one that signs (like the step `jwks`).
+    pub key_envs: Vec<String>,
+}
+
+/// The fields of an item of the `keys` list of a JWKS: the event of a topic that carries one has them, as texts.
+pub const JWK_FIELDS: [&str; 5] = ["kty", "crv", "alg", "kid", "x"];
 
 /// A type of a gateway's graph, read from a REST API of another service. `GET <path>` answers the rows (a JSON array, or an
 /// object whose `items` is one); `GET <path>/<key>` answers one. The cookie `access_token` of the caller is sent along, so the
@@ -774,11 +836,13 @@ pub struct GraphqlRelation {
     pub fixed_params: std::collections::BTreeMap<String, String>,
 }
 
-/// A named sequence of steps shared by the handlers of a service (verify the token, require a tenant, build the event
-/// envelope...). An `include` step stands for exactly these steps, in place: what they bind is visible after it.
+/// A named sequence of steps shared by the handlers of a service, or of every service when it is a fragment of the
+/// project (verify the token, require a tenant, build the event envelope...). An `include` step stands for exactly
+/// these steps, in place: what they bind is visible after it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Fragment {
-    /// Lower case letters, digits and `_`, starting with a letter; unique in the service.
+    /// Lower case letters, digits and `_`, starting with a letter; unique among the fragments of the service and
+    /// those of the project.
     pub name: String,
     #[serde(default)]
     pub steps: Vec<Step>,
@@ -1347,6 +1411,12 @@ pub struct Route {
     /// fills the `rejected` list of the response (`{ line, column, message }`) with the others.
     #[serde(default, skip_serializing_if = "is_default_csv_mode")]
     pub csv_mode: CsvMode,
+    /// The route is for the other services of the stack, never for the outside (a JWKS, a lookup another service makes):
+    /// the proxy does not send it anything, it is left out of the OpenAPI document and of the GraphQL mutations, and the
+    /// service itself answers `404` to a request that came through a proxy (one that carries `Forwarded`,
+    /// `X-Forwarded-For` or `X-Forwarded-Host`, which a proxy adds and a caller from outside cannot take off).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub internal: bool,
     #[serde(default)]
     pub steps: Vec<Step>,
 }
@@ -1472,6 +1542,9 @@ pub enum Step {
         id: String,
         level: LogLevel,
         message: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Bind a scalar variable.
     #[serde(rename_all = "camelCase")]
@@ -1490,6 +1563,9 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         mutable: bool,
         value: Expr,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Give a new value to a variable declared with `mutable` on its `let` step, wherever the step sits
     /// below it (a branch, a loop).
@@ -1498,6 +1574,9 @@ pub enum Step {
         id: String,
         name: String,
         value: Expr,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Add an element at the end of a list declared by a `let` step with `repeated` and `mutable`, wherever the step sits
     /// below it: in a `forEach`, this builds a list out of another one.
@@ -1508,6 +1587,9 @@ pub enum Step {
         list: String,
         /// The element: a value of the type of the list (an `object` for a list of a schema).
         value: Expr,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Publish an event on a topic.
     #[serde(rename_all = "camelCase")]
@@ -1516,6 +1598,9 @@ pub enum Step {
         topic: String,
         #[serde(default)]
         payload: Vec<Assignment>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Pushes an event to the browsers through a real-time service: a JSON message on its channel, handed to the open
     /// streams it is for. Sent once the flow has committed (never for a run that fails), best effort: the database is
@@ -1546,6 +1631,9 @@ pub enum Step {
         /// Up to 4 entries: the field is the key, the value a text of 64 characters at most.
         #[serde(default)]
         data: Vec<Assignment>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Tells a real-time service that the rights of an account changed (its `grants.updated` control message). With
     /// `permissions` (a list of `module.view|manage`), the open streams of that account in that company adopt them and
@@ -1563,6 +1651,9 @@ pub enum Step {
         /// A list of `module.view|manage` (`Vec<String>`); absent: the streams close.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permissions: Option<Expr>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Leaves the trace of a session where a real-time service reads it: `<sessionKeyPrefix>:<sessionId>` =
     /// `{accountId, tenantId, exp}`, with a lifetime of `ttlSeconds` (the one of the access token it goes with). A stream
@@ -1580,6 +1671,9 @@ pub enum Step {
         tenant_id: Option<Expr>,
         /// Lifetime of the trace, in seconds (an integer, the one of the access token).
         ttl_seconds: Expr,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Deletes the trace of a session (logout, refresh token revoked): its streams close at once instead of at their next
     /// deadline. Written once the flow has committed, best effort.
@@ -1589,6 +1683,9 @@ pub enum Step {
         /// The real-time service that reads the trace.
         service: String,
         session_id: Expr,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Call an RPC of another service.
     #[serde(rename_all = "camelCase")]
@@ -1608,6 +1705,9 @@ pub enum Step {
         /// queued behind a slow service.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_concurrent: Option<u32>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     Branch {
@@ -1617,6 +1717,9 @@ pub enum Step {
         then: Vec<Step>,
         #[serde(default)]
         otherwise: Vec<Step>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Return the RPC or route response. An HTTP route can also pick its success `status` and set `cookies`.
     #[serde(rename_all = "camelCase")]
@@ -1633,6 +1736,9 @@ pub enum Step {
         /// Routes: free response headers (`Cache-Control`, `Location`, `X-Total-Count`...), their value read from the flow.
         #[serde(default)]
         headers: Vec<ResponseHeader>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Counts this attempt under `key` and, past `max` attempts in the last `window_secs`, ends the route
     /// with a 429 and a `Retry-After`. A sliding window per key, kept in the memory of the process, or, with
@@ -1647,6 +1753,9 @@ pub enum Step {
         /// cannot be reached the step counts in memory, as it would without this option: it never refuses a request for that.
         #[serde(default)]
         shared: bool,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Checks the solution of a proof-of-work challenge (see [`ChallengeConfig`]) before the rest of the route runs: the form
     /// the visitor filled in is read for what it is only once a browser has spent a moment computing. `payload` is what the
@@ -1654,7 +1763,13 @@ pub enum Step {
     /// ends the route with a 400. A solution is accepted once, for all the replicas, in the transaction of the handler.
     /// Routes only, in a service that serves a challenge.
     #[serde(rename_all = "camelCase")]
-    VerifyChallenge { id: String, payload: Expr },
+    VerifyChallenge {
+        id: String,
+        payload: Expr,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
+    },
     /// Asks whether a **feature flag** is on for a subject (an account, a company): the way to ship code dark, turn it on for a few
     /// and then for all, and turn it off again, **without deploying**. The flag lives in the table `feature_flags` of the service's
     /// database, which an operator changes with one statement (`UPDATE feature_flags SET rollout_percent = 25 WHERE key = 'x'`); the
@@ -1684,6 +1799,9 @@ pub enum Step {
         bind: String,
         #[serde(default)]
         variant_bind: Option<String>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Writes what happened to the audit journal: who (`actor`) did what (`action`, `invoice.issued`) to what (`targetType` and
     /// `target`), for which company (`tenant`), with the values `before` and `after` the change. A row of the table
@@ -1711,6 +1829,9 @@ pub enum Step {
         /// The values after the change, one `name = value` each.
         #[serde(default)]
         after: Vec<Assignment>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Reads the journal of a company, **newest first**, a page at a time. `tenant` is required: a company reads its own entries and
     /// no one else's. Filtered by `targetType`, `target` and `action` when given. `bind` receives the entries, a list of the API
@@ -1736,6 +1857,9 @@ pub enum Step {
         bind: String,
         #[serde(default)]
         next_cursor_bind: Option<String>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// The next number of a sequence **without gaps**, for what the law asks to be numbered one after the other (invoices, credit
     /// notes): 1, 2, 3... In the table `number_sequences` of the service's database, in the transaction of the handler: the row of
@@ -1755,6 +1879,9 @@ pub enum Step {
         #[serde(default = "default_sequence_start")]
         start: i64,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Records a use of a meter for a tenant: `amount` units of `key` (API calls, seats, megabytes) in the table
     /// `usage_events` of the service's database, in the transaction of the handler, so that the use and what it pays for commit
@@ -1771,6 +1898,9 @@ pub enum Step {
         amount: Expr,
         #[serde(default)]
         idempotency_key: Option<Expr>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Refuses the request, with a 429 and a `Retry-After` (the seconds until the period ends), when the tenant's use of the
     /// meter over the period, plus `wanted`, would pass `limit`. The limit comes from the plan: a literal, or a value the flow
@@ -1792,6 +1922,9 @@ pub enum Step {
         /// Receives what is left after this request (an `int64`): for a header, or a message.
         #[serde(default)]
         bind: Option<String>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// A query on a table of the service's database, in the transaction of the handler. A
     /// `Select` binds `bind`, typed after the ticked columns: that is what the next steps read.
@@ -1889,6 +2022,9 @@ pub enum Step {
         /// measure's type) instead of a list of rows.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         dictionary: bool,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Hashes a password with argon2id, off the async runtime (it is slow on purpose). The PHC string
     /// (`$argon2id$...`) is what gets stored.
@@ -1900,6 +2036,21 @@ pub enum Step {
         /// Judge the password as it goes by, without refusing it: tells the visitor it is weak (`passwordStrength` refuses).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         weakness: Option<Weakness>,
+        /// At most this many of these running at the same time in an instance: the work costs memory (argon2 takes 19 MiB
+        /// per hash) or processor, and a burst of requests would otherwise take all of it at once. The next ones **wait their
+        /// turn** (the work is local and always ends, so a queue is worth it, unlike the bulkhead of a call to a service that may
+        /// be down); one that has waited `LIMIT_WAIT_MS` (10 seconds by default) is a `503` with a `Retry-After`. Left out, the
+        /// step is not limited.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent: Option<u32>,
+        /// The steps of the service that name the same group share its places (they must ask for the same `maxConcurrent`):
+        /// `hashPassword` and `verifyPassword` in the group `argon2` with 4 places never run more than 4 hashes between them.
+        /// Left out, the step has places of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        concurrency_group: Option<String>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Checks a password against a stored hash into a `bool`. `stored` may be absent (an unknown
     /// account): the check then runs against a dummy hash, so that it takes as long as a real
@@ -1918,6 +2069,16 @@ pub enum Step {
         /// otherwise). Left out, the step binds `false` and the flow goes on.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on_fail: Option<OnFail>,
+        /// At most this many of these running at the same time in an instance, the next ones waiting their turn (see
+        /// `hashPassword`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent: Option<u32>,
+        /// The steps of the service that name the same group share its places (see `hashPassword`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        concurrency_group: Option<String>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Issues an API key to a client that is a machine, not a person: `sbk_<id>_<secret>`, a readable prefix and an id (what the
     /// client and the lists name), then 256 random bits. Only the SHA-256 of the secret is stored (it is random enough for a fast
@@ -1939,6 +2100,9 @@ pub enum Step {
         bind: String,
         #[serde(default)]
         key_id_bind: Option<String>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Authenticates a client by its API key (`key`: the text it sent, in a header: the field of the request reads it; a
     /// `Bearer ` in front is taken off). A key that is missing, malformed, unknown, wrong, revoked or expired is a 401, the same
@@ -1955,6 +2119,9 @@ pub enum Step {
         bind: String,
         #[serde(default)]
         key_id_bind: Option<String>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Revokes a key: from then on it is a 401. A key is revoked once (a 404 for one that is unknown or already revoked). With
     /// `owner`, only a key of that owner can be: a company revokes its own keys and no one else's. Routes only.
@@ -1964,6 +2131,9 @@ pub enum Step {
         key_id: Expr,
         #[serde(default)]
         owner: Option<Expr>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Refresh tokens that work once, in families. Without `token` it **starts a family**: a first refresh token for
     /// `subject` (at a login), valid `ttlSecs` seconds. With `token` (the one the client presents) it **rotates**: the token is
@@ -1991,6 +2161,9 @@ pub enum Step {
         /// A spent token was presented again (rotation only): publish an audit event, then answer.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on_replay: Option<OnFail>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Ends a refresh token family (a logout): the family of the presented token is revoked, so no token of it works any more.
     /// Idempotent: a token that is unknown, expired or of a family already revoked changes nothing and is not an error (a
@@ -2004,6 +2177,9 @@ pub enum Step {
         /// Only a family of this subject (a text: an account id) is revoked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subject: Option<Expr>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Reads an object of the **cache** (DragonflyDB, Valkey or Redis: `DRAGONFLY_URL`), kept by `cacheSet` under `key`.
     /// `bind` receives the object (a `schema`, an API schema) and `foundBind` whether it was there: on a miss `bind` is the
@@ -2021,6 +2197,9 @@ pub enum Step {
         bind: String,
         /// Receives whether the object was in the cache (a `bool`).
         found_bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Keeps an object (a value of an API schema) in the cache under `key`, for `ttlMs` milliseconds: more than 0, less than a
     /// month ([`CACHE_TTL_MAX_MS`]); a cache entry always expires. What was under the key is replaced. Written **once the flow has
@@ -2035,6 +2214,9 @@ pub enum Step {
         value: Expr,
         /// Milliseconds the object is kept, `1` to `CACHE_TTL_MAX_MS - 1`.
         ttl_ms: u64,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Changes some fields of an object of the cache, the others and its expiry are kept: after a `PATCH` that changed the
     /// name, only the name. Nothing is written when the cache does not hold the key (it expired, or was purged): the next
@@ -2048,11 +2230,20 @@ pub enum Step {
         /// The fields to change and their new values.
         #[serde(default)]
         fields: Vec<Assignment>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Purges an object of the cache (invalidation): the next `cacheGet` of the key is a miss, and the flow reads the
     /// database again. Written once the flow has committed, best effort, like `cacheSet`.
     #[serde(rename_all = "camelCase")]
-    CacheDelete { id: String, key: Expr },
+    CacheDelete {
+        id: String,
+        key: Expr,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
+    },
     /// Judges a password before it is hashed: how easy it is to guess (zxcvbn: dictionaries, keyboard patterns, dates, repeats,
     /// l33t, and the `inputs` of this account: the e-mail, the name) and, with `refuseBreached`, whether it is in a known data
     /// breach (the first five characters of its SHA-1 are sent to the Pwned Passwords range API, never the password). Under
@@ -2081,16 +2272,35 @@ pub enum Step {
         code: Option<String>,
         #[serde(default)]
         bind: Option<String>,
+        /// At most this many of these running at the same time in an instance, the next ones waiting their turn (see
+        /// `hashPassword`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent: Option<u32>,
+        /// The steps of the service that name the same group share its places (see `hashPassword`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        concurrency_group: Option<String>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// 256 random bits as 64 hexadecimal characters: a session, e-mail or reset token.
     #[serde(rename_all = "camelCase")]
-    RandomToken { id: String, bind: String },
+    RandomToken {
+        id: String,
+        bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
+    },
     /// SHA-256 of a text as 64 hexadecimal characters. A token is already random: only its hash is stored.
     #[serde(rename_all = "camelCase")]
     Sha256 {
         id: String,
         input: Expr,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Signs an access token with Ed25519 (EdDSA). The claims are the author's (`sub`, `tid`, `roles`...) plus `iss`, `iat`
     /// and `exp` (now + `ttl_secs`), which cannot be overridden. The seed is 32 bytes as 64 hexadecimal characters in the
@@ -2103,6 +2313,9 @@ pub enum Step {
         ttl_secs: u32,
         claims: Vec<Assignment>,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Checks a token: the algorithm is EdDSA only, the issuer, `exp` (5 seconds of tolerance) and `sub` are required,
     /// and the key is picked by the `kid` of the token. Anything wrong is the same 401. `bind` receives the claims as
@@ -2125,6 +2338,9 @@ pub enum Step {
         /// expiry and its `sub` are still checked: anything else stays the 401.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         other_issuer: Option<OtherIssuer>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Publishes the public keys of these seeds as a JWKS (RFC 7517), into a variable of the API schema `Jwks`
     /// (`keys`: a list of `Jwk`: `kty`, `crv`, `alg`, `kid`, `x`). The first seed signs: a rotation puts the new one
@@ -2134,6 +2350,9 @@ pub enum Step {
         id: String,
         key_envs: Vec<String>,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// AES-256-GCM of a text, for what is stored at rest (a TOTP secret, an API token). The key is 32 bytes as 64
     /// hexadecimal characters in the environment variable `key_env`. The result is `hex(nonce || ciphertext)` with
@@ -2144,6 +2363,9 @@ pub enum Step {
         key_env: String,
         input: Expr,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// The text an `Encrypt` step sealed. A wrong key, a truncated or an altered value is an internal error (500):
     /// what is stored was not written by this service, or has been tampered with.
@@ -2153,6 +2375,9 @@ pub enum Step {
         key_env: String,
         input: Expr,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Starts the enrolment of an authenticator app (TOTP, RFC 6238: SHA-1, 6 digits, 30 seconds): a random secret,
     /// sealed with AES-256-GCM under `key_env` for storage (it must be readable again to check a code, so it is
@@ -2168,6 +2393,9 @@ pub enum Step {
         /// The account label in the app, usually the e-mail address.
         account: Expr,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Checks a TOTP code against the sealed secret. The code of the previous, current or next 30 seconds is
     /// accepted (clock drift), every one is compared in constant time, and a code is **accepted once**: it must be for
@@ -2186,6 +2414,9 @@ pub enum Step {
         /// When the code is refused: publish an audit event (committed), then answer `fail` or the usual 401.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on_fail: Option<OnFail>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Issues `count` recovery codes (`XXXXX-XXXXX`, 40 random bits each) for `account`, replacing the ones it had. Only
     /// their hashes are stored; `bind` receives the codes, a list of texts, to show once.
@@ -2195,6 +2426,9 @@ pub enum Step {
         account: Expr,
         count: u32,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Spends a recovery code of `account`, entered with or without the dash, in any case: it works once. Anything
     /// else is a `401 invalid code`. Routes only.
@@ -2206,6 +2440,9 @@ pub enum Step {
         /// When the code is refused: publish an audit event (committed), then answer `fail` or the usual 401.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on_fail: Option<OnFail>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// First request of registering a passkey (WebAuthn) for `account`, who is already authenticated: a challenge for the
     /// browser. `bind` receives the API schema `PasskeyChallenge`: `state_id` (given back to `passkeyRegisterFinish`) and
@@ -2233,6 +2470,9 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_url: Option<Expr>,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Second request: checks the answer of the browser (`credential`, the JSON it produced, as a text) against the
     /// challenge `state_id`, which must have been started for `account`, and stores the passkey. A challenge works once
@@ -2246,6 +2486,9 @@ pub enum Step {
         /// The origin of the request; absent: the one the challenge was started for. When given, it must be that one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_url: Option<Expr>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// First request of logging in with a passkey, into a variable of the schema `PasskeyChallenge` (`options` is for
     /// `navigator.credentials.get`). With an `account`, the challenge is for the passkeys of that account; an account
@@ -2262,6 +2505,9 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_url: Option<Expr>,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Second request: checks the answer of the browser against the challenge `state_id` (once, within five minutes)
     /// and gives back, as a text, the account the challenge was started for (for a discoverable login, the account that
@@ -2276,6 +2522,9 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_url: Option<Expr>,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Recognises an image from its first bytes (never from the `Content-Type` a client sends, which decides what is
     /// served later). `input` is the image in base64, as a client sends a file in JSON; it must not be empty or above
@@ -2289,6 +2538,9 @@ pub enum Step {
         allow: Vec<ImageKind>,
         max_bytes: u32,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Stores an object (`body`, in base64, at most 10 MiB) under `key` in a private bucket, named by the environment
     /// variable `bucket_env`. Garage, MinIO or AWS: with the environment variable `S3_ENDPOINT` it is a compatible store
@@ -2302,6 +2554,16 @@ pub enum Step {
         body: Expr,
         /// `type/subtype`, usually what `imageSniff` found.
         content_type: Expr,
+        /// At most this many of these running at the same time in an instance, the next ones waiting their turn (see
+        /// `hashPassword`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent: Option<u32>,
+        /// The steps of the service that name the same group share its places (see `hashPassword`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        concurrency_group: Option<String>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Reads an object: `bind` receives it in base64, or nothing when there is none (an optional text). A store that cannot
     /// be reached is a `503`.
@@ -2311,6 +2573,16 @@ pub enum Step {
         bucket_env: String,
         key: Expr,
         bind: String,
+        /// At most this many of these running at the same time in an instance, the next ones waiting their turn (see
+        /// `hashPassword`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent: Option<u32>,
+        /// The steps of the service that name the same group share its places (see `hashPassword`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        concurrency_group: Option<String>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Deletes an object; one that is not there is not an error. Delete the database row first and the object after (an
     /// object nobody points to is unreadable, a row that points to nothing is not).
@@ -2319,6 +2591,9 @@ pub enum Step {
         id: String,
         bucket_env: String,
         key: Expr,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// A time-limited URL to **read** an object, signed (SigV4) so that the client fetches it straight from the store or
     /// from a CDN in front of it: the bytes never cross the service. `bind` receives the URL (a text). The service only
@@ -2332,6 +2607,9 @@ pub enum Step {
         key: Expr,
         expires_secs: u32,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// A time-limited URL to **write** an object: the client sends it a `PUT` with the file, straight to the store. The
     /// `Content-Type` and the `Content-Length` are part of the signature, so the client must send exactly the type and the
@@ -2348,6 +2626,9 @@ pub enum Step {
         max_bytes: u32,
         expires_secs: u32,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Starts a PDF document (an invoice, a credit note, a quote, a delivery note): the PDF steps that follow add their
     /// blocks to it from top to bottom, and `pdfRender` gives the file. The pages break by themselves. The text is set
@@ -2375,6 +2656,16 @@ pub enum Step {
         /// Writes the number of the page and how many there are (`1 / 3`) at the foot of every page.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         page_numbers: bool,
+        /// At most this many of these running at the same time in an instance, the next ones waiting their turn (see
+        /// `hashPassword`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent: Option<u32>,
+        /// The steps of the service that name the same group share its places (see `hashPassword`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        concurrency_group: Option<String>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Adds a paragraph to a PDF document, over the width of the page: a title, an address, a sentence. It is cut into
     /// lines between its words, and at each `\n`. An empty text adds nothing.
@@ -2396,6 +2687,9 @@ pub enum Step {
         /// `#rrggbb`; absent: black.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Adds two texts side by side to a PDF document, each in its half of the page: the seller and the buyer of an
     /// invoice, the references and the address. Each is cut into lines in its own half.
@@ -2414,6 +2708,9 @@ pub enum Step {
         size: u32,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         bold: bool,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Adds a table to a PDF document: one row per element of a list (the lines of an invoice, read by a `sql` step
     /// or received in the request). `item` names the element in the values of the `columns`. The header is written
@@ -2432,6 +2729,9 @@ pub enum Step {
         /// The size of the letters, in points.
         #[serde(default = "default_pdf_table_size")]
         size: u32,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Adds lines of a label and its value to a PDF document, in a block on one side of the page: the totals of an
     /// invoice (`Total HT`, `TVA 20 %`, `Total TTC`), the references of a quote. The label is on the left of the block,
@@ -2455,6 +2755,9 @@ pub enum Step {
         /// The size of the letters, in points.
         #[serde(default = "default_pdf_size")]
         size: u32,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Adds an image to a PDF document: a logo, a signature. `image` is a PNG or a JPEG in base64 (what `objectGet`
     /// reads, what a client sends); the transparency of a PNG is kept. It is `width_mm` wide and as high as its
@@ -2470,6 +2773,9 @@ pub enum Step {
         width_mm: u32,
         #[serde(default)]
         align: PdfAlign,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Separates two blocks of a PDF document: a blank space, a line over the width of the page, or a page break.
     #[serde(rename_all = "camelCase")]
@@ -2482,6 +2788,9 @@ pub enum Step {
         /// The height of the space, or of the space the line is in the middle of, in millimetres. A page break has none.
         #[serde(default = "default_pdf_separator_height")]
         height_mm: u32,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Gives the PDF file of a document as it is now: `bind` receives it in base64 (a text), the form `objectPut` stores
     /// (with the type `application/pdf`) and a response carries. The document can still be added to and rendered again.
@@ -2491,6 +2800,9 @@ pub enum Step {
         /// The document, as `pdfDocument` named it.
         doc: String,
         bind: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Authenticates a webhook by its signature, before the body is read as JSON: an HMAC-SHA256 of
     /// `"{timestamp}.{raw body}"`, sent in `header` as `t=<unix seconds>,v1=<hex>` (Stripe's scheme). A
@@ -2503,6 +2815,9 @@ pub enum Step {
         secret_env: String,
         #[serde(default = "default_tolerance_secs")]
         tolerance_secs: u32,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Calls an external HTTP API (Stripe, Twilio, any REST service) and binds its answer. The base address is read from
     /// the environment variable `base_url_env` (never from a value of the flow: a request cannot be sent where a client
@@ -2578,6 +2893,9 @@ pub enum Step {
         /// nobody answered, not queued behind a slow service.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_concurrent: Option<u32>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Ends an HTTP route early with an error status (400..=599) and `{ "error": message }`.
     /// The message is a fixed text: a 5xx answers a generic one and keeps this in the logs.
@@ -2593,6 +2911,9 @@ pub enum Step {
         /// 429 and 503: seconds written in the `Retry-After` header.
         #[serde(default)]
         retry_after: Option<Expr>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Ends an HTTP route early with an error status unless `claims` (a list of strings, typically the
     /// `permissions` claim of a verified token) contains `permission`. Replaces the raw `if !claims.contains(..)`
@@ -2608,6 +2929,9 @@ pub enum Step {
         status: u16,
         #[serde(default = "default_forbidden_message")]
         message: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Runs `steps` once per element of a list: a repeated field, a `Vec` variable, the rows of a `many` SQL step.
     /// `item` is the element, visible inside only (a scalar, or a schema whose fields are read with `item.field`);
@@ -2623,6 +2947,9 @@ pub enum Step {
         list: Expr,
         #[serde(default)]
         steps: Vec<Step>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     /// Plays the steps of a fragment of the service, in place. The variables they bind stay visible after it. A fragment
     /// can include another one (not itself, directly or not).
@@ -2630,7 +2957,13 @@ pub enum Step {
     Include { id: String, fragment: String },
     /// Escape hatch: raw Rust statements inserted verbatim.
     #[serde(rename_all = "camelCase")]
-    Code { id: String, code: String },
+    Code {
+        id: String,
+        code: String,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
+    },
 }
 
 /// What a route answers when a step that expects one row finds none: a token that is unknown, expired or
@@ -2668,6 +3001,11 @@ pub enum JwksSource {
     /// fetched once, and again when a token names a key that is not in it (a rotation), never more than every 10 seconds.
     #[serde(rename_all = "camelCase")]
     Url { url_env: String },
+    /// A topic a service of the project publishes its JWKS on (its `jwksPublish`): the keys are read from the topic when the
+    /// service starts and kept in memory, then kept up to date as they are published again. No call is made to check a
+    /// token. While no key has arrived yet (the first seconds of a start), a token is answered a `503` with a `Retry-After`.
+    #[serde(rename_all = "camelCase")]
+    Topic { topic: String },
 }
 
 /// A header of a route response, whose value comes from the flow. Cookies have their own list, and the headers the
@@ -3235,6 +3573,44 @@ fn default_http_error_message() -> String {
 }
 
 impl Step {
+    /// The limit of a step whose work is heavy, as `(maxConcurrent, concurrencyGroup)`: `None` for a step that cannot
+    /// have one.
+    pub fn work_limit(&self) -> Option<(Option<u32>, Option<&str>)> {
+        match self {
+            Step::HashPassword {
+                max_concurrent,
+                concurrency_group,
+                ..
+            }
+            | Step::VerifyPassword {
+                max_concurrent,
+                concurrency_group,
+                ..
+            }
+            | Step::PasswordStrength {
+                max_concurrent,
+                concurrency_group,
+                ..
+            }
+            | Step::PdfDocument {
+                max_concurrent,
+                concurrency_group,
+                ..
+            }
+            | Step::ObjectPut {
+                max_concurrent,
+                concurrency_group,
+                ..
+            }
+            | Step::ObjectGet {
+                max_concurrent,
+                concurrency_group,
+                ..
+            } => Some((*max_concurrent, concurrency_group.as_deref())),
+            _ => None,
+        }
+    }
+
     /// The event a step publishes besides `Publish`: the audit event of an `onFail`.
     pub fn fail_publish(&self) -> Option<&FailPublish> {
         match self {
@@ -3262,6 +3638,156 @@ impl Step {
             | Step::PdfSeparator { doc, .. }
             | Step::PdfRender { doc, .. } => Some(doc),
             _ => None,
+        }
+    }
+
+    /// The name the runs of the step are measured under, when they are.
+    pub fn metric(&self) -> Option<&str> {
+        match self {
+            Step::Log { metric, .. }
+            | Step::Let { metric, .. }
+            | Step::Assign { metric, .. }
+            | Step::Append { metric, .. }
+            | Step::Publish { metric, .. }
+            | Step::PublishLive { metric, .. }
+            | Step::LiveGrants { metric, .. }
+            | Step::SessionTrace { metric, .. }
+            | Step::SessionRevoke { metric, .. }
+            | Step::CallRpc { metric, .. }
+            | Step::Branch { metric, .. }
+            | Step::Respond { metric, .. }
+            | Step::RateLimit { metric, .. }
+            | Step::Flag { metric, .. }
+            | Step::Audit { metric, .. }
+            | Step::AuditRead { metric, .. }
+            | Step::NextNumber { metric, .. }
+            | Step::Meter { metric, .. }
+            | Step::CheckQuota { metric, .. }
+            | Step::Sql { metric, .. }
+            | Step::HashPassword { metric, .. }
+            | Step::VerifyPassword { metric, .. }
+            | Step::ApiKeyCreate { metric, .. }
+            | Step::ApiKeyVerify { metric, .. }
+            | Step::ApiKeyRevoke { metric, .. }
+            | Step::RefreshRotate { metric, .. }
+            | Step::RefreshRevoke { metric, .. }
+            | Step::CacheGet { metric, .. }
+            | Step::CacheSet { metric, .. }
+            | Step::CacheUpdate { metric, .. }
+            | Step::PasswordStrength { metric, .. }
+            | Step::Sha256 { metric, .. }
+            | Step::SignJwt { metric, .. }
+            | Step::VerifyJwt { metric, .. }
+            | Step::Jwks { metric, .. }
+            | Step::Encrypt { metric, .. }
+            | Step::Decrypt { metric, .. }
+            | Step::TotpGenerate { metric, .. }
+            | Step::TotpVerify { metric, .. }
+            | Step::RecoveryCodes { metric, .. }
+            | Step::RecoveryCodeUse { metric, .. }
+            | Step::PasskeyRegisterStart { metric, .. }
+            | Step::PasskeyRegisterFinish { metric, .. }
+            | Step::PasskeyLoginStart { metric, .. }
+            | Step::PasskeyLoginFinish { metric, .. }
+            | Step::ImageSniff { metric, .. }
+            | Step::ObjectPut { metric, .. }
+            | Step::ObjectGet { metric, .. }
+            | Step::ObjectDelete { metric, .. }
+            | Step::ObjectPresignGet { metric, .. }
+            | Step::ObjectPresignPut { metric, .. }
+            | Step::PdfDocument { metric, .. }
+            | Step::PdfText { metric, .. }
+            | Step::PdfColumns { metric, .. }
+            | Step::PdfTable { metric, .. }
+            | Step::PdfFields { metric, .. }
+            | Step::PdfImage { metric, .. }
+            | Step::PdfSeparator { metric, .. }
+            | Step::PdfRender { metric, .. }
+            | Step::VerifyHmac { metric, .. }
+            | Step::HttpCall { metric, .. }
+            | Step::Fail { metric, .. }
+            | Step::RequirePermission { metric, .. }
+            | Step::ForEach { metric, .. }
+            | Step::VerifyChallenge { metric, .. }
+            | Step::CacheDelete { metric, .. }
+            | Step::RandomToken { metric, .. }
+            | Step::Code { metric, .. } => metric.as_deref().filter(|m| !m.is_empty()),
+            Step::Include { .. } => None,
+        }
+    }
+
+    /// The same step, measured under `name` or not at all.
+    pub fn set_metric(&mut self, name: Option<String>) {
+        match self {
+            Step::Log { metric, .. }
+            | Step::Let { metric, .. }
+            | Step::Assign { metric, .. }
+            | Step::Append { metric, .. }
+            | Step::Publish { metric, .. }
+            | Step::PublishLive { metric, .. }
+            | Step::LiveGrants { metric, .. }
+            | Step::SessionTrace { metric, .. }
+            | Step::SessionRevoke { metric, .. }
+            | Step::CallRpc { metric, .. }
+            | Step::Branch { metric, .. }
+            | Step::Respond { metric, .. }
+            | Step::RateLimit { metric, .. }
+            | Step::Flag { metric, .. }
+            | Step::Audit { metric, .. }
+            | Step::AuditRead { metric, .. }
+            | Step::NextNumber { metric, .. }
+            | Step::Meter { metric, .. }
+            | Step::CheckQuota { metric, .. }
+            | Step::Sql { metric, .. }
+            | Step::HashPassword { metric, .. }
+            | Step::VerifyPassword { metric, .. }
+            | Step::ApiKeyCreate { metric, .. }
+            | Step::ApiKeyVerify { metric, .. }
+            | Step::ApiKeyRevoke { metric, .. }
+            | Step::RefreshRotate { metric, .. }
+            | Step::RefreshRevoke { metric, .. }
+            | Step::CacheGet { metric, .. }
+            | Step::CacheSet { metric, .. }
+            | Step::CacheUpdate { metric, .. }
+            | Step::PasswordStrength { metric, .. }
+            | Step::Sha256 { metric, .. }
+            | Step::SignJwt { metric, .. }
+            | Step::VerifyJwt { metric, .. }
+            | Step::Jwks { metric, .. }
+            | Step::Encrypt { metric, .. }
+            | Step::Decrypt { metric, .. }
+            | Step::TotpGenerate { metric, .. }
+            | Step::TotpVerify { metric, .. }
+            | Step::RecoveryCodes { metric, .. }
+            | Step::RecoveryCodeUse { metric, .. }
+            | Step::PasskeyRegisterStart { metric, .. }
+            | Step::PasskeyRegisterFinish { metric, .. }
+            | Step::PasskeyLoginStart { metric, .. }
+            | Step::PasskeyLoginFinish { metric, .. }
+            | Step::ImageSniff { metric, .. }
+            | Step::ObjectPut { metric, .. }
+            | Step::ObjectGet { metric, .. }
+            | Step::ObjectDelete { metric, .. }
+            | Step::ObjectPresignGet { metric, .. }
+            | Step::ObjectPresignPut { metric, .. }
+            | Step::PdfDocument { metric, .. }
+            | Step::PdfText { metric, .. }
+            | Step::PdfColumns { metric, .. }
+            | Step::PdfTable { metric, .. }
+            | Step::PdfFields { metric, .. }
+            | Step::PdfImage { metric, .. }
+            | Step::PdfSeparator { metric, .. }
+            | Step::PdfRender { metric, .. }
+            | Step::VerifyHmac { metric, .. }
+            | Step::HttpCall { metric, .. }
+            | Step::Fail { metric, .. }
+            | Step::RequirePermission { metric, .. }
+            | Step::ForEach { metric, .. }
+            | Step::VerifyChallenge { metric, .. }
+            | Step::CacheDelete { metric, .. }
+            | Step::RandomToken { metric, .. }
+            | Step::Code { metric, .. } => *metric = name,
+            Step::Include { .. } => {}
         }
     }
 
@@ -3756,6 +4282,8 @@ impl Project {
             services: vec![],
             pods: Default::default(),
             openapi: Default::default(),
+            fragments: Vec::new(),
+            metrics: Default::default(),
         }
     }
 
@@ -3921,6 +4449,101 @@ impl Project {
         self.schema_version = SCHEMA_VERSION;
     }
 
+    /// Whether the schema `message` has the shape of a JWKS: `keys`, a list of a schema with the texts of a JWK
+    /// ([`JWK_FIELDS`]). The event of a topic that carries keys has it.
+    pub fn is_jwks(&self, message: &str) -> bool {
+        self.message(message).is_some_and(|m| {
+            m.field("keys").is_some_and(|keys| {
+                keys.repeated
+                    && matches!(&keys.ty, FieldType::Message { name } if self.message(name).is_some_and(|item| {
+                        JWK_FIELDS.iter().all(|n| {
+                            item.field(n).is_some_and(|f| {
+                                f.ty == FieldType::String && !f.repeated && !f.optional
+                            })
+                        })
+                    }))
+            })
+        })
+    }
+
+    /// Makes `service` publish the keys of its tokens (`key_envs`) on a topic, and returns the name of the topic: one
+    /// that already carries a JWKS if the project has one (the service becomes one of its producers), otherwise a new
+    /// topic `<service>.jwks` with its two event schemas. One partition: the records of a publisher are few and ordered.
+    pub fn publish_jwks(&mut self, service: &str, key_envs: Vec<String>) -> Option<String> {
+        self.service(service)?;
+        let existing = self
+            .topics
+            .iter()
+            .find(|t| self.is_jwks(&t.message))
+            .map(|t| t.name.clone());
+        let topic = match existing {
+            Some(name) => name,
+            None => {
+                let free = |p: &Project, base: &str| -> String {
+                    let mut name = base.to_string();
+                    let mut n = 2;
+                    while p.message(&name).is_some() {
+                        name = format!("{base}{n}");
+                        n += 1;
+                    }
+                    name
+                };
+                let item = free(self, "PublishedJwk");
+                self.messages.push(Message {
+                    name: item.clone(),
+                    kind: MessageKind::Event,
+                    fields: JWK_FIELDS
+                        .iter()
+                        .map(|n| Field::new(*n, FieldType::String))
+                        .collect(),
+                });
+                let event = free(self, "PublishedJwks");
+                let mut keys = Field::new("keys", FieldType::Message { name: item });
+                keys.repeated = true;
+                self.messages.push(Message {
+                    name: event.clone(),
+                    kind: MessageKind::Event,
+                    fields: vec![keys],
+                });
+                let base = format!("{}.jwks", crate::names::snake(service).replace('_', "-"));
+                let mut name = base.clone();
+                let mut n = 2;
+                while self.topic(&name).is_some() {
+                    name = format!("{base}-{n}");
+                    n += 1;
+                }
+                let position = self
+                    .service(service)
+                    .map(|s| Position {
+                        x: s.position.x + 320.0,
+                        y: s.position.y + 160.0,
+                    })
+                    .unwrap_or_default();
+                self.topics.push(Topic {
+                    name: name.clone(),
+                    message: event,
+                    partitions: 1,
+                    replication_factor: default_replication(),
+                    key_field: None,
+                    producers: vec![],
+                    position,
+                });
+                name
+            }
+        };
+        if let Some(t) = self.topics.iter_mut().find(|t| t.name == topic)
+            && !t.producers.iter().any(|p| p == service)
+        {
+            t.producers.push(service.to_string());
+        }
+        let svc = self.services.iter_mut().find(|s| s.name == service)?;
+        svc.jwks_publish = Some(JwksPublish {
+            topic: topic.clone(),
+            key_envs,
+        });
+        Some(topic)
+    }
+
     pub fn message(&self, name: &str) -> Option<&Message> {
         self.messages.iter().find(|m| m.name == name)
     }
@@ -3990,6 +4613,23 @@ impl Service {
             .chain(self.routes.iter().flat_map(|r| &r.steps))
             .chain(self.consumers.iter().flat_map(|c| &c.steps))
             .chain(self.jobs.iter().flat_map(|j| &j.steps))
+    }
+
+    /// The topics the `verifyJwt` steps of the service read their keys from (the source `topic`).
+    pub fn jwks_topics(&self) -> std::collections::BTreeSet<&str> {
+        let mut topics = std::collections::BTreeSet::new();
+        for step in self.handler_steps() {
+            step.walk(&mut |s| {
+                if let Step::VerifyJwt {
+                    source: JwksSource::Topic { topic },
+                    ..
+                } = s
+                {
+                    topics.insert(topic.as_str());
+                }
+            });
+        }
+        topics
     }
 
     /// Whether a step of the service issues, checks or revokes an API key: its database then holds `api_keys`.
@@ -4081,6 +4721,15 @@ impl Service {
             step.walk(&mut |s| used |= matches!(s, Step::NextNumber { .. }));
         }
         used
+    }
+
+    /// The names the steps of the service are measured under (`metric`), sorted.
+    pub fn measured_steps(&self) -> std::collections::BTreeSet<&str> {
+        let mut names = std::collections::BTreeSet::new();
+        for step in self.handler_steps() {
+            step.walk(&mut |s| names.extend(s.metric()));
+        }
+        names
     }
 
     /// Whether a step of the service builds a PDF document: the runtime then brings the PDF module in (`pdf`).

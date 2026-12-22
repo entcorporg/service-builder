@@ -68,6 +68,10 @@ pub struct PdfEditor {
 
 /// What a flow is made of: its steps, the schema of its `input`, and its name.
 fn flow_of(p: &Project, service: usize, flow: Flow) -> Option<(&[Step], Option<String>, String)> {
+    if let Flow::Shared(i) = flow {
+        let f = p.fragments.get(i)?;
+        return Some((&f.steps[..], None, f.name.clone()));
+    }
     let svc = p.services.get(service)?;
     Some(match flow {
         Flow::Rpc(i) => {
@@ -94,6 +98,7 @@ fn flow_of(p: &Project, service: usize, flow: Flow) -> Option<(&[Step], Option<S
             let f = svc.fragments.get(i)?;
             (&f.steps[..], None, f.name.clone())
         }
+        Flow::Shared(_) => return None,
     })
 }
 
@@ -104,6 +109,7 @@ fn flow_key(service: usize, flow: Flow) -> String {
         Flow::Consumer(i) => ("consumer", i),
         Flow::Job(i) => ("job", i),
         Flow::Fragment(i) => ("fragment", i),
+        Flow::Shared(i) => ("shared", i),
     };
     format!("pdf-sample/{service}/{kind}/{i}")
 }

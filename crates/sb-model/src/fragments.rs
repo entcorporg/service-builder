@@ -27,9 +27,11 @@ impl Project {
             if !svc.has_includes() {
                 continue;
             }
-            let table: HashMap<String, Vec<Step>> = svc
+            // The shared fragments, then those of the service.
+            let table: HashMap<String, Vec<Step>> = self
                 .fragments
                 .iter()
+                .chain(&svc.fragments)
                 .map(|f| (f.name.clone(), f.steps.clone()))
                 .collect();
             let play = |steps: &mut Vec<Step>| {
@@ -44,7 +46,83 @@ impl Project {
     }
 }
 
+impl Project {
+    /// The fragment an `include` step of `service` plays: one of the service, else a shared one. A shared fragment
+    /// (`service` is `None`) plays shared fragments only.
+    pub fn fragment<'a>(
+        &'a self,
+        service: Option<&'a Service>,
+        name: &str,
+    ) -> Option<&'a crate::project::Fragment> {
+        service
+            .and_then(|s| s.fragments.iter().find(|f| f.name == name))
+            .or_else(|| self.fragments.iter().find(|f| f.name == name))
+    }
+
+    /// The names an `include` step can pick: the fragments of the service, then the shared ones.
+    pub fn fragment_names<'a>(&'a self, service: Option<&'a Service>) -> Vec<(&'a str, bool)> {
+        service
+            .into_iter()
+            .flat_map(|s| s.fragments.iter().map(|f| (f.name.as_str(), false)))
+            .chain(self.fragments.iter().map(|f| (f.name.as_str(), true)))
+            .collect()
+    }
+
+    /// Renames a shared fragment and every `include` step that plays it, in the services and in the shared fragments.
+    pub fn rename_shared_fragment(&mut self, index: usize, new: &str) {
+        let Some(f) = self.fragments.get_mut(index) else {
+            return;
+        };
+        let old = std::mem::replace(&mut f.name, new.to_string());
+        for f in &mut self.fragments {
+            rename_includes(&mut f.steps, &old, new);
+        }
+        for s in &mut self.services {
+            // A fragment of the service with the old name is the one its steps played.
+            if !s.fragments.iter().any(|f| f.name == old) {
+                s.rename_includes(&old, new);
+            }
+        }
+    }
+}
+
+/// Makes the `include` steps that play `old` play `new`.
+fn rename_includes(steps: &mut [Step], old: &str, new: &str) {
+    for step in steps {
+        match step {
+            Step::Include { fragment, .. } if fragment == old => *fragment = new.to_string(),
+            Step::Branch {
+                then, otherwise, ..
+            } => {
+                rename_includes(then, old, new);
+                rename_includes(otherwise, old, new);
+            }
+            Step::ForEach { steps, .. } => rename_includes(steps, old, new),
+            _ => {}
+        }
+    }
+}
+
 impl Service {
+    /// Makes every `include` step of the service that plays `old` play `new`.
+    pub fn rename_includes(&mut self, old: &str, new: &str) {
+        self.rpcs
+            .iter_mut()
+            .for_each(|h| rename_includes(&mut h.steps, old, new));
+        self.routes
+            .iter_mut()
+            .for_each(|h| rename_includes(&mut h.steps, old, new));
+        self.consumers
+            .iter_mut()
+            .for_each(|h| rename_includes(&mut h.steps, old, new));
+        self.jobs
+            .iter_mut()
+            .for_each(|h| rename_includes(&mut h.steps, old, new));
+        self.fragments
+            .iter_mut()
+            .for_each(|f| rename_includes(&mut f.steps, old, new));
+    }
+
     /// Whether a handler of the service has an `include` step.
     pub fn has_includes(&self) -> bool {
         let mut found = false;
@@ -77,6 +155,7 @@ fn expand(
                     id: name,
                     level: LogLevel::Debug,
                     message: String::new(),
+                    metric: None,
                 }),
             }
             continue;
@@ -122,16 +201,71 @@ pub fn diagnostics(project: &Project) -> Vec<Diagnostic> {
             path,
         });
     };
+    let ok_name = |name: &str| {
+        name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    // The fragments of the project: they only play each other, a service is not theirs to know.
+    let mut seen: Vec<&str> = Vec::new();
+    for (fi, f) in project.fragments.iter().enumerate() {
+        let path = format!("/fragments/{fi}");
+        if !ok_name(&f.name) {
+            err(
+                "E_FRAGMENT_NAME",
+                format!("{path}/name"),
+                format!(
+                    "fragment name `{}`: lower case letters, digits and `_`, starting with a letter",
+                    f.name
+                ),
+            );
+        }
+        if seen.contains(&f.name.as_str()) {
+            err(
+                "E_FRAGMENT_DUPLICATE",
+                format!("{path}/name"),
+                format!("two shared fragments are named `{}`", f.name),
+            );
+        }
+        seen.push(&f.name);
+        if f.steps.is_empty() {
+            err(
+                "E_FRAGMENT_EMPTY",
+                path.clone(),
+                format!("shared fragment `{}` has no step", f.name),
+            );
+        }
+        if reaches(project, None, &f.name, &f.name, 0) {
+            err(
+                "E_FRAGMENT_CYCLE",
+                path.clone(),
+                format!(
+                    "shared fragment `{}` includes itself, directly or not",
+                    f.name
+                ),
+            );
+        }
+        walk_paths(&f.steps, &format!("{path}/steps"), &mut |s, at| {
+            if let Step::Include { fragment, .. } = s
+                && !project.fragments.iter().any(|f| &f.name == fragment)
+            {
+                err(
+                    "E_UNKNOWN_FRAGMENT",
+                    format!("{at}/fragment"),
+                    format!(
+                        "the project has no shared fragment `{fragment}` (a shared fragment plays shared fragments only)"
+                    ),
+                );
+            }
+        });
+    }
     for (si, svc) in project.services.iter().enumerate() {
         let base = format!("/services/{si}");
         let mut seen: Vec<&str> = Vec::new();
         for (fi, f) in svc.fragments.iter().enumerate() {
             let path = format!("{base}/fragments/{fi}");
-            let ok_name = f.name.starts_with(|c: char| c.is_ascii_lowercase())
-                && f.name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-            if !ok_name {
+            if !ok_name(&f.name) {
                 err(
                     "E_FRAGMENT_NAME",
                     format!("{path}/name"),
@@ -147,6 +281,15 @@ pub fn diagnostics(project: &Project) -> Vec<Diagnostic> {
                     format!("{path}/name"),
                     format!("two fragments are named `{}`", f.name),
                 );
+            } else if project.fragments.iter().any(|g| g.name == f.name) {
+                err(
+                    "E_FRAGMENT_DUPLICATE",
+                    format!("{path}/name"),
+                    format!(
+                        "fragment `{}` of service `{}` has the name of a shared fragment",
+                        f.name, svc.name
+                    ),
+                );
             }
             seen.push(&f.name);
             if f.steps.is_empty() {
@@ -156,7 +299,7 @@ pub fn diagnostics(project: &Project) -> Vec<Diagnostic> {
                     format!("fragment `{}` has no step", f.name),
                 );
             }
-            if reaches(svc, &f.name, &f.name, 0) {
+            if reaches(project, Some(svc), &f.name, &f.name, 0) {
                 err(
                     "E_FRAGMENT_CYCLE",
                     path,
@@ -184,12 +327,12 @@ pub fn diagnostics(project: &Project) -> Vec<Diagnostic> {
         for (steps, at) in lists {
             walk_paths(steps, &at, &mut |s, path| {
                 if let Step::Include { fragment, .. } = s
-                    && !svc.fragments.iter().any(|f| &f.name == fragment)
+                    && project.fragment(Some(svc), fragment).is_none()
                 {
                     err(
                         "E_UNKNOWN_FRAGMENT",
                         format!("{path}/fragment"),
-                        format!("the service has no fragment `{fragment}`"),
+                        format!("neither the service nor the project has a fragment `{fragment}`"),
                     );
                 }
             });
@@ -198,19 +341,25 @@ pub fn diagnostics(project: &Project) -> Vec<Diagnostic> {
     out
 }
 
-/// Whether `from` includes `target`, through any number of fragments.
-fn reaches(svc: &Service, from: &str, target: &str, depth: usize) -> bool {
+/// Whether `from` includes `target`, through any number of fragments (those of `svc` and the shared ones).
+fn reaches(
+    project: &Project,
+    svc: Option<&Service>,
+    from: &str,
+    target: &str,
+    depth: usize,
+) -> bool {
     if depth > MAX_DEPTH {
         return true;
     }
-    let Some(f) = svc.fragments.iter().find(|f| f.name == from) else {
+    let Some(f) = project.fragment(svc, from) else {
         return false;
     };
     let mut hit = false;
     for step in &f.steps {
         step.walk(&mut |s| {
             if let Step::Include { fragment, .. } = s {
-                hit |= fragment == target || reaches(svc, fragment, target, depth + 1);
+                hit |= fragment == target || reaches(project, svc, fragment, target, depth + 1);
             }
         });
     }
@@ -316,6 +465,7 @@ mod tests {
             id: id.into(),
             level: LogLevel::Info,
             message: id.into(),
+            metric: None,
         }
     }
 
@@ -356,6 +506,93 @@ mod tests {
             .iter()
             .map(|s| s.id().to_string())
             .collect()
+    }
+
+    #[test]
+    fn a_shared_fragment_is_played_by_any_service_and_follows_its_new_name() {
+        let mut p = with_job(vec![include("i", "auth")]);
+        p.fragments = vec![
+            Fragment {
+                name: "auth".into(),
+                steps: vec![log("a"), include("r", "roles")],
+            },
+            Fragment {
+                name: "roles".into(),
+                steps: vec![log("b")],
+            },
+        ];
+        assert!(diagnostics(&p).is_empty(), "{:?}", diagnostics(&p));
+        let ids = |p: &Project| -> Vec<String> {
+            let e = p.with_fragments();
+            e.services[0]
+                .jobs
+                .last()
+                .unwrap()
+                .steps
+                .iter()
+                .map(|s| s.id().to_string())
+                .collect()
+        };
+        assert_eq!(ids(&p), ["i__a", "i__r__b"]);
+        // The file keeps it at the root, and reads it back.
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["fragments"][0]["name"], "auth");
+        assert_eq!(serde_json::from_value::<Project>(json).unwrap(), p);
+        // A new name is followed by the services and by the other shared fragments.
+        p.rename_shared_fragment(1, "rights");
+        p.rename_shared_fragment(0, "token");
+        assert!(diagnostics(&p).is_empty());
+        assert_eq!(ids(&p), ["i__a", "i__r__b"]);
+        assert!(
+            matches!(&p.services[0].jobs.last().unwrap().steps[0], Step::Include { fragment, .. } if fragment == "token")
+        );
+    }
+
+    #[test]
+    fn a_shared_fragment_plays_shared_fragments_only_and_shares_no_name_with_a_service() {
+        let code = |p: &Project| -> Vec<(String, String)> {
+            diagnostics(p)
+                .into_iter()
+                .map(|d| (d.code, d.path))
+                .collect()
+        };
+        let mut p = with_job(vec![include("i", "auth")]);
+        p.fragments = vec![Fragment {
+            name: "auth".into(),
+            steps: vec![include("x", "local")],
+        }];
+        p.services[0].fragments = vec![Fragment {
+            name: "local".into(),
+            steps: vec![log("l")],
+        }];
+        assert_eq!(
+            code(&p),
+            [(
+                "E_UNKNOWN_FRAGMENT".to_string(),
+                "/fragments/0/steps/0/fragment".to_string()
+            )]
+        );
+        p.fragments[0].steps = vec![include("x", "auth")];
+        assert!(code(&p).contains(&("E_FRAGMENT_CYCLE".to_string(), "/fragments/0".to_string())));
+        p.fragments[0].steps = vec![log("a")];
+        p.services[0].fragments[0].name = "auth".into();
+        assert_eq!(
+            code(&p),
+            [(
+                "E_FRAGMENT_DUPLICATE".to_string(),
+                "/services/0/fragments/0/name".to_string()
+            )]
+        );
+        p.fragments.push(Fragment {
+            name: "Bad".into(),
+            steps: vec![],
+        });
+        let all = code(&p);
+        assert!(all.contains(&(
+            "E_FRAGMENT_NAME".to_string(),
+            "/fragments/1/name".to_string()
+        )));
+        assert!(all.contains(&("E_FRAGMENT_EMPTY".to_string(), "/fragments/1".to_string())));
     }
 
     #[test]
@@ -422,6 +659,7 @@ mod tests {
             value: crate::project::Expr::Literal {
                 value: serde_json::json!(value),
             },
+            metric: None,
         }
     }
 
@@ -434,6 +672,7 @@ mod tests {
             repeated: false,
             mutable: false,
             value: crate::project::Expr::Path { path: name.into() },
+            metric: None,
         }
     }
 

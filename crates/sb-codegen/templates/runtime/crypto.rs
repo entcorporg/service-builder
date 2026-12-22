@@ -30,12 +30,12 @@ pub async fn hash_password(password: String) -> Result<String> {
     if password.len() > MAX_PASSWORD_BYTES {
         return Err(HttpError::bad_request("password too long").into());
     }
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(crate::trace::blocking(move || {
         Argon2::default()
             .hash_password(password.as_bytes())
             .map(|hash| hash.to_string())
             .map_err(|e| anyhow::anyhow!("cannot hash the password: {e}"))
-    })
+    }))
     .await?
 }
 
@@ -45,7 +45,7 @@ pub async fn verify_password(password: String, stored: Option<String>) -> bool {
     if password.len() > MAX_PASSWORD_BYTES {
         return false;
     }
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(crate::trace::blocking(move || {
         let known = stored.is_some();
         let hash = stored.unwrap_or_else(|| DUMMY_HASH.clone());
         let Ok(parsed) = PasswordHash::new(&hash) else {
@@ -55,7 +55,7 @@ pub async fn verify_password(password: String, stored: Option<String>) -> bool {
             .verify_password(password.as_bytes(), &parsed)
             .is_ok();
         ok && known
-    })
+    }))
     .await
     .unwrap_or(false)
 }
