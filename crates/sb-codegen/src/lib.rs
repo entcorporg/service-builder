@@ -808,6 +808,48 @@ mod tests {
     }
 
     #[test]
+    fn an_upsert_on_another_key_keeps_the_primary_key_of_the_row() {
+        use sb_model::{Assignment, Column, ColumnType, Expr, SqlOp, Step};
+        let mut p = sample::orders();
+        let mut column = Column::new("reference", ColumnType::String);
+        p.services[0].tables[0].columns.push(column);
+        if let Step::Sql {
+            op,
+            conflict,
+            values,
+            ..
+        } = &mut p.services[0].routes[0].steps[3]
+        {
+            *op = SqlOp::Upsert;
+            *conflict = vec!["reference".into()];
+            values.push(Assignment {
+                field: "reference".into(),
+                value: Expr::Literal {
+                    value: "A-1".into(),
+                },
+            });
+        }
+        let files = generate(&p).unwrap();
+        let api = file(&files, "services/orders/src/flows/api.rs");
+        assert!(
+            api.contains("ON CONFLICT (\\\"reference\\\") DO UPDATE SET "),
+            "{api}"
+        );
+        assert!(
+            api.contains("\\\"amount\\\" = EXCLUDED.\\\"amount\\\""),
+            "{api}"
+        );
+        assert!(!api.contains("\\\"order_id\\\" = EXCLUDED"), "{api}");
+        if let Ok(dir) = std::env::var("SB_DUMP") {
+            for f in &files {
+                let path = std::path::Path::new(&dir).join(&f.path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, &f.content).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn a_null_literal_is_bound_with_the_type_of_its_column() {
         use sb_model::{Assignment, Column, ColumnType, Expr, SqlOp, Step};
         let mut p = sample::orders();

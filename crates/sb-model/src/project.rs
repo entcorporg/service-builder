@@ -1995,7 +1995,8 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_bind: Option<String>,
         /// Upsert: the columns of the unique key (`ON CONFLICT (...)`). A row that already holds this key is updated
-        /// with the other `values` instead of failing; with nothing else to set, it is left as it is.
+        /// with the other `values` instead of failing, except its primary key, which it keeps; with nothing else to set,
+        /// it is left as it is. A column to write on insert only is left out of `values` and takes its `default`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         conflict: Vec<String>,
         /// Select converted `into` a schema: fields computed by the database from the columns of the row

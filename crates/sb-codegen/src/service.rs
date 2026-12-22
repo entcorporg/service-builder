@@ -5280,11 +5280,15 @@ fn sql_step(
             let params: Vec<_> = set_sql.iter().map(|(_, p)| p.as_str()).collect();
             let key: Vec<String> = conflict.iter().map(|k| quoted(k)).collect();
             let tenant = t.tenant_column.as_deref().map(quoted);
-            // Every written column but the key and the tenant takes the new value. With none left the row is touched
-            // with its own key, so that `RETURNING` still gives it back.
+            // Every written column takes the new value but the key, the tenant and the primary key: the row keeps its
+            // identity, which other rows may reference. With none left the row is touched with its own key, so that
+            // `RETURNING` still gives it back.
+            let primary: Vec<String> = t.primary_key().into_iter().map(quoted).collect();
             let mut sets: Vec<String> = set_sql
                 .iter()
-                .filter(|(n, _)| !key.contains(n) && tenant.as_ref() != Some(n))
+                .filter(|(n, _)| {
+                    !key.contains(n) && !primary.contains(n) && tenant.as_ref() != Some(n)
+                })
                 .map(|(n, _)| format!("{n} = EXCLUDED.{n}"))
                 .collect();
             if sets.is_empty() {
