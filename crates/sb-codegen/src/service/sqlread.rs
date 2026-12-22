@@ -16,7 +16,9 @@ use sb_model::{
     SqlAggregate, SqlExpr, SqlJoin, SqlJoinKind, Step, Table,
 };
 
-use super::{column_type_ref, placeholder, quoted, sql_bind, sql_const_name, where_condition};
+use super::{
+    column_type_ref, lower_bound, placeholder, quoted, sql_bind, sql_const_name, where_condition,
+};
 use crate::CodegenError;
 use crate::expr::lower;
 use crate::writer::Code;
@@ -66,7 +68,7 @@ fn render(ctx: &Ctx, t: &SqlTyped, binds: &mut Vec<String>) -> Result<String, Co
         SqlNode::Column { table, column } => qualified(&table.name, column),
         SqlNode::Now => "now()".to_string(),
         SqlNode::Value { value, flow } => {
-            binds.push(lower(ctx.project, ctx.scope, value, flow)?);
+            binds.push(lower_bound(ctx.project, ctx.scope, value, flow)?);
             format!("${}::{}", binds.len(), sql_type(t.ty.ty))
         }
         SqlNode::Arith { op, left, right } => format!(

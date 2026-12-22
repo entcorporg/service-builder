@@ -808,6 +808,51 @@ mod tests {
     }
 
     #[test]
+    fn a_null_literal_is_bound_with_the_type_of_its_column() {
+        use sb_model::{Assignment, Column, ColumnType, Expr, SqlOp, Step};
+        let mut p = sample::orders();
+        let table = &mut p.services[0].tables[0];
+        for (name, ty) in [
+            ("disabled_at", ColumnType::Timestamp),
+            ("rank", ColumnType::Int32),
+        ] {
+            let mut column = Column::new(name, ty);
+            column.nullable = true;
+            table.columns.push(column);
+        }
+        if let Step::Sql {
+            op,
+            conflict,
+            values,
+            ..
+        } = &mut p.services[0].routes[0].steps[3]
+        {
+            *op = SqlOp::Upsert;
+            *conflict = vec!["order_id".into()];
+            for field in ["disabled_at", "rank"] {
+                values.push(Assignment {
+                    field: field.into(),
+                    value: Expr::Literal {
+                        value: serde_json::Value::Null,
+                    },
+                });
+            }
+        }
+        let files = generate(&p).unwrap();
+        let api = file(&files, "services/orders/src/flows/api.rs");
+        assert!(api.contains(".bind(None::<String>)"), "{api}");
+        assert!(api.contains(".bind(None::<i32>)"), "{api}");
+        assert!(!api.contains(".bind(None)"), "{api}");
+        if let Ok(dir) = std::env::var("SB_DUMP") {
+            for f in &files {
+                let path = std::path::Path::new(&dir).join(&f.path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, &f.content).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn a_read_model_is_fed_by_an_idempotent_consumer_that_upserts_and_deletes() {
         use sb_model::{CmpOp, Condition, Consumer, Expr, SqlCondition, SqlOp, Step, validate};
         let mut p = sample::orders();

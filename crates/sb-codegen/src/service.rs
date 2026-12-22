@@ -4720,6 +4720,28 @@ fn column_rust(col: &Column) -> String {
     }
 }
 
+/// The value of an SQL parameter. An absent one written in the step says its type: `.bind(None)` alone does not compile.
+fn lower_bound(
+    project: &Project,
+    scope: &Scope,
+    expr: &Expr,
+    to: &TypeRef,
+) -> Result<String, CodegenError> {
+    let code = lower(project, scope, expr, to)?;
+    if code != "None" {
+        return Ok(code);
+    }
+    let base = match to.ty {
+        FieldType::Bool => "bool",
+        FieldType::Int32 => "i32",
+        FieldType::Int64 => "i64",
+        FieldType::Float => "f32",
+        FieldType::Double => "f64",
+        _ => "String",
+    };
+    Ok(format!("None::<{base}>"))
+}
+
 /// What a flow sees for a column (nullable columns are optional).
 fn column_type_ref(col: &Column) -> TypeRef {
     let mut t = TypeRef::scalar(col.ty.field_type());
@@ -4747,7 +4769,7 @@ fn where_condition<'a>(
             let right = if matches!(cond.value, Expr::Now) {
                 "now()".to_string()
             } else {
-                binds.push(lower(
+                binds.push(lower_bound(
                     project,
                     scope,
                     &cond.value,
@@ -4996,7 +5018,12 @@ fn sql_step(
             set_sql.push((quoted(&column.name), "now()".to_string()));
             continue;
         }
-        binds.push(lower(project, scope, &a.value, &column_type_ref(column))?);
+        binds.push(lower_bound(
+            project,
+            scope,
+            &a.value,
+            &column_type_ref(column),
+        )?);
         set_sql.push((quoted(&column.name), placeholder(binds.len(), column)));
     }
     // The rules of every joined table are in its `ON`, so that a left join stays a left join: a row of the other tenant, or
@@ -5084,7 +5111,7 @@ fn sql_step(
             let (kt, kc, _) = resolve(name)?;
             let mut want = column_type_ref(kc);
             want.optional = true;
-            binds.push(lower(project, scope, value, &want)?);
+            binds.push(lower_bound(project, scope, value, &want)?);
             let ph = format!("${}::{}", binds.len(), kc.ty.sql().to_lowercase());
             keys.push((qual(&kt.name, kc), *desc, ph));
         }
