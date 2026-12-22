@@ -696,7 +696,10 @@ impl App {
                 .iter()
                 .map(|(from, to)| format!("{from} → {to}"))
                 .collect();
-            text += &format!(" Renommés car différents de ceux du projet : {}.", names.join(", "));
+            text += &format!(
+                " Renommés car différents de ceux du projet : {}.",
+                names.join(", ")
+            );
         }
         self.say(&text);
         pages::canvas::select(self, Some(pages::canvas::Sel::Service(pasted.service)));

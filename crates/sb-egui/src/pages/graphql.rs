@@ -231,7 +231,10 @@ fn draw(app: &mut App, ui: &mut Ui) {
     let mine: Vec<_> = analysis
         .diagnostics
         .iter()
-        .filter(|d| d.path.starts_with(&base) || d.code.contains("GRAPHQL") && d.path.starts_with(&format!("/services/{si}/")))
+        .filter(|d| {
+            d.path.starts_with(&base)
+                || d.code.contains("GRAPHQL") && d.path.starts_with(&format!("/services/{si}/"))
+        })
         .collect();
     if !mine.is_empty() {
         egui::Panel::top("graphql-problems")
@@ -458,7 +461,13 @@ fn config(app: &mut App, ui: &mut Ui, svc: &Service, edits: &Edits) {
 }
 
 /// A row: a name on the left, its roles on the right.
-fn roles_row(ui: &mut Ui, id: impl egui::AsIdSalt, tag: Option<(&str, egui::Color32)>, name: &str, roles: &str) -> Option<String> {
+fn roles_row(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    tag: Option<(&str, egui::Color32)>,
+    name: &str,
+    roles: &str,
+) -> Option<String> {
     let mut out = None;
     line(ui, |ui| {
         let w = (ui.available_width() * 0.5).floor();
@@ -614,11 +623,21 @@ fn on_source(edits: &Edits, i: usize, change: impl FnOnce(&mut GraphqlSource) + 
     });
 }
 
-fn source(ui: &mut Ui, sname: &str, i: usize, src: &GraphqlSource, names: &[String], edits: &Edits) {
+fn source(
+    ui: &mut Ui,
+    sname: &str,
+    i: usize,
+    src: &GraphqlSource,
+    names: &[String],
+    edits: &Edits,
+) {
     let id = ("gql-source", sname, i);
-    if let Some(v) = field(ui, "Type", "Nom du type GraphQL (PascalCase), unique dans le service.", |ui| {
-        commit_entry(ui, (id, "name"), &src.name, true, "Article", false)
-    }) {
+    if let Some(v) = field(
+        ui,
+        "Type",
+        "Nom du type GraphQL (PascalCase), unique dans le service.",
+        |ui| commit_entry(ui, (id, "name"), &src.name, true, "Article", false),
+    ) {
         on_source(edits, i, move |s| s.name = v);
     }
     if let Some(v) = field(
@@ -629,9 +648,12 @@ fn source(ui: &mut Ui, sname: &str, i: usize, src: &GraphqlSource, names: &[Stri
     ) {
         on_source(edits, i, move |s| s.base_url_env = v);
     }
-    if let Some(v) = field(ui, "Chemin", "Chemin de la collection, commençant par /.", |ui| {
-        commit_entry(ui, (id, "path"), &src.path, true, "/articles", false)
-    }) {
+    if let Some(v) = field(
+        ui,
+        "Chemin",
+        "Chemin de la collection, commençant par /.",
+        |ui| commit_entry(ui, (id, "path"), &src.path, true, "/articles", false),
+    ) {
         on_source(edits, i, move |s| s.path = v);
     }
     let mut keys = vec!["—".to_string()];
@@ -648,18 +670,37 @@ fn source(ui: &mut Ui, sname: &str, i: usize, src: &GraphqlSource, names: &[Stri
         ui,
         "Rôles",
         "Rôles autorisés à lire ce type, séparés par des virgules. Vide : tout appelant connecté.",
-        |ui| commit_entry(ui, (id, "roles"), &list_text(&src.roles), true, "tous", true),
+        |ui| {
+            commit_entry(
+                ui,
+                (id, "roles"),
+                &list_text(&src.roles),
+                true,
+                "tous",
+                true,
+            )
+        },
     ) {
         on_source(edits, i, move |s| s.roles = list_of(&v));
     }
 
     // ---- fields ----
-    sub(ui, "Champs (propriétés JSON de la réponse) : nom, type, nul possible, valeurs d’énumération (amont=NOM)");
+    sub(
+        ui,
+        "Champs (propriétés JSON de la réponse) : nom, type, nul possible, valeurs d’énumération (amont=NOM)",
+    );
     let types = type_names();
     for (fi, f) in src.fields.iter().enumerate() {
         line(ui, |ui| {
             let w = ui.available_width();
-            if let Some(v) = entry(ui, (id, "f-name", fi), &f.name, (w * 0.30).floor(), 0.0, "nom") {
+            if let Some(v) = entry(
+                ui,
+                (id, "f-name", fi),
+                &f.name,
+                (w * 0.30).floor(),
+                0.0,
+                "nom",
+            ) {
                 on_source(edits, i, move |s| s.fields[fi].name = v);
             }
             if let Some(v) = pick(ui, (id, "f-type", fi), &types, &type_name(f.ty), 104.0) {
@@ -672,7 +713,14 @@ fn source(ui: &mut Ui, sname: &str, i: usize, src: &GraphqlSource, names: &[Stri
             if let Some(on) = widgets::check(ui, f.nullable, "nul") {
                 on_source(edits, i, move |s| s.fields[fi].nullable = on);
             }
-            if let Some(v) = entry(ui, (id, "f-values", fi), &map_text(&f.values), 0.0, 32.0, "entree=ENTREE") {
+            if let Some(v) = entry(
+                ui,
+                (id, "f-values", fi),
+                &map_text(&f.values),
+                0.0,
+                32.0,
+                "entree=ENTREE",
+            ) {
                 on_source(edits, i, move |s| s.fields[fi].values = map_of(&v));
             }
             if icon_btn(ui, "trash", "Supprimer le champ", true).clicked() {
@@ -696,22 +744,51 @@ fn source(ui: &mut Ui, sname: &str, i: usize, src: &GraphqlSource, names: &[Stri
     }
 
     // ---- relations ----
-    sub(ui, "Relations : champ → source cible, où cible.champ = ce champ ; liste ; paramètre de lot ; paramètres fixes");
+    sub(
+        ui,
+        "Relations : champ → source cible, où cible.champ = ce champ ; liste ; paramètre de lot ; paramètres fixes",
+    );
     let own: Vec<String> = src.fields.iter().map(|f| f.name.clone()).collect();
     for (ri, r) in src.relations.iter().enumerate() {
         line(ui, |ui| {
             let w = ui.available_width();
-            if let Some(v) = entry(ui, (id, "r-field", ri), &r.field, (w * 0.24).floor(), 0.0, "champ") {
+            if let Some(v) = entry(
+                ui,
+                (id, "r-field", ri),
+                &r.field,
+                (w * 0.24).floor(),
+                0.0,
+                "champ",
+            ) {
                 on_source(edits, i, move |s| s.relations[ri].field = v);
             }
-            if let Some(v) = pick(ui, (id, "r-target", ri), names, &r.target, (w * 0.24).floor()) {
+            if let Some(v) = pick(
+                ui,
+                (id, "r-target", ri),
+                names,
+                &r.target,
+                (w * 0.24).floor(),
+            ) {
                 on_source(edits, i, move |s| s.relations[ri].target = v);
             }
-            if let Some(v) = entry(ui, (id, "r-tfield", ri), &r.target_field, (w * 0.2).floor(), 0.0, "champ cible") {
+            if let Some(v) = entry(
+                ui,
+                (id, "r-tfield", ri),
+                &r.target_field,
+                (w * 0.2).floor(),
+                0.0,
+                "champ cible",
+            ) {
                 on_source(edits, i, move |s| s.relations[ri].target_field = v);
             }
             ui.label(RichText::new("=").color(FAINT));
-            if let Some(v) = pick(ui, (id, "r-via", ri), &own, &r.via, (ui.available_width() - 32.0).max(60.0)) {
+            if let Some(v) = pick(
+                ui,
+                (id, "r-via", ri),
+                &own,
+                &r.via,
+                (ui.available_width() - 32.0).max(60.0),
+            ) {
                 on_source(edits, i, move |s| s.relations[ri].via = v);
             }
             if icon_btn(ui, "trash", "Supprimer la relation", true).clicked() {
@@ -736,7 +813,14 @@ fn source(ui: &mut Ui, sname: &str, i: usize, src: &GraphqlSource, names: &[Stri
             ) {
                 on_source(edits, i, move |s| s.relations[ri].batch_param = some(v));
             }
-            if let Some(v) = entry(ui, (id, "r-fixed", ri), &map_text(&r.fixed_params), 0.0, 0.0, "archive=tous") {
+            if let Some(v) = entry(
+                ui,
+                (id, "r-fixed", ri),
+                &map_text(&r.fixed_params),
+                0.0,
+                0.0,
+                "archive=tous",
+            ) {
                 on_source(edits, i, move |s| s.relations[ri].fixed_params = map_of(&v));
             }
         });
@@ -767,15 +851,28 @@ fn source(ui: &mut Ui, sname: &str, i: usize, src: &GraphqlSource, names: &[Stri
     for (ci, c) in src.computed.iter().enumerate() {
         line(ui, |ui| {
             let w = ui.available_width();
-            if let Some(v) = entry(ui, (id, "c-name", ci), &c.name, (w * 0.26).floor(), 0.0, "nom") {
+            if let Some(v) = entry(
+                ui,
+                (id, "c-name", ci),
+                &c.name,
+                (w * 0.26).floor(),
+                0.0,
+                "nom",
+            ) {
                 on_source(edits, i, move |s| s.computed[ci].name = v);
             }
             let (now, operands, hint) = match &c.kind {
-                GraphqlComputedKind::Product { fields } => ("produit", list_text(fields), "champ, champ"),
+                GraphqlComputedKind::Product { fields } => {
+                    ("produit", list_text(fields), "champ, champ")
+                }
                 GraphqlComputedKind::Ratio {
                     numerator,
                     denominator,
-                } => ("ratio", format!("{numerator}, {denominator}"), "numérateur, dénominateur"),
+                } => (
+                    "ratio",
+                    format!("{numerator}, {denominator}"),
+                    "numérateur, dénominateur",
+                ),
                 GraphqlComputedKind::Sum {
                     relation,
                     field,
@@ -790,7 +887,9 @@ fn source(ui: &mut Ui, sname: &str, i: usize, src: &GraphqlSource, names: &[Stri
                     ),
                     "relation, champ, [fois]",
                 ),
-                GraphqlComputedKind::DaysUntil { field } => ("jours restants", field.clone(), "champ date"),
+                GraphqlComputedKind::DaysUntil { field } => {
+                    ("jours restants", field.clone(), "champ date")
+                }
             };
             let picked = pick(ui, (id, "c-kind", ci), &kinds, now, 124.0);
             let typed = entry(ui, (id, "c-operands", ci), &operands, 0.0, 32.0, hint);
@@ -843,7 +942,11 @@ fn roots(app: &mut App, ui: &mut Ui, svc: &Service, edits: &Edits) {
     );
     let names: Vec<String> = svc.graphql_sources.iter().map(|s| s.name.clone()).collect();
     for (i, root) in svc.graphql_roots.iter().enumerate() {
-        let summary = format!("{} argument(s) · {} bloc(s)", root.args.len(), root.blocks.len());
+        let summary = format!(
+            "{} argument(s) · {} bloc(s)",
+            root.args.len(),
+            root.blocks.len()
+        );
         super::common::card(
             app,
             ui,
@@ -886,7 +989,14 @@ fn on_root(edits: &Edits, i: usize, change: impl FnOnce(&mut GraphqlRoot) + 'sta
     });
 }
 
-fn root_body(ui: &mut Ui, sname: &str, i: usize, root: &GraphqlRoot, names: &[String], edits: &Edits) {
+fn root_body(
+    ui: &mut Ui,
+    sname: &str,
+    i: usize,
+    root: &GraphqlRoot,
+    names: &[String],
+    edits: &Edits,
+) {
     let id = ("gql-root", sname, i);
     if let Some(v) = field(ui, "Champ", "Nom du champ de Query (camelCase).", |ui| {
         commit_entry(ui, (id, "name"), &root.name, true, "tableauDeBord", false)
@@ -895,12 +1005,22 @@ fn root_body(ui: &mut Ui, sname: &str, i: usize, root: &GraphqlRoot, names: &[St
     }
 
     // ---- arguments ----
-    sub(ui, "Arguments : nom, type, valeur par défaut, optionnel (sans défaut : le paramètre n’est pas envoyé)");
+    sub(
+        ui,
+        "Arguments : nom, type, valeur par défaut, optionnel (sans défaut : le paramètre n’est pas envoyé)",
+    );
     let types = type_names();
     for (ai, a) in root.args.iter().enumerate() {
         line(ui, |ui| {
             let w = ui.available_width();
-            if let Some(v) = entry(ui, (id, "a-name", ai), &a.name, (w * 0.3).floor(), 0.0, "nom") {
+            if let Some(v) = entry(
+                ui,
+                (id, "a-name", ai),
+                &a.name,
+                (w * 0.3).floor(),
+                0.0,
+                "nom",
+            ) {
                 on_root(edits, i, move |r| r.args[ai].name = v);
             }
             if let Some(v) = pick(ui, (id, "a-type", ai), &types, &type_name(a.ty), 104.0) {
@@ -913,7 +1033,14 @@ fn root_body(ui: &mut Ui, sname: &str, i: usize, root: &GraphqlRoot, names: &[St
             if let Some(on) = widgets::check(ui, a.optional, "optionnel") {
                 on_root(edits, i, move |r| r.args[ai].optional = on);
             }
-            if let Some(v) = entry(ui, (id, "a-default", ai), a.default.as_deref().unwrap_or(""), 0.0, 32.0, "défaut") {
+            if let Some(v) = entry(
+                ui,
+                (id, "a-default", ai),
+                a.default.as_deref().unwrap_or(""),
+                0.0,
+                32.0,
+                "défaut",
+            ) {
                 on_root(edits, i, move |r| r.args[ai].default = some(v));
             }
             if icon_btn(ui, "trash", "Supprimer l’argument", true).clicked() {
@@ -937,7 +1064,10 @@ fn root_body(ui: &mut Ui, sname: &str, i: usize, root: &GraphqlRoot, names: &[St
     }
 
     // ---- guard ----
-    sub(ui, "Garde : lue avant tout ; un refus ou un 404 arrête la requête entière");
+    sub(
+        ui,
+        "Garde : lue avant tout ; un refus ou un 404 arrête la requête entière",
+    );
     line(ui, |ui| {
         let mut options = vec!["—".to_string()];
         options.extend(names.iter().cloned());
@@ -963,14 +1093,30 @@ fn root_body(ui: &mut Ui, sname: &str, i: usize, root: &GraphqlRoot, names: &[St
     });
 
     // ---- blocks ----
-    sub(ui, "Blocs : champ, source, liste ; chemin propre ({arg}) ; paramètres (param=argument) ; paramètres fixes");
+    sub(
+        ui,
+        "Blocs : champ, source, liste ; chemin propre ({arg}) ; paramètres (param=argument) ; paramètres fixes",
+    );
     for (bi, b) in root.blocks.iter().enumerate() {
         line(ui, |ui| {
             let w = ui.available_width();
-            if let Some(v) = entry(ui, (id, "b-field", bi), &b.field, (w * 0.34).floor(), 0.0, "champ") {
+            if let Some(v) = entry(
+                ui,
+                (id, "b-field", bi),
+                &b.field,
+                (w * 0.34).floor(),
+                0.0,
+                "champ",
+            ) {
                 on_root(edits, i, move |r| r.blocks[bi].field = v);
             }
-            if let Some(v) = pick(ui, (id, "b-source", bi), names, &b.source, (w * 0.34).floor()) {
+            if let Some(v) = pick(
+                ui,
+                (id, "b-source", bi),
+                names,
+                &b.source,
+                (w * 0.34).floor(),
+            ) {
                 on_root(edits, i, move |r| r.blocks[bi].source = v);
             }
             if let Some(on) = widgets::check(ui, b.many, "liste") {
@@ -987,13 +1133,34 @@ fn root_body(ui: &mut Ui, sname: &str, i: usize, root: &GraphqlRoot, names: &[St
         line(ui, |ui| {
             ui.add_space(14.0);
             let w = ui.available_width();
-            if let Some(v) = entry(ui, (id, "b-path", bi), b.path.as_deref().unwrap_or(""), (w * 0.32).floor(), 0.0, "chemin propre") {
+            if let Some(v) = entry(
+                ui,
+                (id, "b-path", bi),
+                b.path.as_deref().unwrap_or(""),
+                (w * 0.32).floor(),
+                0.0,
+                "chemin propre",
+            ) {
                 on_root(edits, i, move |r| r.blocks[bi].path = some(v));
             }
-            if let Some(v) = entry(ui, (id, "b-params", bi), &map_text(&b.params), (w * 0.34).floor(), 0.0, "page=page") {
+            if let Some(v) = entry(
+                ui,
+                (id, "b-params", bi),
+                &map_text(&b.params),
+                (w * 0.34).floor(),
+                0.0,
+                "page=page",
+            ) {
                 on_root(edits, i, move |r| r.blocks[bi].params = map_of(&v));
             }
-            if let Some(v) = entry(ui, (id, "b-fixed", bi), &map_text(&b.fixed_params), 0.0, 0.0, "archive=tous") {
+            if let Some(v) = entry(
+                ui,
+                (id, "b-fixed", bi),
+                &map_text(&b.fixed_params),
+                0.0,
+                0.0,
+                "archive=tous",
+            ) {
                 on_root(edits, i, move |r| r.blocks[bi].fixed_params = map_of(&v));
             }
         });
@@ -1015,21 +1182,51 @@ fn root_body(ui: &mut Ui, sname: &str, i: usize, root: &GraphqlRoot, names: &[St
     }
 
     // ---- totals ----
-    sub(ui, "Totaux sur un bloc liste : nom, bloc, champ (vide : compte les lignes), fois");
+    sub(
+        ui,
+        "Totaux sur un bloc liste : nom, bloc, champ (vide : compte les lignes), fois",
+    );
     let blocks: Vec<String> = root.blocks.iter().map(|b| b.field.clone()).collect();
     for (ti, t) in root.sums.iter().enumerate() {
         line(ui, |ui| {
             let w = ui.available_width();
-            if let Some(v) = entry(ui, (id, "s-name", ti), &t.name, (w * 0.26).floor(), 0.0, "nom") {
+            if let Some(v) = entry(
+                ui,
+                (id, "s-name", ti),
+                &t.name,
+                (w * 0.26).floor(),
+                0.0,
+                "nom",
+            ) {
                 on_root(edits, i, move |r| r.sums[ti].name = v);
             }
-            if let Some(v) = pick(ui, (id, "s-block", ti), &blocks, &t.block, (w * 0.26).floor()) {
+            if let Some(v) = pick(
+                ui,
+                (id, "s-block", ti),
+                &blocks,
+                &t.block,
+                (w * 0.26).floor(),
+            ) {
                 on_root(edits, i, move |r| r.sums[ti].block = v);
             }
-            if let Some(v) = entry(ui, (id, "s-field", ti), &t.field, (w * 0.2).floor(), 0.0, "champ") {
+            if let Some(v) = entry(
+                ui,
+                (id, "s-field", ti),
+                &t.field,
+                (w * 0.2).floor(),
+                0.0,
+                "champ",
+            ) {
                 on_root(edits, i, move |r| r.sums[ti].field = v.trim().to_string());
             }
-            if let Some(v) = entry(ui, (id, "s-times", ti), t.times.as_deref().unwrap_or(""), 0.0, 32.0, "fois") {
+            if let Some(v) = entry(
+                ui,
+                (id, "s-times", ti),
+                t.times.as_deref().unwrap_or(""),
+                0.0,
+                32.0,
+                "fois",
+            ) {
                 on_root(edits, i, move |r| r.sums[ti].times = some(v));
             }
             if icon_btn(ui, "trash", "Supprimer le total", true).clicked() {
@@ -1059,7 +1256,10 @@ fn root_body(ui: &mut Ui, sname: &str, i: usize, root: &GraphqlRoot, names: &[St
 fn schema(app: &mut App, ui: &mut Ui, svc: &Service) {
     heading(ui, "Schéma généré");
     if !svc.graphql {
-        small(ui, "Rien n’est généré tant que le service n’expose pas de GraphQL.");
+        small(
+            ui,
+            "Rien n’est généré tant que le service n’expose pas de GraphQL.",
+        );
         return;
     }
     let analysis = app.analysis();
@@ -1131,10 +1331,16 @@ mod tests {
 
     #[test]
     fn lists_and_maps_are_typed_as_text() {
-        assert_eq!(list_of(" admin, , gestionnaire "), ["admin", "gestionnaire"]);
+        assert_eq!(
+            list_of(" admin, , gestionnaire "),
+            ["admin", "gestionnaire"]
+        );
         let map = map_of("page=page, taille = size, sans, =x");
         assert_eq!(map_text(&map), "page=page, taille=size");
-        assert_eq!(type_of(&type_name(ColumnType::Int64)), Some(ColumnType::Int64));
+        assert_eq!(
+            type_of(&type_name(ColumnType::Int64)),
+            Some(ColumnType::Int64)
+        );
         assert!(type_names().iter().all(|n| type_of(n).is_some()));
     }
 }

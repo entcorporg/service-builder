@@ -308,26 +308,43 @@ fn the_fields_that_shape_a_step_are_drawn() {
         let set: Vec<(&str, Value)> = match kind.as_str() {
             "sql" if step.get("op").and_then(Value::as_str) == Some("aggregate") => vec![
                 ("groupBy", every_kind.clone()),
-                ("measures", json!([{"field": "n", "func": "sum", "expr": column, "filter": compare}])),
+                (
+                    "measures",
+                    json!([{"field": "n", "func": "sum", "expr": column, "filter": compare}]),
+                ),
             ],
             "sql" if step.get("op").is_none_or(|op| op == "select") => {
                 let table = step["table"].clone();
                 vec![
                     ("computed", every_kind.clone()),
-                    ("aggregates", json!([{"field": "n", "func": "avg", "table": table, "on": [{"column": "id", "refColumn": "id"}],
-                        "expr": column, "where": [], "filter": compare}])),
-                    ("children", json!([{"field": "rows", "table": table, "on": [{"column": "id", "refColumn": "id"}], "columns": ["id"],
+                    (
+                        "aggregates",
+                        json!([{"field": "n", "func": "avg", "table": table, "on": [{"column": "id", "refColumn": "id"}],
+                        "expr": column, "where": [], "filter": compare}]),
+                    ),
+                    (
+                        "children",
+                        json!([{"field": "rows", "table": table, "on": [{"column": "id", "refColumn": "id"}], "columns": ["id"],
                         "orderBy": "id", "computed": every_kind, "children": [
                             {"field": "more", "table": table, "on": [], "columns": []}
-                        ]}])),
+                        ]}]),
+                    ),
                 ]
             }
-            "callRpc" | "httpCall" => vec![("circuit", json!({"failures": 3, "windowSecs": 10, "openSecs": 20}))],
+            "callRpc" | "httpCall" => vec![(
+                "circuit",
+                json!({"failures": 3, "windowSecs": 10, "openSecs": 20}),
+            )],
             "checkQuota" => vec![("period", json!("day"))],
-            "verifyPassword" | "totpVerify" | "recoveryCodeUse" => vec![("onFail", on_fail.clone())],
+            "verifyPassword" | "totpVerify" | "recoveryCodeUse" => {
+                vec![("onFail", on_fail.clone())]
+            }
             "refreshRotate" => vec![("onReplay", on_fail.clone())],
             "passwordStrength" => vec![("inputs", json!([{"kind": "path", "path": ""}]))],
-            "verifyJwt" => vec![("otherIssuer", json!({"issuer": "x", "status": 403, "message": "m"}))],
+            "verifyJwt" => vec![(
+                "otherIssuer",
+                json!({"issuer": "x", "status": 403, "message": "m"}),
+            )],
             _ => vec![],
         };
         for (key, value) in set {
@@ -337,9 +354,20 @@ fn the_fields_that_shape_a_step_are_drawn() {
     });
     // The example has a step for each of them: nothing here is drawn by chance.
     for wanted in [
-        "sql.computed", "sql.aggregates", "sql.children", "sql.groupBy", "sql.measures", "callRpc.circuit",
-        "httpCall.circuit", "checkQuota.period", "verifyPassword.onFail", "totpVerify.onFail", "recoveryCodeUse.onFail",
-        "refreshRotate.onReplay", "passwordStrength.inputs", "verifyJwt.otherIssuer",
+        "sql.computed",
+        "sql.aggregates",
+        "sql.children",
+        "sql.groupBy",
+        "sql.measures",
+        "callRpc.circuit",
+        "httpCall.circuit",
+        "checkQuota.period",
+        "verifyPassword.onFail",
+        "totpVerify.onFail",
+        "recoveryCodeUse.onFail",
+        "refreshRotate.onReplay",
+        "passwordStrength.inputs",
+        "verifyJwt.otherIssuer",
     ] {
         assert!(seen.contains(wanted), "no step of the example has {wanted}");
     }

@@ -1078,7 +1078,9 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
         c.line("pub type SendTrace = fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>;");
         c.blank();
         c.open("fn send_trace(mut request: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>");
-        c.open("if let Some(value) = eda_runtime::trace::traceparent().and_then(|t| t.parse().ok())");
+        c.open(
+            "if let Some(value) = eda_runtime::trace::traceparent().and_then(|t| t.parse().ok())",
+        );
         c.line("request.metadata_mut().insert(eda_runtime::trace::HEADER, value);");
         c.close();
         c.line("Ok(request)");

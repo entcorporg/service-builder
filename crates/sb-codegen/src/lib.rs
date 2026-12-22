@@ -522,9 +522,7 @@ mod tests {
         let notifications = file(&files, "services/notifications/src/flows/consumers.rs");
         assert!(notifications.contains("ctx.orders.clone().cancel_order("));
         let ctx = file(&files, "services/notifications/src/app/ctx.rs");
-        assert!(
-            ctx.contains("pub orders: pb::orders_client::OrdersClient<Traced>")
-        );
+        assert!(ctx.contains("pub orders: pb::orders_client::OrdersClient<Traced>"));
         assert!(ctx.contains("ORDERS_URL"));
     }
 
@@ -534,14 +532,22 @@ mod tests {
         let files = generate(&sample::orders()).unwrap();
         // HTTP: the outermost layer, so that the whole handling of the request is in its span.
         let http = file(&files, "services/orders/src/transport/http/mod.rs");
-        assert!(http.contains(".layer(axum::middleware::from_fn(traced))\n        .with_state(ctx);"), "{http}");
+        assert!(
+            http.contains(".layer(axum::middleware::from_fn(traced))\n        .with_state(ctx);"),
+            "{http}"
+        );
         assert!(http.contains("next.run(request).instrument(trace.span()).await"));
         assert!(http.contains("response.headers_mut().insert(eda_runtime::trace::HEADER, value);"));
         // gRPC in: the flow and the log of its failure are in the span.
         let grpc = file(&files, "services/orders/src/transport/grpc.rs");
         assert!(grpc.contains("let trace = trace_of(&request);"));
-        assert!(grpc.contains(".instrument(trace.span())\n        .await"), "{grpc}");
-        assert!(grpc.find("failed: {e:#}").unwrap() < grpc.find(".instrument(trace.span())").unwrap());
+        assert!(
+            grpc.contains(".instrument(trace.span())\n        .await"),
+            "{grpc}"
+        );
+        assert!(
+            grpc.find("failed: {e:#}").unwrap() < grpc.find(".instrument(trace.span())").unwrap()
+        );
         // gRPC out: every call of another service sends the trace.
         let ctx = file(&files, "services/notifications/src/app/ctx.rs");
         assert!(ctx.contains("OrdersClient::with_interceptor("));
@@ -554,7 +560,12 @@ mod tests {
         assert!(runtime("http_client").contains("crate::trace::traceparent()"));
         assert!(runtime("metrics").contains("trace_id: crate::trace::current()"));
         // No task of the runtime is spawned for a request without its span.
-        assert!(runtime("crypto").matches("spawn_blocking(crate::trace::blocking(").count() == 2);
+        assert!(
+            runtime("crypto")
+                .matches("spawn_blocking(crate::trace::blocking(")
+                .count()
+                == 2
+        );
     }
 
     #[test]

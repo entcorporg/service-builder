@@ -8,17 +8,16 @@ use eframe::egui::{self, Frame, Margin, RichText, Stroke, Ui};
 use sb_app::scope::Var;
 use sb_model::{
     CircuitConfig, CmpOp, Expr, FailAs, FailPublish, OnFail, OtherIssuer, PdfAlign, PdfColumn,
-    SqlAggFunc,
-    SqlAggregate, SqlArith, SqlBucket, SqlCase, SqlChild, SqlComputed, SqlCondition, SqlExpr,
-    SqlJoin, SqlJoinOn, SqlMeasure, SqlSort, Table, UsagePeriod,
+    SqlAggFunc, SqlAggregate, SqlArith, SqlBucket, SqlCase, SqlChild, SqlComputed, SqlCondition,
+    SqlExpr, SqlJoin, SqlJoinOn, SqlMeasure, SqlSort, Table, UsagePeriod,
 };
 use serde_json::{Value, json};
 
 use super::assignments::{assignments, expr_editor, pick, sql_expr_editor};
 use super::common::{commit_entry, icon_btn, link};
 use super::stepjson::{
-    OPS, PDF_ALIGNS, Query, STATUSES, column_as, columns_ticks, conditions, fill, joins, parse, push, small,
-    status_words, then_by,
+    OPS, PDF_ALIGNS, Query, STATUSES, column_as, columns_ticks, conditions, fill, joins, parse,
+    push, small, status_words, then_by,
 };
 use crate::app::App;
 use crate::theme::*;
@@ -173,13 +172,28 @@ pub fn circuit(ui: &mut Ui, id: egui::Id, text: &str) -> Option<String> {
     }
     let c = current?;
     let mut next = c;
-    if let Some(n) = number(ui, id.with("failures"), "Échecs qui ouvrent le circuit", c.failures) {
+    if let Some(n) = number(
+        ui,
+        id.with("failures"),
+        "Échecs qui ouvrent le circuit",
+        c.failures,
+    ) {
         next.failures = n;
     }
-    if let Some(n) = number(ui, id.with("window"), "Comptés sur (secondes)", c.window_secs) {
+    if let Some(n) = number(
+        ui,
+        id.with("window"),
+        "Comptés sur (secondes)",
+        c.window_secs,
+    ) {
         next.window_secs = n;
     }
-    if let Some(n) = number(ui, id.with("open"), "Circuit ouvert pendant (secondes)", c.open_secs) {
+    if let Some(n) = number(
+        ui,
+        id.with("open"),
+        "Circuit ouvert pendant (secondes)",
+        c.open_secs,
+    ) {
         next.open_secs = n;
     }
     (next != c).then(|| push(&next))
@@ -203,12 +217,8 @@ pub fn period(ui: &mut Ui, id: egui::Id, text: &str) -> Option<String> {
         .find(|(_, p)| *p == now)
         .map_or("", |(w, _)| *w);
     let w = ui.available_width();
-    pick(ui, id.with("period"), shown, &words, w).and_then(|v| {
-        PERIODS
-            .iter()
-            .find(|(w, _)| *w == v)
-            .map(|(_, p)| push(p))
-    })
+    pick(ui, id.with("period"), shown, &words, w)
+        .and_then(|v| PERIODS.iter().find(|(w, _)| *w == v).map(|(_, p)| push(p)))
 }
 
 // ---- a list of values ----
@@ -273,12 +283,11 @@ fn with_row_item(app: &App, vars: &[Var], step: &Value) -> Vec<Var> {
         _ => Some("string".to_string()),
     };
     match element.as_deref() {
-        Some(
-            scalar @ ("string" | "bool" | "int32" | "int64" | "float" | "double" | "uuid"),
-        ) => out.push(Var {
-            path: item.to_string(),
-            ty: scalar.to_string(),
-        }),
+        Some(scalar @ ("string" | "bool" | "int32" | "int64" | "float" | "double" | "uuid")) => out
+            .push(Var {
+                path: item.to_string(),
+                ty: scalar.to_string(),
+            }),
         // A schema: its fields, as the scope lists those of `input`.
         Some(schema) => {
             for v in sb_app::scope::variables(&app.project(), Some(schema), &[]) {
@@ -371,8 +380,12 @@ pub fn pdf_columns(
                     column.align = align;
                     changed = true;
                 }
-                if let Some(v) = number(ui, id.with(("weight", i)), "Part de la largeur", column.weight)
-                {
+                if let Some(v) = number(
+                    ui,
+                    id.with(("weight", i)),
+                    "Part de la largeur",
+                    column.weight,
+                ) {
                     column.weight = v;
                     changed = true;
                 }
@@ -455,9 +468,14 @@ pub fn on_fail(
             }
             if let Some(topic) = project.topic(&p.topic) {
                 small(ui, "Contenu de l’événement");
-                if let Some(change) =
-                    assignments(app, ui, id.with("payload"), &topic.message, &p.payload, vars)
-                {
+                if let Some(change) = assignments(
+                    app,
+                    ui,
+                    id.with("payload"),
+                    &topic.message,
+                    &p.payload,
+                    vars,
+                ) {
                     let mut payload = p.payload.clone();
                     change(&mut payload);
                     next.publish = Some(FailPublish {
@@ -527,13 +545,24 @@ pub fn other_issuer(ui: &mut Ui, id: egui::Id, text: &str) -> Option<String> {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         small(ui, "Émetteur (iss)");
-        if let Some(v) = commit_entry(ui, id.with("issuer"), &o.issuer, true, "auth-restricted", false) {
+        if let Some(v) = commit_entry(
+            ui,
+            id.with("issuer"),
+            &o.issuer,
+            true,
+            "auth-restricted",
+            false,
+        ) {
             next.issuer = v;
         }
     });
-    if let Some((status, message, code)) =
-        refusal(ui, id.with("answer"), o.status, &o.message, o.code.as_deref())
-    {
+    if let Some((status, message, code)) = refusal(
+        ui,
+        id.with("answer"),
+        o.status,
+        &o.message,
+        o.code.as_deref(),
+    ) {
         next.status = status;
         next.message = message;
         next.code = code;
@@ -711,7 +740,16 @@ pub fn sql_expr(
                 }
                 SqlExpr::Value { value } => {
                     let edited = fill(ui, 0.0, |ui| {
-                        sql_expr_editor(app, ui, (id, "value"), None, false, Some(value), vars, true)
+                        sql_expr_editor(
+                            app,
+                            ui,
+                            (id, "value"),
+                            None,
+                            false,
+                            Some(value),
+                            vars,
+                            true,
+                        )
                     });
                     if let Some(Some(v)) = edited {
                         out = Some(SqlExpr::Value { value: v });
@@ -748,8 +786,12 @@ pub fn sql_expr(
                     unit,
                     time_zone,
                 } => {
-                    let words: Vec<String> = BUCKETS.iter().map(|(w, _)| (*w).to_string()).collect();
-                    let now = BUCKETS.iter().find(|(_, u)| u == unit).map_or("jour", |(w, _)| *w);
+                    let words: Vec<String> =
+                        BUCKETS.iter().map(|(w, _)| (*w).to_string()).collect();
+                    let now = BUCKETS
+                        .iter()
+                        .find(|(_, u)| u == unit)
+                        .map_or("jour", |(w, _)| *w);
                     if let Some(v) = pick(ui, id.with("unit"), now, &words, 100.0)
                         && let Some((_, unit)) = BUCKETS.iter().find(|(w, _)| *w == v)
                     {
@@ -867,12 +909,16 @@ pub fn sql_expr(
                                 remove = Some(i);
                             }
                         });
-                        if let Some(v) = sql_expr(app, ui, id.with(("when", i)), cols, &c.when, vars) {
+                        if let Some(v) =
+                            sql_expr(app, ui, id.with(("when", i)), cols, &c.when, vars)
+                        {
                             next[i].when = v;
                             changed = true;
                         }
                         small(ui, "alors");
-                        if let Some(v) = sql_expr(app, ui, id.with(("then", i)), cols, &c.then, vars) {
+                        if let Some(v) =
+                            sql_expr(app, ui, id.with(("then", i)), cols, &c.then, vars)
+                        {
                             next[i].then = v;
                             changed = true;
                         }
@@ -950,7 +996,14 @@ pub fn computed(
         boxed(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if let Some(v) = entry(ui, id.with(("field", i)), &c.field, 0.0, 32.0, "champ du schéma (stock.disponible)") {
+                if let Some(v) = entry(
+                    ui,
+                    id.with(("field", i)),
+                    &c.field,
+                    0.0,
+                    32.0,
+                    "champ du schéma (stock.disponible)",
+                ) {
                     next[i].field = v.trim().to_string();
                     changed = true;
                 }
@@ -990,7 +1043,10 @@ const FUNCS: [(&str, SqlAggFunc); 5] = [
 
 fn func_pick(ui: &mut Ui, id: egui::Id, now: SqlAggFunc) -> Option<SqlAggFunc> {
     let words: Vec<String> = FUNCS.iter().map(|(w, _)| (*w).to_string()).collect();
-    let shown = FUNCS.iter().find(|(_, f)| *f == now).map_or("", |(w, _)| *w);
+    let shown = FUNCS
+        .iter()
+        .find(|(_, f)| *f == now)
+        .map_or("", |(w, _)| *w);
     pick(ui, id, shown, &words, 110.0)
         .and_then(|v| FUNCS.iter().find(|(w, _)| *w == v).map(|(_, f)| *f))
 }
@@ -1019,7 +1075,14 @@ pub fn measures(
                     }
                     changed = true;
                 }
-                if let Some(v) = entry(ui, id.with(("field", i)), &m.field, 0.0, 32.0, "champ du schéma") {
+                if let Some(v) = entry(
+                    ui,
+                    id.with(("field", i)),
+                    &m.field,
+                    0.0,
+                    32.0,
+                    "champ du schéma",
+                ) {
                     next[i].field = v.trim().to_string();
                     changed = true;
                 }
@@ -1027,14 +1090,32 @@ pub fn measures(
                     remove = Some(i);
                 }
             });
-            if let Some(v) = optional_sql(app, ui, id.with(("expr", i)), "Sur une valeur (obligatoire sauf pour un nombre)", cols, m.expr.as_ref(), vars) {
+            if let Some(v) = optional_sql(
+                app,
+                ui,
+                id.with(("expr", i)),
+                "Sur une valeur (obligatoire sauf pour un nombre)",
+                cols,
+                m.expr.as_ref(),
+                vars,
+            ) {
                 next[i].expr = v;
                 changed = true;
             }
-            if let Some(v) = optional_sql(app, ui, id.with(("filter", i)), "Seulement les lignes où…", cols, m.filter.as_ref(), vars) {
+            if let Some(v) = optional_sql(
+                app,
+                ui,
+                id.with(("filter", i)),
+                "Seulement les lignes où…",
+                cols,
+                m.filter.as_ref(),
+                vars,
+            ) {
                 next[i].filter = v.map(|e| match e {
                     // A filter is a boolean: a bare column becomes a comparison to fill in.
-                    SqlExpr::Column { .. } if m.filter.is_none() => of_kind("Comparaison", cols, &e),
+                    SqlExpr::Column { .. } if m.filter.is_none() => {
+                        of_kind("Comparaison", cols, &e)
+                    }
                     e => e,
                 });
                 changed = true;
@@ -1131,7 +1212,11 @@ fn first_pair(q: &Query, table: &Table) -> Vec<SqlJoinOn> {
             .collect(),
         None => vec![SqlJoinOn {
             column: q.choices().first().cloned().unwrap_or_default(),
-            ref_column: table.columns.first().map(|c| c.name.clone()).unwrap_or_default(),
+            ref_column: table
+                .columns
+                .first()
+                .map(|c| c.name.clone())
+                .unwrap_or_default(),
         }],
     }
 }
@@ -1185,30 +1270,65 @@ pub(super) fn aggregates(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 small(ui, "dans le champ");
-                if let Some(v) = entry(ui, id.with(("field", i)), &a.field, 0.0, 0.0, "champ du schéma (totaux.nb_lignes)") {
+                if let Some(v) = entry(
+                    ui,
+                    id.with(("field", i)),
+                    &a.field,
+                    0.0,
+                    0.0,
+                    "champ du schéma (totaux.nb_lignes)",
+                ) {
                     next[i].field = v.trim().to_string();
                     changed = true;
                 }
             });
-            small(ui, "Liées par : colonne de cette table = colonne de la requête");
+            small(
+                ui,
+                "Liées par : colonne de cette table = colonne de la requête",
+            );
             if let Some(v) = on_pairs(ui, id.with(("on", i)), &a.on, &parent, &cols) {
                 next[i].on = v;
                 changed = true;
             }
-            if let Some(v) = optional_sql(app, ui, id.with(("expr", i)), "Sur une valeur (obligatoire sauf pour un nombre)", &cols, a.expr.as_ref(), vars) {
+            if let Some(v) = optional_sql(
+                app,
+                ui,
+                id.with(("expr", i)),
+                "Sur une valeur (obligatoire sauf pour un nombre)",
+                &cols,
+                a.expr.as_ref(),
+                vars,
+            ) {
                 next[i].expr = v;
                 changed = true;
             }
             if let Some(sub) = Query::for_table(app, service, &a.table, &[]) {
                 small(ui, "Conditions sur ses lignes");
-                if let Some(v) = conditions(app, ui, id.with(("where", i)), Some(&sub), &push(&a.conditions), vars) {
+                if let Some(v) = conditions(
+                    app,
+                    ui,
+                    id.with(("where", i)),
+                    Some(&sub),
+                    &push(&a.conditions),
+                    vars,
+                ) {
                     next[i].conditions = parse::<Vec<SqlCondition>>(&v);
                     changed = true;
                 }
             }
-            if let Some(v) = optional_sql(app, ui, id.with(("filter", i)), "Seulement les lignes où…", &cols, a.filter.as_ref(), vars) {
+            if let Some(v) = optional_sql(
+                app,
+                ui,
+                id.with(("filter", i)),
+                "Seulement les lignes où…",
+                &cols,
+                a.filter.as_ref(),
+                vars,
+            ) {
                 next[i].filter = v.map(|e| match e {
-                    SqlExpr::Column { .. } if a.filter.is_none() => of_kind("Comparaison", &cols, &e),
+                    SqlExpr::Column { .. } if a.filter.is_none() => {
+                        of_kind("Comparaison", &cols, &e)
+                    }
                     e => e,
                 });
                 changed = true;
@@ -1266,12 +1386,23 @@ pub(super) fn children(
                 let w = ((ui.available_width() - 110.0) / 2.0).max(80.0);
                 if let Some(v) = pick(ui, id.with("table"), &c.table, &names, w) {
                     // Another table: nothing of the old one holds.
-                    let on = all.iter().find(|t| t.name == v).map(|t| first_pair(q, t)).unwrap_or_default();
+                    let on = all
+                        .iter()
+                        .find(|t| t.name == v)
+                        .map(|t| first_pair(q, t))
+                        .unwrap_or_default();
                     next[i] = blank_child(&c.field, &v, on);
                     changed = true;
                 }
                 small(ui, "dans");
-                if let Some(v) = entry(ui, id.with("field"), &c.field, 0.0, 32.0, "champ liste du schéma") {
+                if let Some(v) = entry(
+                    ui,
+                    id.with("field"),
+                    &c.field,
+                    0.0,
+                    32.0,
+                    "champ liste du schéma",
+                ) {
                     next[i].field = v.trim().to_string();
                     changed = true;
                 }
@@ -1300,7 +1431,12 @@ pub(super) fn children(
             }
             if !c.columns.is_empty() {
                 small(ui, "Noms des champs");
-                if let Some(v) = column_as(ui, id, &json!({ "columns": c.columns }), &push(&c.column_as)) {
+                if let Some(v) = column_as(
+                    ui,
+                    id,
+                    &json!({ "columns": c.columns }),
+                    &push(&c.column_as),
+                ) {
                     next[i].column_as = parse(&v);
                     changed = true;
                 }
@@ -1311,7 +1447,14 @@ pub(super) fn children(
                 changed = true;
             }
             small(ui, "Conditions");
-            if let Some(v) = conditions(app, ui, id.with("where"), Some(&sub), &push(&c.conditions), vars) {
+            if let Some(v) = conditions(
+                app,
+                ui,
+                id.with("where"),
+                Some(&sub),
+                &push(&c.conditions),
+                vars,
+            ) {
                 next[i].conditions = parse::<Vec<SqlCondition>>(&v);
                 changed = true;
             }
@@ -1339,17 +1482,41 @@ pub(super) fn children(
                 changed = true;
             }
             small(ui, "Champs calculés par la base");
-            if let Some(v) = computed(app, ui, id.with("computed"), &cols, &push(&c.computed), vars, "un champ calculé") {
+            if let Some(v) = computed(
+                app,
+                ui,
+                id.with("computed"),
+                &cols,
+                &push(&c.computed),
+                vars,
+                "un champ calculé",
+            ) {
                 next[i].computed = parse(&v);
                 changed = true;
             }
             small(ui, "Agrégats par ligne");
-            if let Some(v) = aggregates(app, ui, id.with("aggregates"), service, &sub, &push(&c.aggregates), vars) {
+            if let Some(v) = aggregates(
+                app,
+                ui,
+                id.with("aggregates"),
+                service,
+                &sub,
+                &push(&c.aggregates),
+                vars,
+            ) {
                 next[i].aggregates = parse(&v);
                 changed = true;
             }
             small(ui, "Sous-listes de ces lignes");
-            if let Some(v) = children(app, ui, id.with("children"), service, &sub, &push(&c.children), vars) {
+            if let Some(v) = children(
+                app,
+                ui,
+                id.with("children"),
+                service,
+                &sub,
+                &push(&c.children),
+                vars,
+            ) {
                 next[i].children = parse(&v);
                 changed = true;
             }
