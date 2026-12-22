@@ -1656,6 +1656,9 @@ lui). `docker compose up -d` fait le reste. Trois couches :
   `docker compose up -d`, puis `sh garage/init.sh`.
 - **L'écriture** (`sb-app/src/infra.rs`, `export_infra`, aussi `sb infra <projet> <dossier>`) : refuse un projet qui a des
   erreurs, n'écrit pas un fichier dont le contenu n'a pas changé, et tire une fois pour toutes les secrets de Garage.
+  Il note dans `.sb-infra.json` l'empreinte de ce qu'il a généré : un fichier modifié à la main (ou sans trace) est
+  conservé, la nouvelle version va dans `<fichier>.sb-new` et l'export le signale ; `sb infra … --overwrite` le
+  remplace après l'avoir copié dans `<fichier>.sb-old`.
 
 **La stack.** Kafka (KRaft, joint en `kafka:19092` par les conteneurs), PostgreSQL (une base par service, volume
 `postgres-data`), Mailpit s'il y a un service mail, DragonflyDB s'il y a un service temps réel, un `rateLimit` partagé ou une étape de cache, Garage s'il y a une étape

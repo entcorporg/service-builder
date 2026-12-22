@@ -90,8 +90,8 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "infra",
-        args: "[project.json] <dir>",
-        about: "Writes what runs the services in containers: docker-compose.yml, the override, Traefik, Garage.",
+        args: "[project.json] <dir> [--overwrite]",
+        about: "Writes what runs the services in containers: docker-compose.yml, the override, Traefik, Garage. A file edited by hand is kept (new content in <file>.sb-new) unless --overwrite.",
     },
     Command {
         name: "versions",
@@ -412,11 +412,16 @@ pub fn execute(args: &[&str], stdin: &mut dyn Read) -> Result<Done, String> {
                 code: 0,
             })
         }
-        ["infra", rest @ ..] if matches!(rest.len(), 1 | 2) => {
-            let (path, dir) = file_and_dir(rest, &project)?;
+        ["infra", rest @ ..]
+            if matches!(rest.iter().filter(|a| **a != "--overwrite").count(), 1 | 2) =>
+        {
+            let overwrite = rest.contains(&"--overwrite");
+            let mut rest = rest.to_vec();
+            rest.retain(|a| *a != "--overwrite");
+            let (path, dir) = file_and_dir(&rest, &project)?;
             let project = crate::load_project(&path)?;
             let diagnostics = sb_codegen::diagnose(&project);
-            let report = crate::infra::export_infra(&project, &dir)?;
+            let report = crate::infra::export_infra(&project, &dir, overwrite)?;
             let mut text: Vec<String> = report
                 .files
                 .iter()
@@ -426,9 +431,17 @@ pub fn execute(args: &[&str], stdin: &mut dyn Read) -> Result<Done, String> {
             for command in sb_codegen::pods::manual_commands(&project, "docker") {
                 text.push(format!("  {command}"));
             }
+            let mut err = diagnostics_text(&diagnostics);
+            if !report.kept.is_empty() {
+                err.push_str(&format!(
+                    "\nwarning: edited by hand, not replaced: {}\nmerge each `<file>.sb-new` into its file then \
+                     delete it, or run again with --overwrite (the files are copied to `<file>.sb-old`)",
+                    report.kept.join(", ")
+                ));
+            }
             Ok(Done {
                 out: text.join("\n"),
-                err: diagnostics_text(&diagnostics),
+                err,
                 code: 0,
             })
         }

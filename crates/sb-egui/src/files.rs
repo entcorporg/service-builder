@@ -83,8 +83,14 @@ pub fn export_infra(app: &mut App) {
     let project = app.state.project.clone();
     app.say("Export de l'infrastructure en cours…");
     app.spawn(
-        move || sb_app::infra::export_infra(&project, &dir),
+        move || sb_app::infra::export_infra(&project, &dir, false),
         |app, done| match done {
+            Ok(report) if !report.kept.is_empty() => app.fail(&format!(
+                "Modifiés à la main, non remplacés dans {} : {}. La nouvelle version de chacun est dans \
+                 <fichier>.sb-new (supprimez le fichier puis réexportez pour la prendre telle quelle).",
+                report.dir,
+                report.kept.join(", ")
+            )),
             Ok(report) => app.say(&format!(
                 "{} fichiers d'infrastructure écrits dans {}",
                 report.files.len(),

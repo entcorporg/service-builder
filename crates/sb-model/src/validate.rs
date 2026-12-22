@@ -480,13 +480,23 @@ impl<'a> Checker<'a> {
             for (j, f) in m.fields.iter().enumerate() {
                 let fp = format!("{base}/fields/{j}");
                 if !is_snake_ident(&f.name) {
+                    // A keyword has no other spelling: say how to keep it as the key in JSON.
+                    let hint = if m.kind == MessageKind::Api
+                        && crate::names::is_rust_keyword(&f.name)
+                    {
+                        format!(
+                            "name it `{}_value` and set \"jsonName\": \"{}\" to keep that key in JSON",
+                            f.name, f.name
+                        )
+                    } else {
+                        format!("e.g. `{}`", snake(&f.name))
+                    };
                     self.error(
                         "E_FIELD_NAME",
                         format!("{fp}/name"),
                         format!(
-                            "field name `{}` must be snake_case and not a Rust keyword (e.g. `{}`)",
-                            f.name,
-                            snake(&f.name)
+                            "field name `{}` must be snake_case and not a Rust keyword ({hint})",
+                            f.name
                         ),
                     );
                 }
@@ -8057,6 +8067,14 @@ mod tests {
 
     #[test]
     fn json_names_are_keys_and_do_not_collide() {
+        let mut keyword = sample::orders();
+        keyword.messages[0].kind = MessageKind::Api;
+        keyword.messages[0].fields[0].name = "type".into();
+        assert!(
+            validate(&keyword).iter().any(|d| {
+                d.code == "E_FIELD_NAME" && d.message.contains("\"jsonName\": \"type\"")
+            })
+        );
         let mut p = Project::new("shop");
         p.messages.push(Message {
             kind: Default::default(),

@@ -74,6 +74,9 @@ sb generate ./backend     # the Cargo workspace; an empty folder or a previous e
 sb infra ./backend        # docker-compose.yml, its override, Traefik, Garage
 ```
 
+An infrastructure file edited by hand is not replaced: merge `<file>.sb-new` into it (adding a service needs it, or
+the service is not run or routed). `--overwrite` replaces it, keeping a `<file>.sb-old`.
+
 The generated code is an output: change the project and generate again, never edit the export by hand.
 
 ## Versions
