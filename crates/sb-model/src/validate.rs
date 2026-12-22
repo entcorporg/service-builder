@@ -2427,6 +2427,7 @@ impl<'a> Checker<'a> {
         for (i, c) in conditions.iter().enumerate() {
             self.sql_where(env, scope, table, joins, c, &format!("{path}/where/{i}"));
         }
+        self.sql_filter(env, scope, path, step);
         self.tenant_in_sql(t, scope, path, step);
         if !joins.is_empty() {
             self.sql_joins(env, scope, path, step);

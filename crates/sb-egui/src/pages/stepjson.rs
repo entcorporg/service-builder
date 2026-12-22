@@ -74,7 +74,9 @@ pub fn has_editor(kind: &str, key: &str, spec_kind: &Kind, table: bool) -> bool 
             "sql",
             "columns" | "conflict" | "columnAs" | "orderBy" | "joins" | "thenBy" | "cursor",
         ) => table,
-        ("sql", "computed" | "groupBy" | "measures" | "aggregates" | "children") => table,
+        ("sql", "computed" | "groupBy" | "measures" | "aggregates" | "children" | "filter") => {
+            table
+        }
         ("callRpc" | "httpCall", "circuit") => true,
         ("checkQuota", "period") => true,
         ("verifyPassword" | "totpVerify" | "recoveryCodeUse", "onFail") => true,
@@ -137,6 +139,17 @@ pub fn structured(
         ("sql", "measures") => {
             let cols = query?.choices();
             super::stepshape::measures(app, ui, id, &cols, text, vars)
+        }
+        ("sql", "filter") => {
+            let mut cols = query?.choices();
+            // A select also names what it computes for each row.
+            if v["op"] == "select" {
+                for key in ["computed", "aggregates"] {
+                    let fields = v[key].as_array().into_iter().flatten();
+                    cols.extend(fields.filter_map(|f| f["field"].as_str().map(String::from)));
+                }
+            }
+            super::stepshape::filter(app, ui, id, &cols, text, vars)
         }
         ("sql", "aggregates") => {
             super::stepshape::aggregates(app, ui, id, service, &query?, text, vars)

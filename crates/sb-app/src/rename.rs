@@ -85,7 +85,7 @@ fn requalify_shape(
     in_query: &mut impl FnMut(&mut Value),
     in_table: &mut impl FnMut(&str, &mut Value, bool),
 ) {
-    for key in ["computed", "groupBy", "measures"] {
+    for key in ["computed", "groupBy", "measures", "filter"] {
         if let Some(v) = o.get_mut(key) {
             each_sql_column(v, in_query);
         }

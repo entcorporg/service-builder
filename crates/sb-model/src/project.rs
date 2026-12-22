@@ -2007,6 +2007,12 @@ pub enum Step {
         /// it (how many lines, the sum of their amounts), in the same query.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         aggregates: Vec<SqlAggregate>,
+        /// Select, count, aggregate: only the rows for which this boolean holds, on top of `where`: a column compared
+        /// with another (`quantity < alert_stock`). In a select it may also name a computed field or an aggregate per
+        /// row by its `field` (`on_hand < alert_stock`, `on_hand` a sum over another table). The page, `totalBind`,
+        /// `moreBind` and the cursor only see the rows kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<SqlExpr>,
         /// Select converted `into` a schema: for each row, the list of the rows of another table that point to it, read in
         /// one query for the whole page (never one per row). Each fills a repeated field of the schema.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -111,6 +111,7 @@ A JSON answer with objects in objects, lists per row and counters is built with 
 | Object per row from a joined table | `sql` select with `into`, `joins`, and `columnAs` whose names are paths: `{"suppliers.code": "supplier.code"}`. A `left` join without a match gives `null` (the field must be optional) |
 | List per row from a child table | `children: [{field, table, on, columns, ...}]` on the select: one query for the whole page, not one per row |
 | Counter or sum per row | `aggregates: [{field, func, table, on, expr?, filter?}]` (`count`, `sum`, `min`, `max`, `avg` over another table) |
+| Keep rows by two columns or by a sum per row (`stock < alert_stock`) | `filter`: a boolean `SqlExpr` on a select (also `count`, `aggregate` over columns); in a select it may name a `computed` or `aggregates` `field`. `totalBind`, `limit`, `offset` see the kept rows. Never filter in a `forEach` |
 | Computed column | `computed: [{field, expr}]`, a typed `SqlExpr` (`column`, `value`, `arith`, `compare`, `and`, `or`, `not`, `isNull`, `case`, `coalesce`, `bucket`) |
 | Global `count/countDistinct/sum/min/max` | `sql` with `op: aggregate` and `measures`, `into` a schema |
 | `GROUP BY` | `op: aggregate` with `groupBy`: a list (`many`) or, with `dictionary: true`, a `map<string, V>`. Per day in a time zone: a `bucket` key |

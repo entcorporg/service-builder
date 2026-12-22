@@ -568,6 +568,72 @@ impl Service {
     }
 }
 
+/// The name of the table that stands for the computed fields and aggregates of a select inside its `filter`.
+pub const SQL_FIELD_TABLE: &str = "__field";
+
+impl Service {
+    /// The computed fields and aggregates of `read`, as the columns a `filter` can name. One that cannot be typed is
+    /// left out (the validator says why where it is written).
+    pub fn sql_filter_fields(&self, project: &Project, scope: &Scope, read: &SqlRead) -> Table {
+        let mut fields = Table {
+            name: SQL_FIELD_TABLE.to_string(),
+            columns: Vec::new(),
+            uniques: Vec::new(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            tenant_column: None,
+            soft_delete: false,
+            renamed_from: Vec::new(),
+            dropped_columns: Vec::new(),
+            graphql_roles: Default::default(),
+        };
+        let mut push = |name: &str, ty: SqlTy| {
+            let mut column = Column::new(name, ty.ty);
+            column.nullable = ty.nullable;
+            fields.columns.push(column);
+        };
+        let resolve = self.sql_resolver(read);
+        for c in read.computed {
+            let typer = SqlTyper {
+                project,
+                scope,
+                resolve: &*resolve,
+            };
+            if let Ok(t) = typer.typed(&c.expr, None) {
+                push(&c.field, t.ty);
+            }
+        }
+        for a in read.aggregates {
+            let resolve = aggregate_resolver(self, a);
+            let typer = SqlTyper {
+                project,
+                scope,
+                resolve: &*resolve,
+            };
+            let of = a.expr.as_ref().map(|e| typer.typed(e, None)).transpose();
+            if let Ok(ty) = of.and_then(|of| aggregate_type(a.func, of.map(|t| t.ty))) {
+                push(&a.field, ty);
+            }
+        }
+        fields
+    }
+
+    /// What a name stands for in the `filter` of `read`: a column of the query, or one of `fields`. A name that is both
+    /// stands for neither.
+    pub fn sql_filter_resolver<'a>(
+        &'a self,
+        read: &SqlRead<'a>,
+        fields: &'a Table,
+    ) -> Box<SqlResolver<'a>> {
+        let columns = self.sql_resolver(read);
+        Box::new(move |name| match (columns(name), fields.column(name)) {
+            (Some(_), Some(_)) => None,
+            (None, Some(field)) => Some((fields, field, false)),
+            (column, None) => column,
+        })
+    }
+}
+
 /// The table whose absence makes a nested object null: the left-joined table that gives the first column directly
 /// under `prefix` (`supplier.` for the field `supplier`). `None`: the object is always there.
 pub fn nested_anchor<'a>(

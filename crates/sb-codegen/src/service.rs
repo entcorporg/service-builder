@@ -4940,6 +4940,7 @@ fn sql_step(
         more_bind,
         last_bind,
         conflict,
+        filter,
         // Read through `Step::sql_read` and by the `aggregate` step.
         computed: _,
         aggregates: _,
@@ -5081,6 +5082,17 @@ fn sql_step(
         where_sql.push(where_condition(
             project, scope, cond, &resolve, &qual, &mut binds,
         )?);
+    }
+    if let Some(filter) = filter {
+        let read = step
+            .sql_read()
+            .ok_or_else(|| CodegenError::Internal("not an SQL step".into()))?;
+        let ctx = sqlread::Ctx {
+            project,
+            service,
+            scope,
+        };
+        where_sql.push(sqlread::row_filter(&ctx, &read, filter, &mut binds)?);
     }
     if live_only {
         where_sql.push(format!(

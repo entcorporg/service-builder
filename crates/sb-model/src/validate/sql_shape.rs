@@ -59,11 +59,19 @@ impl Checker<'_> {
             group_by,
             measures,
             dictionary,
+            filter,
             ..
         } = step
         else {
             return;
         };
+        if filter.is_some() && !matches!(op, SqlOp::Select | SqlOp::Count | SqlOp::Aggregate) {
+            self.error(
+                "E_SQL_FILTER_OP",
+                format!("{path}/filter"),
+                "a filter only exists in a select, a count or an aggregate: an update or a delete uses `where`",
+            );
+        }
         if *op != SqlOp::Select
             && (!computed.is_empty() || !aggregates.is_empty() || !children.is_empty())
         {
@@ -80,6 +88,45 @@ impl Checker<'_> {
                 path,
                 "groups, measures and a dictionary only exist in an `aggregate` step",
             );
+        }
+    }
+
+    /// The `filter` of a step: a boolean over the columns of the query and, in a select, its computed fields and
+    /// aggregates per row.
+    pub(super) fn sql_filter(&mut self, env: &Env, scope: &Scope, path: &str, step: &Step) {
+        let Step::Sql {
+            op,
+            filter: Some(filter),
+            ..
+        } = step
+        else {
+            return;
+        };
+        let Some(mut read) = step.sql_read() else {
+            return;
+        };
+        match op {
+            SqlOp::Select => {}
+            // Computed fields there are refused on their own: they would give names that mean nothing.
+            SqlOp::Count | SqlOp::Aggregate => (read.computed, read.aggregates) = (&[], &[]),
+            _ => return,
+        }
+        let fields = env.service.sql_filter_fields(self.project, scope, &read);
+        let resolve = env.service.sql_filter_resolver(&read, &fields);
+        let typer = SqlTyper {
+            project: self.project,
+            scope,
+            resolve: &*resolve,
+        };
+        if let Err(mut why) = typer.boolean(filter) {
+            let columns = env.service.sql_resolver(&read);
+            if let Some(both) = fields.columns.iter().find(|f| columns(&f.name).is_some()) {
+                why.push_str(&format!(
+                    " (`{}` is both a column of the query and a field the select computes: rename the field)",
+                    both.name
+                ));
+            }
+            self.error("E_SQL_EXPR", format!("{path}/filter"), why);
         }
     }
 
@@ -883,6 +930,42 @@ mod tests {
                 computed[0].expr = expr;
             }
         })
+    }
+
+    /// Gives the list of the showcase a `filter`, after `change`.
+    fn with_filter(filter: SqlExpr, change: impl FnOnce(&mut Step)) -> Vec<String> {
+        broken(|p| {
+            let s = step(p, "n7");
+            if let Step::Sql { filter: f, .. } = s {
+                *f = Some(filter);
+            }
+            change(s);
+        })
+    }
+
+    #[test]
+    fn a_filter_names_columns_and_the_fields_of_the_row() {
+        let late = || column("is_late");
+        assert_eq!(with_filter(late(), |_| {}), Vec::<String>::new());
+        // An unknown name, and something that is not a boolean.
+        for expr in [compare(column("nope"), value(json!(1))), column("po_id")] {
+            assert_eq!(with_filter(expr, |_| {}), ["E_SQL_EXPR"]);
+        }
+        // A field that has the name of a column of the query cannot be told apart from it.
+        let codes = with_filter(compare(column("status"), value(json!("x"))), |s| {
+            if let Step::Sql { computed, .. } = s {
+                let mut same = computed[0].clone();
+                same.field = "status".into();
+                computed.push(same);
+            }
+        });
+        assert!(codes.contains(&"E_SQL_EXPR".to_string()), "{codes:?}");
+        let codes = with_filter(late(), |s| {
+            if let Step::Sql { op, .. } = s {
+                *op = SqlOp::Delete;
+            }
+        });
+        assert!(codes.contains(&"E_SQL_FILTER_OP".to_string()), "{codes:?}");
     }
 
     #[test]

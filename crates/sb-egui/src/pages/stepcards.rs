@@ -428,6 +428,7 @@ fn field_name(key: &str) -> String {
         "moreBind" => "Page suivante ? : variable (oui/non)",
         "lastBind" => "Dernière ligne : variable",
         "conflict" => "Clé en conflit (mise à jour si elle existe)",
+        "filter" => "Filtre calculé (colonnes comparées, agrégats)",
         "computed" => "Champs calculés par la base",
         "aggregates" => "Agrégats par ligne (nombre, somme… d’une autre table)",
         "children" => "Sous-listes (lignes d’une table enfant, lues en un lot)",
@@ -657,6 +658,10 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
         if let Step::Sql { op, .. } = step {
             let hidden = match spec.key.as_str() {
                 "computed" | "aggregates" | "children" => *op != sb_model::SqlOp::Select,
+                "filter" => !matches!(
+                    op,
+                    sb_model::SqlOp::Select | sb_model::SqlOp::Count | sb_model::SqlOp::Aggregate
+                ),
                 "groupBy" | "measures" | "dictionary" => *op != sb_model::SqlOp::Aggregate,
                 "columns" | "orderBy" | "limit" | "missing" | "columnAs" => {
                     *op == sb_model::SqlOp::Aggregate

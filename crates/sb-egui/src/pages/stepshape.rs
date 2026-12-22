@@ -976,6 +976,27 @@ fn optional_sql(
     nested(ui, "", |ui| sql_expr(app, ui, id, cols, e, vars)).map(Some)
 }
 
+/// The rows a step keeps: a boolean, a comparison to start with.
+pub(super) fn filter(
+    app: &mut App,
+    ui: &mut Ui,
+    id: egui::Id,
+    cols: &[String],
+    text: &str,
+    vars: &[Var],
+) -> Option<String> {
+    let now = parse::<Option<SqlExpr>>(text);
+    let label = "Seulement les lignes où…";
+    let next = optional_sql(app, ui, id, label, cols, now.as_ref(), vars)?;
+    Some(match next {
+        None => String::new(),
+        Some(e @ SqlExpr::Column { .. }) if now.is_none() => {
+            push(&of_kind("Comparaison", cols, &e))
+        }
+        Some(e) => push(&e),
+    })
+}
+
 // ---- computed fields and group keys ----
 
 /// `field = value computed by the database`, one per frame. `noun`: what a line is called on the add link.

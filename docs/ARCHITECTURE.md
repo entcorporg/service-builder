@@ -845,7 +845,11 @@ Le bloc **SQL** est un bloc de logique à part entière. Il lit une table du ser
   page ; la comparaison est développée clé par clé, elle accepte des sens différents). Un curseur exige des colonnes de tri non
   nulles (`E_SQL_CURSOR_NULLABLE`) et une valeur par clé (`E_SQL_CURSOR_ARITY`) ; `W_SQL_CURSOR_NOT_UNIQUE` avertit quand le tri
   ne désigne pas une ligne (mettre la clé primaire en dernier), sinon des lignes ex æquo peuvent être sautées ou répétées entre deux
-  pages. Trois variables optionnelles : `totalBind` (int64, nombre de lignes qui correspondent, hors page : une seconde requête),
+  pages. **Filtre calculé** (`filter`, select, count, aggregate) : une expression booléenne ajoutée au `WHERE`, qui compare par
+  exemple deux colonnes ; dans un select elle peut nommer le `field` d'un champ calculé ou d'un agrégat par ligne, alors
+  réécrit dans le `WHERE` (sous-requête corrélée). La page et `totalBind` voient les mêmes lignes. Un nom qui désigne à la
+  fois une colonne et un tel champ est refusé. Le filtre sur un agrégat calcule celui-ci pour chaque ligne candidate :
+  restreindre d'abord avec `where`. Trois variables optionnelles : `totalBind` (int64, nombre de lignes qui correspondent, hors page : une seconde requête),
   `moreBind` (bool, une ligne suit : on lit une ligne de plus que la page) et `lastBind` (la dernière ligne de la page, typée par
   le schéma `into` : c'est d'elle que le flux tire le curseur suivant). Un offset avec un curseur est `E_SQL_PAGE_CONFLICT`,
   une page sans liste ni `limit` est `E_SQL_PAGE_NEEDS_LIMIT`.

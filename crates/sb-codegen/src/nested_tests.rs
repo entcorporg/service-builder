@@ -419,3 +419,47 @@ fn the_openapi_document_describes_the_nested_answer() {
     assert_eq!(detail["stats"], reference("PurchaseOrderStats"));
     assert_eq!(detail["pending"]["items"], reference("PendingLine"));
 }
+
+#[test]
+fn a_filter_compares_an_aggregate_of_the_row_with_one_of_its_columns() {
+    let column = |c: &str| sb_model::SqlExpr::Column { column: c.into() };
+    let mut p = sample::showcase();
+    for r in &mut p.services[0].routes {
+        for s in &mut r.steps {
+            if let sb_model::Step::Sql {
+                id,
+                aggregates,
+                filter,
+                ..
+            } = s
+                && id == "n7"
+            {
+                *filter = Some(sb_model::SqlExpr::And {
+                    all: vec![
+                        sb_model::SqlExpr::Compare {
+                            op: sb_model::CmpOp::Lt,
+                            left: Box::new(column(&aggregates[0].field)),
+                            right: Box::new(column("po_id")),
+                        },
+                        column("is_late"),
+                    ],
+                });
+            }
+        }
+    }
+    assert_eq!(sb_model::validate(&p), Vec::new());
+    let files = generate(&p).unwrap();
+    let sql = text(&files, LIST_SQL);
+    // The count and the page keep the same rows: the subquery and the computed boolean are in both `WHERE`.
+    for name in ["SELECT_PURCHASE_ORDERS_N7", "COUNT_PURCHASE_ORDERS_N7"] {
+        let q = query(sql, name);
+        let q = &q[q.rfind(r#" FROM "purchase_orders""#).unwrap()..];
+        assert!(q.contains("((((SELECT count(*) FROM "), "{q}");
+        assert!(
+            q.contains(r#")::bigint < "purchase_orders"."po_id")"#),
+            "{q}"
+        );
+        assert!(q.contains("::boolean"), "{q}");
+        assert!(!q.contains("__field"), "{q}");
+    }
+}

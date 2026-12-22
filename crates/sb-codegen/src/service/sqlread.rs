@@ -246,13 +246,59 @@ fn typed_measure<'x>(
     Ok((measure_sql(func, of.as_deref(), kept.as_deref()), ty.ty))
 }
 
-/// An aggregate per row: a subquery over the rows of its table that point to the row.
+/// The `filter` of a step as a condition of its `WHERE`. A computed field or an aggregate it names is written out again
+/// there (a `WHERE` cannot use an alias), so that the count and the page see the same rows.
+pub(super) fn row_filter(
+    ctx: &Ctx,
+    read: &SqlRead,
+    filter: &SqlExpr,
+    binds: &mut Vec<String>,
+) -> Result<String, CodegenError> {
+    let fields = ctx.service.sql_filter_fields(ctx.project, ctx.scope, read);
+    let resolve = ctx.service.sql_filter_resolver(read, &fields);
+    let typed = SqlTyper {
+        project: ctx.project,
+        scope: ctx.scope,
+        resolve: &*resolve,
+    }
+    .boolean(filter)
+    .map_err(CodegenError::Internal)?;
+    let mut sql = render(ctx, &typed, binds)?;
+    for column in &fields.columns {
+        let marker = qualified(&fields.name, column);
+        if !sql.contains(&marker) {
+            continue;
+        }
+        let value = if let Some(c) = read.computed.iter().find(|c| c.field == column.name) {
+            let resolve = ctx.service.sql_resolver(read);
+            let typed = SqlTyper {
+                project: ctx.project,
+                scope: ctx.scope,
+                resolve: &*resolve,
+            }
+            .typed(&c.expr, None)
+            .map_err(CodegenError::Internal)?;
+            render(ctx, &typed, binds)?
+        } else {
+            let a = read
+                .aggregates
+                .iter()
+                .find(|a| a.field == column.name)
+                .ok_or_else(|| internal(format!("unknown field `{}`", column.name)))?;
+            row_aggregate(ctx, read, a, binds)?.0
+        };
+        sql = sql.replace(&marker, &format!("({value})::{}", sql_type(column.ty)));
+    }
+    Ok(sql)
+}
+
+/// An aggregate per row: a subquery over the rows of its table that point to the row, and its type.
 fn row_aggregate(
     ctx: &Ctx,
     read: &SqlRead,
     a: &SqlAggregate,
     binds: &mut Vec<String>,
-) -> Result<String, CodegenError> {
+) -> Result<(String, ColumnType), CodegenError> {
     let t = table(ctx, &a.table)?;
     let mut conds = Vec::new();
     for on in &a.on {
@@ -293,14 +339,12 @@ fn row_aggregate(
         a.filter.as_ref(),
         binds,
     )?;
-    Ok(output(
-        &format!(
-            "(SELECT {measure} FROM {} WHERE {})",
-            quoted(&t.name),
-            conds.join(" AND ")
-        ),
-        ty,
-    ))
+    let sql = format!(
+        "(SELECT {measure} FROM {} WHERE {})",
+        quoted(&t.name),
+        conds.join(" AND ")
+    );
+    Ok((sql, ty))
 }
 
 /// The field of a schema at a path (`supplier.code`).
@@ -423,7 +467,10 @@ pub(super) fn select_list(
                 .map_err(CodegenError::Internal)?;
                 output(&render(ctx, &typed, binds)?, typed.ty.ty)
             }
-            SqlSource::Aggregate(a) => row_aggregate(ctx, read, a, binds)?,
+            SqlSource::Aggregate(a) => {
+                let (sql, ty) = row_aggregate(ctx, read, a, binds)?;
+                output(&sql, ty)
+            }
         };
         out.push(format!("{sql} AS {alias}"));
     }
