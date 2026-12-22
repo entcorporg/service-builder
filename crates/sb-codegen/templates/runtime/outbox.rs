@@ -83,16 +83,31 @@ ORDER BY o.id
 LIMIT $1
 "#;
 
+/// The variable that sizes the pool of an instance. PostgreSQL has its own limit (`max_connections`, 100 by default),
+/// shared by every instance of every service.
+const POOL_SIZE: &str = "DATABASE_MAX_CONNECTIONS";
+
+fn pool_size(value: Option<String>) -> Result<u32> {
+    match value.as_deref().map(str::trim) {
+        None | Some("") => Ok(10),
+        Some(text) => match text.parse() {
+            Ok(size) if size > 0 => Ok(size),
+            _ => anyhow::bail!("{POOL_SIZE} must be a number of connections, 1 or more: `{text}`"),
+        },
+    }
+}
+
 /// Connects to PostgreSQL, waiting for the server to start and creating the database if it does
 /// not exist yet.
 pub async fn connect(url: &str) -> Result<PgPool> {
     let options: PgConnectOptions = url.parse().context("invalid database URL")?;
+    let size = pool_size(std::env::var(POOL_SIZE).ok())?;
     let mut attempt = 0;
     let mut created = false;
     loop {
         attempt += 1;
         let pool = PgPoolOptions::new()
-            .max_connections(10)
+            .max_connections(size)
             .acquire_timeout(Duration::from_secs(5))
             .connect_with(options.clone())
             .await;
@@ -391,5 +406,19 @@ async fn listen(pool: PgPool, wake: Arc<Notify>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pool_size;
+
+    #[test]
+    fn the_pool_has_10_connections_unless_the_environment_says_otherwise() {
+        assert_eq!(pool_size(None).unwrap(), 10);
+        assert_eq!(pool_size(Some(String::new())).unwrap(), 10);
+        assert_eq!(pool_size(Some(" 40 ".into())).unwrap(), 40);
+        assert!(pool_size(Some("0".into())).is_err());
+        assert!(pool_size(Some("many".into())).is_err());
     }
 }

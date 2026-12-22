@@ -487,7 +487,29 @@ fn a_measured_step_is_timed_and_the_service_starts_the_exporters_of_the_project(
     );
     assert!(flows.contains("eda_runtime::metrics::measure(\"answer\").done();"));
     assert!(flows.contains("drop(eda_runtime::metrics::measure(\"refusal\"));"));
-    let timed = flows.matches("= eda_runtime::metrics::measure(").count();
+    // Each handler of a measured service also times the wait for its connection and its commit.
+    let line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = line(&flows);
+    let handler = sb_model::names::snake(&p.services[0].rpcs[0].name);
+    for wanted in [
+        format!(
+            "let __tx_run = eda_runtime::metrics::measure(\"{handler}__tx_begin\"); \
+             let mut tx = ctx.db.begin().await?; __tx_run.done();"
+        ),
+        format!(
+            "let __tx_run = eda_runtime::metrics::measure(\"{handler}__tx_commit\"); \
+             tx.commit().await?; __tx_run.done();"
+        ),
+    ] {
+        assert!(flat.contains(&wanted), "{wanted}\n{flows}");
+    }
+    // No commit is left out.
+    assert_eq!(
+        flows.matches("tx.commit()").count(),
+        flows.matches("__tx_commit\")").count()
+    );
+    let timed = flows.matches("= eda_runtime::metrics::measure(").count()
+        - flows.matches("let __tx_run = ").count();
     assert!(timed > 3);
     assert_eq!(flows.matches("#[allow(unreachable_code)]\n").count(), timed);
 

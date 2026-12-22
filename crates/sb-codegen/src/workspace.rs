@@ -559,12 +559,15 @@ fn readme(project: &Project) -> String {
          a flow picks the status with `return Err(eda_runtime::http::HttpError::not_found(\"...\").into());`, any other error is a 500 \
          whose details only go to the logs. Browsers may call the API from the origins of `CORS_ORIGINS` (`*` by default, set it in production).\n\
          - Environment: `KAFKA_BROKERS`, `<SERVICE>_PORT` (gRPC), `<SERVICE>_HTTP_PORT`, `CORS_ORIGINS`, `<SERVICE>_URL` (address used to call \
-         another service), `<SERVICE>_DATABASE_URL`, `OUTBOX_MAX_ATTEMPTS`, and `DRAGONFLY_URL` for a service that pushes events to the browsers, counts a shared rate limit \
+         another service), `<SERVICE>_DATABASE_URL`, `DATABASE_MAX_CONNECTIONS` (the connections of the pool of an instance, 10 by default; \
+         PostgreSQL accepts 100 in all unless told otherwise), `OUTBOX_MAX_ATTEMPTS`, and `DRAGONFLY_URL` for a service that pushes events to the browsers, counts a shared rate limit \
          or keeps a cache (a `publishLive` step and the cache writes: sent right after the commit, best effort), and the key a service signs its proof-of-work challenges with \
          (`CHALLENGE_HMAC_KEY` by default, the same on every replica, required in production). `LIMIT_WAIT_MS` (10000) is how long a step with \
          `maxConcurrent` waits for a place before it answers a 503, `JWKS_PUBLISH_EVERY_SECS` (300) how often a service publishes its keys again.\n\
          - A step with a `metric` name is measured, when the project has a metrics exporter: `sb_step_runs_total{service, step, outcome}` \
-         (`ok`: the flow went on; `stopped`: the step ended it) and the histogram `sb_step_duration_seconds{service, step}`. Prometheus scrapes \
+         (`ok`: the flow went on; `stopped`: the step ended it) and the histogram `sb_step_duration_seconds{service, step}`. In such a service, \
+         `<handler>__tx_begin` (the wait for a connection of the pool, and `BEGIN`) and `<handler>__tx_commit` are measured too (not a `commit` \
+         written in a *Code Rust* step). Prometheus scrapes \
          `GET /metrics` on `METRICS_PORT` (9464 for the first service, 9465 for the second...), with `Authorization: Bearer $METRICS_TOKEN` \
          (or `METRICS_ALLOW_OPEN=true`); OTLP is pushed as HTTP/JSON to `OTEL_EXPORTER_OTLP_ENDPOINT` (`http://localhost:4318`) every \
          `OTEL_METRIC_EXPORT_INTERVAL` ms (60000), with `OTEL_EXPORTER_OTLP_HEADERS`; Loki gets one line per run on `LOKI_URL` \

@@ -2019,7 +2019,7 @@ fn begin(c: &mut Code, service: &Service) {
     c.tx_open = true;
     c.line("// One transaction per run, opened by the first step that needs it: state written through `tx` and the events");
     c.line("// published below commit together.");
-    c.line("let mut tx = ctx.db.begin().await?;");
+    tx_line(c, "begin", "let mut tx = ctx.db.begin().await?;");
     if uses_live(service) {
         c.line("// Events for the browsers wait here, and are sent once the transaction has committed (never before, never on failure).");
         c.line("let mut live = eda_runtime::live::Live::default();");
@@ -2032,6 +2032,25 @@ fn begin(c: &mut Code, service: &Service) {
     }
 }
 
+/// A statement that opens or commits the transaction, timed (the wait for a connection of the pool, the commit) where the
+/// service measures. A failure drops the run, which counts it `stopped`.
+fn tx_line(c: &mut Code, what: &str, statement: &str) {
+    let Some(handler) = c.tx_metric.clone() else {
+        c.line(statement);
+        return;
+    };
+    let name = format!("{handler}__tx_{what}");
+    c.line(format!(
+        "let __tx_run = eda_runtime::metrics::measure({name:?});"
+    ));
+    c.line(statement);
+    c.line("__tx_run.done();");
+}
+
+fn commit_tx(c: &mut Code) {
+    tx_line(c, "commit", "tx.commit().await?;");
+}
+
 /// The commit of a run. The events for the browsers are sent right after it, so that a run that fails sends none, and the
 /// browser never hears of a change the database does not have.
 fn commit(c: &mut Code, service: &Service) {
@@ -2039,7 +2058,7 @@ fn commit(c: &mut Code, service: &Service) {
     if !c.tx_open {
         return;
     }
-    c.line("tx.commit().await?;");
+    commit_tx(c);
     if uses_live(service) {
         c.line("live.flush().await;");
     }
@@ -2085,6 +2104,7 @@ fn rpc_flows_rs(project: &Project, service: &Service) -> Result<(String, SqlLeav
             r.request,
             r.response
         ));
+        c.tx_metric = measures(project, service).then(|| snake(&r.name));
         c.tx_open = false;
         c.tail = always_returns(&r.steps);
         let mut scope = Scope::with_input(&r.request);
@@ -2804,6 +2824,7 @@ fn api_flows(
             "pub async fn {}(ctx: &Ctx, input: pb::{}) -> anyhow::Result<{returns}>",
             r.name, r.request
         ));
+        c.tx_metric = measures(project, service).then(|| r.name.clone());
         c.tx_open = false;
         c.tail = always_returns(&r.steps);
         let mut scope = Scope::with_input(&r.request);
@@ -2876,6 +2897,7 @@ fn consumer_flows_rs(
             "pub async fn {}(ctx: &Ctx, input: pb::{}) -> anyhow::Result<()>",
             cons.name, topic.message
         ));
+        c.tx_metric = measures(project, service).then(|| cons.name.clone());
         c.tx_open = false;
         c.tail = false;
         if let Some(field) = &cons.idempotent_on {
@@ -2929,6 +2951,7 @@ fn job_flows_rs(project: &Project, service: &Service) -> Result<(String, SqlLeav
             "pub async fn {}(ctx: &Ctx) -> anyhow::Result<()>",
             job.name
         ));
+        c.tx_metric = measures(project, service).then(|| job.name.clone());
         c.tx_open = false;
         c.tail = false;
         // No request, no event: there is no `input`.
@@ -3595,7 +3618,7 @@ fn steps(
                             Some(on_fail) => {
                                 if on_fail.publish.is_none() {
                                     // The family is revoked: that must outlive the refusal.
-                                    c.line("tx.commit().await?;");
+                                    commit_tx(c);
                                 }
                                 on_fail_lines(
                                     c,
@@ -3606,7 +3629,7 @@ fn steps(
                                 )?;
                             }
                             None => {
-                                c.line("tx.commit().await?;");
+                                commit_tx(c);
                                 c.line("return Err(eda_runtime::refresh::refused());");
                             }
                         }
@@ -5896,7 +5919,7 @@ fn on_fail_lines(
 ) -> Result<(), CodegenError> {
     if let Some(publish) = &on_fail.publish {
         publish_lines(c, project, scope, &publish.topic, &publish.payload)?;
-        c.line("tx.commit().await?;");
+        commit_tx(c);
     }
     match &on_fail.fail {
         Some(fail) => {

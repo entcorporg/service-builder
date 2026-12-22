@@ -6,6 +6,9 @@ pub struct Code {
     level: usize,
     /// Whether the handler being written has opened its transaction at this point of its code (see `service::steps`).
     pub tx_open: bool,
+    /// The name the connection and the commit of the handler being written are measured under (`<name>__tx_begin`,
+    /// `<name>__tx_commit`), in a service that measures.
+    pub tx_metric: Option<String>,
     /// Whether the step being written is the last thing its handler runs, on its path: an answer is then the value of the
     /// function (`Ok(reply)`), not a `return`.
     pub tail: bool,

@@ -3498,7 +3498,7 @@ dependencies = [
 
 [[package]]
 name = "sb-app"
-version = "3.19.0"
+version = "3.20.0"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -3512,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "sb-codegen"
-version = "3.19.0"
+version = "3.20.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3528,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "sb-model"
-version = "3.19.0"
+version = "3.20.0"
 dependencies = [
  "heck",
  "jiff",
@@ -3669,7 +3669,7 @@ dependencies = [
 
 [[package]]
 name = "service-builder"
-version = "3.19.0"
+version = "3.20.0"
 dependencies = [
  "eframe",
  "egui_extras",
