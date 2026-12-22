@@ -599,8 +599,12 @@ fn children(
         }];
         let from = from_clause(ctx, &child.table, &child.joins, &mut binds)?;
         let column = qualified(&ct.name, cc);
+        // A limit holds for each parent: with several, the rows are read once per key, in a lateral subquery.
+        let per_key = child.limit.filter(|_| !single);
         let mut conds = vec![if single {
             format!("{column} = {}", super::placeholder(1, cc))
+        } else if per_key.is_some() {
+            format!(r#"{column} = "__keys"."key""#)
         } else {
             format!("{column} = ANY($1::{}[])", sql_type(cc.ty))
         }];
@@ -652,6 +656,15 @@ fn children(
                 })
                 .collect::<Result<Vec<_>, CodegenError>>()?;
             sql.push_str(&format!(" ORDER BY {}", keys.join(", ")));
+        }
+        if let Some(n) = child.limit {
+            sql.push_str(&format!(" LIMIT {n}"));
+        }
+        if per_key.is_some() {
+            sql = format!(
+                r#"SELECT "__children".* FROM (SELECT DISTINCT unnest($1::{}[]) AS "key") AS "__keys" CROSS JOIN LATERAL ({sql}) AS "__children""#,
+                sql_type(cc.ty)
+            );
         }
         let reference = c.sql_ref(
             &sql_const_name("select", &child.table, &format!("{id}_{}", child.field)),

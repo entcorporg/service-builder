@@ -4085,6 +4085,7 @@ pub fn add_nested_reads(p: &mut Project) {
             order_by: Some("sku".into()),
             descending: false,
             then_by: vec![],
+            limit: None,
             computed: vec![line_amount()],
             aggregates: vec![],
             children: vec![],

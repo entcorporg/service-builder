@@ -3315,6 +3315,9 @@ pub struct SqlChild {
     pub descending: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub then_by: Vec<SqlSort>,
+    /// At most this many rows for each parent, the first ones in the order of `orderBy`, which it needs. Left out, all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub computed: Vec<SqlComputed>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

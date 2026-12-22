@@ -1503,6 +1503,21 @@ pub(super) fn children(
                 next[i].then_by = parse::<Vec<SqlSort>>(&v);
                 changed = true;
             }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                small(ui, "Au plus par ligne parente");
+                let now = c.limit.map(|n| n.to_string()).unwrap_or_default();
+                if let Some(v) = entry(ui, id.with("limit"), &now, 90.0, 0.0, "toutes") {
+                    let v = v.trim();
+                    if let Ok(n) = v.parse::<u32>() {
+                        next[i].limit = Some(n);
+                        changed = true;
+                    } else if v.is_empty() {
+                        next[i].limit = None;
+                        changed = true;
+                    }
+                }
+            });
             small(ui, "Champs calculés par la base");
             if let Some(v) = computed(
                 app,
@@ -1573,6 +1588,7 @@ fn blank_child(field: &str, table: &str, on: Vec<SqlJoinOn>) -> SqlChild {
         order_by: None,
         descending: false,
         then_by: vec![],
+        limit: None,
         computed: vec![],
         aggregates: vec![],
         children: vec![],

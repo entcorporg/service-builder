@@ -660,6 +660,15 @@ impl Checker<'_> {
                 );
             }
         }
+        if let Some(n) = child.limit
+            && (n == 0 || child.order_by.is_none())
+        {
+            self.error(
+                "E_SQL_CHILD_LIMIT",
+                format!("{cp}/limit"),
+                "a limit keeps the first rows of each parent: at least 1, with an `orderBy` that says which come first",
+            );
+        }
         self.tenant_scope(t, scope, cp);
         self.sql_shape(
             env,

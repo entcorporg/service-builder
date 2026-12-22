@@ -511,3 +511,102 @@ fn only_a_select_takes_a_lock() {
         "{diagnostics:?}"
     );
 }
+
+/// The showcase with the lines of each order held to `limit` of them.
+fn limited_lines(limit: u32) -> sb_model::Project {
+    let mut p = sample::showcase();
+    for s in p.services[0].routes.iter_mut().flat_map(|r| &mut r.steps) {
+        if let sb_model::Step::Sql { children, .. } = s {
+            for child in children {
+                child.limit = Some(limit);
+            }
+        }
+    }
+    p
+}
+
+#[test]
+fn a_limit_on_children_holds_for_each_parent() {
+    let files = generate(&limited_lines(3)).unwrap();
+    let lines = query(
+        text(&files, LIST_SQL),
+        "SELECT_PURCHASE_ORDER_LINES_N7_LINES",
+    );
+    // A page: the first rows of each parent, a key asked twice read once.
+    assert!(
+        lines.starts_with(r#"SELECT "__children".* FROM (SELECT DISTINCT unnest($1::bigint[]) AS "key") AS "__keys" CROSS JOIN LATERAL (SELECT "#)
+            && lines.contains(r#"WHERE "purchase_order_lines"."po_id" = "__keys"."key""#)
+            && lines.ends_with(r#"ORDER BY "purchase_order_lines"."sku" LIMIT 3) AS "__children""#),
+        "{lines}"
+    );
+}
+
+#[test]
+fn a_limit_on_the_children_of_a_single_row_ends_the_query() {
+    let mut p = limited_lines(3);
+    let child = p.services[0]
+        .routes
+        .iter()
+        .flat_map(|r| &r.steps)
+        .find_map(|s| match s {
+            sb_model::Step::Sql { children, .. } => children.first().cloned(),
+            _ => None,
+        })
+        .unwrap();
+    let lines = p
+        .message("PurchaseOrderItem")
+        .unwrap()
+        .fields
+        .iter()
+        .find(|f| f.name == "lines")
+        .unwrap()
+        .clone();
+    p.messages
+        .iter_mut()
+        .find(|m| m.name == "PurchaseOrderHead")
+        .unwrap()
+        .fields
+        .push(lines);
+    for s in p.services[0].routes.iter_mut().flat_map(|r| &mut r.steps) {
+        if let sb_model::Step::Sql { id, children, .. } = s
+            && id == "d5"
+        {
+            *children = vec![child.clone()];
+        }
+    }
+    let files = generate(&p).unwrap();
+    let lines = query(
+        text(&files, ONE_SQL),
+        "SELECT_PURCHASE_ORDER_LINES_D5_LINES",
+    );
+    assert!(
+        lines.contains(r#"WHERE "purchase_order_lines"."po_id" = $1 AND"#)
+            && lines.ends_with(r#"ORDER BY "purchase_order_lines"."sku" LIMIT 3"#),
+        "{lines}"
+    );
+}
+
+#[test]
+fn a_limit_on_children_needs_a_row_to_keep_and_an_order() {
+    let codes = |p: &sb_model::Project| {
+        sb_model::validate(p)
+            .iter()
+            .filter(|d| d.code == "E_SQL_CHILD_LIMIT")
+            .count()
+    };
+    assert_eq!(codes(&limited_lines(3)), 0);
+    assert!(codes(&limited_lines(0)) > 0);
+    let mut unsorted = limited_lines(3);
+    for s in unsorted.services[0]
+        .routes
+        .iter_mut()
+        .flat_map(|r| &mut r.steps)
+    {
+        if let sb_model::Step::Sql { children, .. } = s {
+            for child in children {
+                child.order_by = None;
+            }
+        }
+    }
+    assert!(codes(&unsorted) > 0);
+}

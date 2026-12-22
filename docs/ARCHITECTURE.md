@@ -888,12 +888,14 @@ typé de la colonne au champ, sans *Code Rust* ; la vitrine le montre (`sample::
   entre deux agrégats, pas de requête par ligne. `count` donne un int64 ; `sum` le type de sa valeur, 0 sans ligne ; `avg` un
   double ; `min`, `max` et `avg` sont nuls sans ligne (champ optionnel). `E_SQL_AGG_TABLE` (la table est déjà dans la requête),
   `E_SQL_AGG_ON`, `E_SQL_AGG_FUNC`.
-- **Sous-liste par ligne** (`children` : `[{field, table, on, columns, columnAs, joins, where, orderBy, descending, thenBy,
+- **Sous-liste par ligne** (`children` : `[{field, table, on, columns, columnAs, joins, where, orderBy, descending, thenBy, limit,
   computed, aggregates, children}]`) : un champ liste d'un schéma, rempli par les lignes d'une table enfant, elles-mêmes avec
   jointures, sous-objets, champs calculés, agrégats et sous-listes. Le générateur lit les enfants de **toute la page en une
   requête** (`WHERE clé = ANY($1)`, puis distribution par clé en mémoire) : une liste de N lignes avec une sous-liste coûte deux
   requêtes, pas N + 1 ; une page vide n'en lit aucune. Le lien est une seule paire de colonnes de type simple
-  (`E_SQL_CHILD_ON`). Pas de `limit` par parent : tous les enfants des lignes de la page sont lus.
+  (`E_SQL_CHILD_ON`). `limit` garde au plus n lignes **par parent**, les premières dans l'ordre de `orderBy` (`ORDER BY …
+  LIMIT n` sous une ligne unique ; sous une liste, `CROSS JOIN LATERAL` sur les clés distinctes, toujours en une requête) ;
+  sans `limit`, tout est lu. `limit` à 0 ou sans `orderBy` : `E_SQL_CHILD_LIMIT`.
 - **Verrou** (`lock`, sur un `select`) : `share` écrit `FOR SHARE`, `update` écrit `FOR NO KEY UPDATE`. Les lignes lues ne
   sont plus modifiées ni supprimées par une autre transaction jusqu'au commit du handler : de quoi copier une colonne d'une
   ligne parente dans les lignes écrites ensuite. Une transaction qui attendait le verrou relit la version validée. Seules les
