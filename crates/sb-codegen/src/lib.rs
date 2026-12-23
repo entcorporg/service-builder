@@ -2248,8 +2248,9 @@ mod tests {
             flat.contains("live.push(\"live-events\", eda_runtime::live::Event { kind: \"orders.created\", account_id: None, tenant_id: None, permission: Some(\"orders.view\"), account_ids: Vec::new(), origin: None, grants: None, data: vec![(\"id\", order_id.to_string())], });"),
             "{flat}"
         );
-        let commit =
-            flat.find("tx.commit().await?; eda_runtime::outbox::wake(); live.flush().await;");
+        let commit = flat.find(
+            "tx.commit().await?; drop(__place); eda_runtime::outbox::wake(); live.flush().await;",
+        );
         assert!(commit.is_some(), "{flat}");
         assert!(flat.find("live.push(").unwrap() < commit.unwrap());
         // Only this service brings the Redis client in, and it checks where the server is at start-up.
@@ -2366,6 +2367,50 @@ mod tests {
         // A loop that writes opens it before the loop, once.
         let consumers = file(&files, "services/payments/src/flows/consumers.rs");
         assert!(consumers.contains(begin));
+    }
+
+    #[test]
+    fn a_handler_that_writes_takes_a_place_before_its_connection_and_one_that_reads_takes_none() {
+        let mut p = sample::showcase();
+        let place = "let __place = eda_runtime::write_place().await?;";
+        let begin = "let mut tx = ctx.db.begin().await?;";
+        let flow = |p: &sb_model::Project, name: &str| {
+            let files = generate(p).unwrap();
+            let api = file(&files, "services/orders/src/flows/api.rs");
+            let at = api.find(&format!("pub async fn {name}(")).unwrap();
+            let end = api[at + 1..]
+                .find("\npub async fn ")
+                .map_or(api.len(), |e| at + 1 + e);
+            api[at..end].to_string()
+        };
+        // A select, with or without the cache around it: the reserved connections are for it.
+        for name in ["list_posts", "read_me"] {
+            let read = flow(&p, name);
+            assert!(read.contains(begin) && !read.contains("__place"), "{read}");
+        }
+        // An update waits for its place before it holds a connection, and gives it back once committed.
+        let write = flow(&p, "rename_me");
+        assert!(
+            write.find(place).unwrap() < write.find(begin).unwrap(),
+            "{write}"
+        );
+        assert_eq!(
+            write.matches("tx.commit().await?;").count(),
+            write.matches("drop(__place);").count(),
+            "{write}"
+        );
+        // A select that locks its rows writes them.
+        let route = p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "list_posts")
+            .unwrap();
+        for step in &mut route.steps {
+            if let sb_model::Step::Sql { lock, .. } = step {
+                *lock = Some(sb_model::SqlLock::Update);
+            }
+        }
+        assert!(flow(&p, "list_posts").contains(place));
     }
 
     #[test]
@@ -2989,7 +3034,7 @@ mod tests {
             "{flat}"
         );
         let commit = flat
-            .find("tx.commit().await?; eda_runtime::outbox::wake(); live.flush().await;")
+            .find("tx.commit().await?; drop(__place); eda_runtime::outbox::wake(); live.flush().await;")
             .expect("flushed after the commit");
         assert!(flat.find("live.trace(").unwrap() < commit);
     }
@@ -4045,7 +4090,7 @@ mod tests {
         let rpc = file(&files, "services/orders/src/flows/rpc.rs");
         let flat = rpc.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            flat.contains("tx.commit().await?; eda_runtime::outbox::wake();"),
+            flat.contains("tx.commit().await?; drop(__place); eda_runtime::outbox::wake();"),
             "{rpc}"
         );
         let consumers = file(&files, "services/notifications/src/flows/consumers.rs");

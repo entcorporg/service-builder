@@ -1566,6 +1566,17 @@ l'ouvre pour son `select`) ; une boucle qui en a besoin l'ouvre avant elle. Un c
 n'a rien à valider. Un bloc qui contient du Rust brut (`code`, expression ou condition `raw`) est supposé s'en servir. Un flow ne parle donc jamais à Kafka : l'étape *Publier* écrit une ligne
 dans la table `outbox`, et un **relais** la transmet au broker.
 
+**Part du pool réservée aux lectures.** Quand le disque gèle, chaque `COMMIT` qui a écrit attend, sa connexion prise : sans
+précaution tout le pool y passe, et un `select` qui n'a rien à écrire attend aussi son `BEGIN`. Le pool reste unique
+(`DATABASE_MAX_CONNECTIONS`, 10), mais un flow qui écrit prend d'abord une **place** (`eda_runtime::write_place()`, avant la
+connexion, rendue après le commit), et il y a moins de places que de connexions : la différence,
+`DATABASE_READ_RESERVED_CONNECTIONS` (un quart du pool par défaut, donc 0 sous 4 connexions ; 0 : pas de réserve), reste aux
+lectures, qui peuvent aussi utiliser tout le reste. Un second pool figerait le partage : les lectures y perdraient les connexions
+que les écritures n'utilisent pas. Lit seulement un flow dont **aucun** bloc, sur aucun chemin, n'écrit en SQL, ne verrouille
+(`lock`), ne publie, ni ne contient du Rust brut (`only_reads`, `service.rs` : un bloc qui n'y est pas nommé écrit) ; les écritures
+du cache, les événements des navigateurs et `callRpc` n'écrivent pas dans cette base. Le relais et la purge des doublons prennent
+une place eux aussi. L'attente d'une place compte dans `<handler>__tx_begin` et abandonne comme celle du pool (5 s).
+
 ```mermaid
 flowchart LR
   F["flow<br/>(transaction tx)"] -- "INSERT" --> O[("outbox")]

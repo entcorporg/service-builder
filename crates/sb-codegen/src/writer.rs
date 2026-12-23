@@ -8,6 +8,8 @@ pub struct Code {
     pub tx_open: bool,
     /// Whether the handler being written has queued an event at this point of its code: its commits then wake the relay.
     pub publishes: bool,
+    /// Whether the handler being written only reads the database: it then takes no `write_place`.
+    pub reads_only: bool,
     /// The name the connection and the commit of the handler being written are measured under (`<name>__tx_begin`,
     /// `<name>__tx_commit`), in a service that measures.
     pub tx_metric: Option<String>,

@@ -2039,7 +2039,16 @@ fn begin(c: &mut Code, service: &Service) {
     c.tx_open = true;
     c.line("// One transaction per run, opened by the first step that needs it: state written through `tx` and the events");
     c.line("// published below commit together.");
-    tx_line(c, "begin", "let mut tx = ctx.db.begin().await?;");
+    if c.reads_only {
+        tx_line(c, "begin", "let mut tx = ctx.db.begin().await?;");
+    } else {
+        // Before the connection, never after: a run that waits for its place holds nothing.
+        tx_line(
+            c,
+            "begin",
+            "let __place = eda_runtime::write_place().await?;\nlet mut tx = ctx.db.begin().await?;",
+        );
+    }
     if uses_live(service) {
         c.line("// Events for the browsers wait here, and are sent once the transaction has committed (never before, never on failure).");
         c.line("let mut live = eda_runtime::live::Live::default();");
@@ -2069,6 +2078,9 @@ fn tx_line(c: &mut Code, what: &str, statement: &str) {
 
 fn commit_tx(c: &mut Code) {
     tx_line(c, "commit", "tx.commit().await?;");
+    if !c.reads_only {
+        c.line("drop(__place);");
+    }
     if c.publishes {
         c.line("eda_runtime::outbox::wake();");
     }
@@ -2130,6 +2142,7 @@ fn rpc_flows_rs(project: &Project, service: &Service) -> Result<(String, SqlLeav
         c.tx_metric = measures(project, service).then(|| snake(&r.name));
         c.tx_open = false;
         c.publishes = false;
+        c.reads_only = r.steps.iter().all(only_reads);
         c.tail = always_returns(&r.steps);
         let mut scope = Scope::with_input(&r.request);
         steps(
@@ -2851,6 +2864,7 @@ fn api_flows(
         c.tx_metric = measures(project, service).then(|| r.name.clone());
         c.tx_open = false;
         c.publishes = false;
+        c.reads_only = r.steps.iter().all(only_reads);
         c.tail = always_returns(&r.steps);
         let mut scope = Scope::with_input(&r.request);
         steps(
@@ -2925,6 +2939,7 @@ fn consumer_flows_rs(
         c.tx_metric = measures(project, service).then(|| cons.name.clone());
         c.tx_open = false;
         c.publishes = false;
+        c.reads_only = cons.idempotent_on.is_none() && cons.steps.iter().all(only_reads);
         c.tail = false;
         if let Some(field) = &cons.idempotent_on {
             begin(&mut c, service);
@@ -2980,6 +2995,7 @@ fn job_flows_rs(project: &Project, service: &Service) -> Result<(String, SqlLeav
         c.tx_metric = measures(project, service).then(|| job.name.clone());
         c.tx_open = false;
         c.publishes = false;
+        c.reads_only = job.steps.iter().all(only_reads);
         c.tail = false;
         // No request, no event: there is no `input`.
         let mut scope = Scope::default();
@@ -5656,6 +5672,42 @@ fn needs_tx(step: &Step) -> bool {
         | Step::Respond { .. }
         | Step::Include { .. } => has_raw(step),
         _ => true,
+    }
+}
+
+/// Whether a step, and all those inside it, leave the database as it is and lock nothing in it: a handler made of such steps
+/// has no WAL to wait for at its commit, and keeps the connections `eda_runtime::write_place` sets aside. A step that is not
+/// named here writes, and so may one that holds Rust of the project's own.
+fn only_reads(step: &Step) -> bool {
+    match step {
+        Step::Branch {
+            condition,
+            then,
+            otherwise,
+            ..
+        } => !has_raw(condition) && then.iter().chain(otherwise).all(only_reads),
+        Step::ForEach { list, steps, .. } => !has_raw(list) && steps.iter().all(only_reads),
+        Step::Sql { op, lock, .. } => {
+            matches!(op, SqlOp::Select | SqlOp::Count | SqlOp::Aggregate)
+                && lock.is_none()
+                && !has_raw(step)
+        }
+        // Its audit event goes through the outbox.
+        Step::VerifyPassword { on_fail, .. } => {
+            on_fail.as_ref().is_none_or(|f| f.publish.is_none()) && !has_raw(step)
+        }
+        // What is sent to the browsers and to the cache waits for the commit in memory; an RPC writes in the database of
+        // the other service.
+        Step::AuditRead { .. }
+        | Step::CallRpc { .. }
+        | Step::PublishLive { .. }
+        | Step::LiveGrants { .. }
+        | Step::SessionTrace { .. }
+        | Step::SessionRevoke { .. }
+        | Step::CacheSet { .. }
+        | Step::CacheUpdate { .. }
+        | Step::CacheDelete { .. } => !has_raw(step),
+        _ => !needs_tx(step),
     }
 }
 

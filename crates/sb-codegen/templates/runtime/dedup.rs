@@ -37,6 +37,7 @@ pub async fn first_time(
 
 /// Forgets the events handled more than [`RETENTION_DAYS`] days ago.
 pub async fn purge(db: &PgPool) -> Result<u64> {
+    let _place = crate::write_place().await?;
     let result = sqlx::query(
         "DELETE FROM processed_events WHERE processed_at < now() - make_interval(days => $1)",
     )

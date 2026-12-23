@@ -494,6 +494,7 @@ fn a_measured_step_is_timed_and_the_service_starts_the_exporters_of_the_project(
     for wanted in [
         format!(
             "let __tx_run = eda_runtime::metrics::measure(\"{handler}__tx_begin\"); \
+             let __place = eda_runtime::write_place().await?; \
              let mut tx = ctx.db.begin().await?; __tx_run.done();"
         ),
         format!(
