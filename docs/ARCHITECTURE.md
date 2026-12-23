@@ -340,7 +340,7 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   en-têtes posés (`Set-Cookie` pour les cookies, les en-têtes libres) ; puis les erreurs : 400 (requête refusée), 422 (corps illisible
   comme le schéma), 500, et ce que choisissent les étapes : le statut de *Refuser*, 429 avec `Retry-After` pour *Limiter le
   débit*, 401 pour les signatures, jetons et codes, 404 (ou le statut `missing`) d'un SQL qui attend une ligne, 400/401 des
-  étapes de mot de passe et de passkey. Les erreurs sont `{ "error": "..." }` (`ErrorBody`). Ne sont **pas** décrits : les
+  étapes de mot de passe et de passkey, 503 avec `Retry-After` pour *callRpc*. Les erreurs sont `{ "error": "..." }` (`ErrorBody`). Ne sont **pas** décrits : les
   statuts qu'un bloc *Code Rust* choisirait avec `HttpError`, l'authentification en tant que schéma de sécurité (un jeton
   lu d'un en-tête est un paramètre), les erreurs d'une API appelée. Un message d'une réponse dont un champ objet n'est pas
   rempli renvoie `null` à cet endroit, ce que le schéma n'exprime pas.
@@ -519,6 +519,10 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   - **Ce que voit le flux** : pour `httpCall`, un appel refusé est un appel **sans réponse** (statut `0`), donc `onError` décide :
     `fail` répond `errorStatus`, `continue` laisse le flux lire le statut. Pour `callRpc`, un refus est un `503` avec
     `Retry-After` (le temps avant le prochain essai), qui devient un échec du consumer (donc une reprise, puis la DLQ) hors route.
+  - **Service appelé arrêté** (`callRpc`, avec ou sans circuit) : un appel qui n'atteint pas le service (gRPC `unavailable`) est
+    un `503` avec `Retry-After: 5` et le code `SERVICE_INDISPONIBLE`, le même que pour un refus du circuit ou de la cloison ; le
+    détail reste dans le journal. Toute autre erreur est celle du service appelé et reste un `500`, y compris quand c'est lui
+    qui n'a pas pu en joindre un troisième.
   - Le **circuit est celui de la dépendance** (l'adresse de base de l'appel sortant, le service appelé) et partagé par toutes les
     étapes de l'instance qui l'appellent ; la **cloison est celle de l'étape**. L'état est **en mémoire de chaque instance** :
     chaque réplica apprend pour lui-même. Chaque changement d'état est écrit dans le journal (`circuit breaker changed state`) et

@@ -53,9 +53,23 @@ pub struct Rejected {
 impl From<Rejected> for anyhow::Error {
     fn from(rejected: Rejected) -> Self {
         HttpError::new(503, "the service this one depends on is not answering, try again later")
+            .with_code(UNAVAILABLE)
             .with_retry_after(rejected.retry_after.max(1))
             .into()
     }
+}
+
+/// The code of the 503 a client gets when a service of the project that is called is not there, or is not asked (`Rejected`).
+pub const UNAVAILABLE: &str = "SERVICE_INDISPONIBLE";
+
+/// Seconds before a call that found nobody is worth trying again: about what a service takes to restart.
+const RESTART_SECS: u64 = 5;
+
+/// The error of a call to a service of the project that did not reach it. `detail` is for the log.
+pub fn unanswered(service: &str, detail: &str) -> HttpError {
+    HttpError::new(503, format!("the service `{service}` is not answering: {detail}"))
+        .with_code(UNAVAILABLE)
+        .with_retry_after(RESTART_SECS)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -470,6 +484,11 @@ mod tests {
         let error: anyhow::Error = Rejected { reason: "circuit open", retry_after: 12 }.into();
         let http = error.downcast_ref::<HttpError>().unwrap();
         assert_eq!((http.status, http.retry_after), (503, Some(12)));
+        assert_eq!(http.code.as_deref(), Some(UNAVAILABLE));
+        // The same code for a call that was made and found nobody: a client has one case to handle.
+        let http = unanswered("Stock", "connection refused");
+        assert_eq!((http.status, http.code.as_deref()), (503, Some(UNAVAILABLE)));
+        assert!(http.retry_after.is_some());
         let error: anyhow::Error = Rejected { reason: "x", retry_after: 0 }.into();
         assert_eq!(error.downcast_ref::<HttpError>().unwrap().retry_after, Some(1));
     }

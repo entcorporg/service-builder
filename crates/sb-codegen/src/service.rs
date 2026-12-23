@@ -1085,6 +1085,15 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
         c.close();
         c.line("Ok(request)");
         c.close();
+        c.blank();
+        c.line("/// The error of a call to `service`. One that did not reach it (stopped, restarting) is a 503 the client can try again;");
+        c.line("/// what the service answered itself stays the error it is.");
+        c.open("pub fn call_failed(service: &str, status: tonic::Status) -> anyhow::Error");
+        c.open("if status.code() == tonic::Code::Unavailable");
+        c.line("return eda_runtime::resilience::unanswered(service, &status.to_string()).into();");
+        c.close();
+        c.line("status.into()");
+        c.close();
     }
     c.finish()
 }
@@ -3323,9 +3332,11 @@ fn steps(
                     .rpc(method)
                     .ok_or_else(|| CodegenError::Internal(format!("unknown RPC `{method}`")))?;
                 let literal = struct_literal(project, scope, &rpc.request, request)?;
+                // A service that is not there is a 503, not an internal error (`call_failed`, in `app/ctx.rs`).
+                let failed = format!("map_err(|e| crate::app::ctx::call_failed({service:?}, e))?");
                 let call = if circuit.is_none() && max_concurrent.is_none() {
                     format!(
-                        "ctx.{}.clone().{}({literal}).await?.into_inner()",
+                        "ctx.{}.clone().{}({literal}).await.{failed}.into_inner()",
                         snake(service),
                         snake(method)
                     )
@@ -3338,7 +3349,7 @@ fn steps(
                          let __result = ctx.{}.clone().{}({literal}).await; \
                          __guard.finish(!matches!(&__result, Err(status) if matches!(status.code(), \
                          tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Internal | tonic::Code::Unknown | tonic::Code::ResourceExhausted))); \
-                         __result }}?.into_inner()",
+                         __result }}.{failed}.into_inner()",
                         resilience_policy(circuit, max_concurrent),
                         snake(service),
                         snake(method)

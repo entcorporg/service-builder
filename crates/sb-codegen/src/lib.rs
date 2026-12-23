@@ -2648,6 +2648,81 @@ mod tests {
         assert!(!file(&plain, "services/orders/Cargo.toml").contains("\"html\""));
     }
 
+    /// The orders sample, with a route of Orders that first calls an RPC of Payments.
+    fn a_route_that_calls_payments() -> sb_model::Project {
+        let mut p = sample::orders();
+        let mut rpc = p.services[0]
+            .rpcs
+            .iter()
+            .find(|r| r.name == "CancelOrder")
+            .unwrap()
+            .clone();
+        rpc.name = "Refund".into();
+        rpc.steps.clear();
+        p.services[1].rpcs.push(rpc);
+        let set = |field: &str| sb_model::Assignment {
+            field: field.into(),
+            value: sb_model::Expr::Literal { value: "x".into() },
+        };
+        let route = p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "get_order")
+            .unwrap();
+        route.steps.insert(
+            0,
+            sb_model::Step::CallRpc {
+                id: "refund".into(),
+                service: "Payments".into(),
+                method: "Refund".into(),
+                request: vec![set("order_id"), set("reason")],
+                bind: None,
+                circuit: None,
+                max_concurrent: None,
+                metric: None,
+            },
+        );
+        p
+    }
+
+    #[test]
+    fn a_called_service_that_is_down_is_a_503_with_a_code_and_another_failure_is_left_as_it_was() {
+        let files = generate(&a_route_that_calls_payments()).unwrap();
+        let api: String = files
+            .iter()
+            .filter(|f| f.path.starts_with("services/orders/src/flows/"))
+            .map(|f| f.content.as_str())
+            .collect();
+        assert!(
+            api.contains("crate::app::ctx::call_failed(\"Payments\", e)"),
+            "{api}"
+        );
+        // Only a call that did not reach the service: what the service answers itself (`internal`) goes on as it is.
+        let ctx = file(&files, "services/orders/src/app/ctx.rs");
+        assert!(
+            ctx.contains("status.code() == tonic::Code::Unavailable"),
+            "{ctx}"
+        );
+        assert!(!ctx.contains("tonic::Code::Internal"));
+        assert!(
+            file(&files, "runtime/src/resilience.rs").contains("\"SERVICE_INDISPONIBLE\""),
+            "the code is the runtime's"
+        );
+        // The document of the service says it, with the header.
+        let doc: serde_json::Value =
+            serde_json::from_str(&file(&files, "services/orders/openapi.json")).unwrap();
+        let get = &doc["paths"]["/orders/{order_id}"]["get"]["responses"];
+        assert!(
+            get["503"]["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("SERVICE_INDISPONIBLE")),
+            "{get}"
+        );
+        assert!(get["503"]["headers"]["Retry-After"].is_object());
+        // A service that calls no other has nothing of it.
+        assert!(!file(&files, "services/payments/src/app/ctx.rs").contains("call_failed"));
+    }
+
     #[test]
     fn a_call_through_a_circuit_names_its_policy_and_one_without_is_left_as_it_was() {
         let files = generate(&sample::showcase()).unwrap();
@@ -2677,7 +2752,8 @@ mod tests {
             .unwrap();
         assert!(rpc < verdict);
         assert!(
-            consumers.contains("__result }?.into_inner()"),
+            consumers.contains("__result }")
+                && consumers.contains("crate::app::ctx::call_failed(\"Orders\", e)"),
             "{consumers}"
         );
         // Without the options, the call is the plain one: nothing of the policy is written.
@@ -2700,7 +2776,7 @@ mod tests {
         let plain = generate(&bare).unwrap();
         let consumers = file(&plain, "services/notifications/src/flows/consumers.rs");
         assert!(
-            consumers.contains(".await?.into_inner()") && !consumers.contains("resilience"),
+            consumers.contains("call_failed(\"Orders\", e)") && !consumers.contains("resilience"),
             "{consumers}"
         );
         assert!(!file(&plain, "services/orders/src/flows/api.rs").contains("resilience: "));

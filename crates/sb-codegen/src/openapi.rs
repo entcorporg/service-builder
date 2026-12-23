@@ -318,6 +318,15 @@ fn step_statuses(route: &Route) -> Vec<(u16, String, bool)> {
                 Step::PasskeyRegisterStart { .. } | Step::PasskeyRegisterFinish { .. } => {
                     Some((400, "The passkey is refused".into(), false))
                 }
+                // `resilience::UNAVAILABLE`, whether the call found nobody or the circuit refused it.
+                Step::CallRpc { .. } => Some((
+                    503,
+                    with_code(
+                        "A service this one calls is not answering",
+                        Some("SERVICE_INDISPONIBLE"),
+                    ),
+                    true,
+                )),
                 // An outbound call that fails ends the route with its own status; one that goes on answers nothing.
                 Step::HttpCall {
                     on_error: sb_model::HttpOnError::Fail,
