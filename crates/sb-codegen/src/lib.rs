@@ -2139,6 +2139,45 @@ mod tests {
     }
 
     #[test]
+    fn a_siret_and_a_vat_number_reach_the_steps_without_spaces_and_may_be_left_blank() {
+        let check = |p: &Project| {
+            let files = generate(p).unwrap();
+            let http = file(&files, "services/orders/src/transport/http.rs");
+            let body = &http[http.find("fn check_signup_body(").unwrap()..];
+            let body = &body[..body.find("\n}\n").unwrap()];
+            body.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let mut p = sample::orders();
+        sample::add_signup(&mut p);
+        let body = check(&p);
+        for expected in [
+            "if let Some(v) = &mut m.siret { eda_runtime::validation::length(\"siret\", v, 0, 20)?; eda_runtime::validation::compact(v); if !v.is_empty() { eda_runtime::validation::siret(\"siret\", v)?; } }",
+            "if let Some(v) = &mut m.vat_number { eda_runtime::validation::compact(v); if !v.is_empty() { eda_runtime::validation::vat_number(\"vat_number\", v)?; } }",
+        ] {
+            assert!(body.contains(expected), "{body}");
+        }
+        let files = generate(&p).unwrap();
+        let openapi = file(&files, "services/orders/openapi.json");
+        assert!(
+            openapi.contains(r#""pattern": "^\\s*(([0-9]\\s*){14})?$""#),
+            "{openapi}"
+        );
+
+        // One that has to be sent cannot be blank.
+        p.messages
+            .iter_mut()
+            .find(|m| m.name == "SignupBody")
+            .and_then(|m| m.fields.iter_mut().find(|f| f.name == "siret"))
+            .unwrap()
+            .optional = false;
+        let body = check(&p);
+        assert!(
+            body.contains("compact(v); eda_runtime::validation::siret(\"siret\", v)?;"),
+            "{body}"
+        );
+    }
+
+    #[test]
     fn headers_and_cookies_fill_the_fields_they_are_declared_for() {
         let files = generate(&sample::showcase()).unwrap();
         let http = file(&files, "services/orders/src/transport/http.rs");

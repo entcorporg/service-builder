@@ -2328,12 +2328,27 @@ fn rules_rs(c: &mut Code, project: &Project, service: &Service) {
                             "eda_runtime::validation::trim(v); eda_runtime::validation::email({field:?}, v)"
                         ),
                         Rule::Siren => format!("eda_runtime::validation::siren({field:?}, v)"),
+                        Rule::Siret | Rule::VatNumber => {
+                            let check = if *rule == Rule::Siret {
+                                "siret"
+                            } else {
+                                "vat_number"
+                            };
+                            let check = format!("eda_runtime::validation::{check}({field:?}, v)?;");
+                            // A form sends an optional field left blank as an empty text.
+                            let check = if f.optional {
+                                format!("if !v.is_empty() {{ {check} }}")
+                            } else {
+                                check
+                            };
+                            return format!("eda_runtime::validation::compact(v); {check}");
+                        }
                     };
                     format!("{call}?;")
                 })
                 .collect();
             let body = calls.join(" ");
-            let by = if f.rules.contains(&Rule::Email) {
+            let by = if f.rules.iter().any(Rule::cleans) {
                 "&mut "
             } else {
                 "&"

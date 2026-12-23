@@ -189,6 +189,16 @@ impl Schemas {
                     item["description"] =
                         "A French company number: 9 digits with a valid Luhn check digit.".into();
                 }
+                // The spaces are allowed: they are removed before the check. An optional one may be empty.
+                Rule::Siret => {
+                    item["pattern"] = spaced(r"([0-9]\s*){14}", f.optional).into();
+                    item["description"] = "The number of a French establishment (SIRET): 14 digits with a valid check digit, spaces ignored.".into();
+                }
+                Rule::VatNumber => {
+                    item["pattern"] =
+                        spaced(r"([A-Za-z]\s*){2}([0-9A-Za-z]\s*){2,13}", f.optional).into();
+                    item["description"] = "An intra-community VAT number: a country code of two letters, then 2 to 13 letters or digits, spaces ignored.".into();
+                }
             }
         }
         let mut schema = if f.repeated {
@@ -568,6 +578,12 @@ fn operation(
     op.insert("responses".into(), Value::Object(responses));
     op.insert("tags".into(), json!([service.name]));
     Value::Object(op)
+}
+
+/// The pattern of a value whose spaces are ignored, that may be left empty when it is optional.
+fn spaced(value: &str, optional: bool) -> String {
+    let or_empty = if optional { "?" } else { "" };
+    format!(r"^\s*({value}){or_empty}$")
 }
 
 #[cfg(test)]

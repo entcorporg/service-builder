@@ -423,6 +423,12 @@ pub enum Rule {
     Email,
     /// A French company number: 9 digits, with a valid Luhn check digit.
     Siren,
+    /// The number of an establishment of a French company: 14 digits, with a valid Luhn check digit (those of La Poste have
+    /// their own check). The spaces, inside too, are removed from the value the steps get. An optional field may be empty.
+    Siret,
+    /// An intra-community VAT number: a country code of two letters, then 2 to 13 letters or digits. The spaces, inside too,
+    /// are removed from the value the steps get; the case is kept. An optional field may be empty.
+    VatNumber,
 }
 
 impl Rule {
@@ -432,7 +438,14 @@ impl Rule {
             Rule::Length { .. } => "length",
             Rule::Email => "email",
             Rule::Siren => "siren",
+            Rule::Siret => "siret",
+            Rule::VatNumber => "vatNumber",
         }
+    }
+
+    /// Whether checking a value also removes spaces from it, so that the steps get what was checked.
+    pub fn cleans(&self) -> bool {
+        matches!(self, Rule::Email | Rule::Siret | Rule::VatNumber)
     }
 }
 
@@ -4459,9 +4472,9 @@ impl Project {
         self.any_field(name, &|f| !f.rules.is_empty())
     }
 
-    /// Whether checking a `name` also cleans it: an e-mail address is kept without the spaces around it.
+    /// Whether checking a `name` also cleans it: an e-mail address is kept without the spaces around it, a SIRET without any.
     pub fn rules_clean(&self, name: &str) -> bool {
-        self.any_field(name, &|f| f.rules.contains(&Rule::Email))
+        self.any_field(name, &|f| f.rules.iter().any(Rule::cleans))
     }
 
     /// Whether a field of the schema, or of one nested in it, is `wanted`.

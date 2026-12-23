@@ -688,6 +688,12 @@ fn rules_row(app: &mut App, ui: &mut Ui, message: &str, index: usize, f: &Field)
                         Rule::Siren => {
                             ui.label(RichText::new("SIREN").size(SM));
                         }
+                        Rule::Siret => {
+                            ui.label(RichText::new("SIRET").size(SM));
+                        }
+                        Rule::VatNumber => {
+                            ui.label(RichText::new("N° de TVA").size(SM));
+                        }
                     }
                     if icon_btn(
                         ui,
@@ -707,6 +713,8 @@ fn rules_row(app: &mut App, ui: &mut Ui, message: &str, index: usize, f: &Field)
             ("Longueur", Rule::Length { min: 1, max: 128 }),
             ("E-mail", Rule::Email),
             ("SIREN", Rule::Siren),
+            ("SIRET", Rule::Siret),
+            ("N° de TVA", Rule::VatNumber),
         ]
         .into_iter()
         .filter(|(_, r)| !f.rules.iter().any(|x| x.kind() == r.kind()))

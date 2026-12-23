@@ -336,7 +336,7 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   le **corps** (`application/json`, sans les champs du chemin ni ceux des en-têtes), les **schémas** (types JSON ci-dessus :
   `bytes` = `contentEncoding: base64`, `timestamp` = `format: date-time`, `uuid` = `format: uuid`, liste, schéma imbriqué par
   `$ref`, `optional` = `null` accepté) et les **règles** en contraintes (`length` = `minLength`/`maxLength`, `email` =
-  `format: email`, `siren` = `pattern`). Les **réponses** : le statut de succès (celui de la route et ceux que choisit un *Répondre*) avec les
+  `format: email`, `siren`, `siret` et `vatNumber` = `pattern`). Les **réponses** : le statut de succès (celui de la route et ceux que choisit un *Répondre*) avec les
   en-têtes posés (`Set-Cookie` pour les cookies, les en-têtes libres) ; puis les erreurs : 400 (requête refusée), 422 (corps illisible
   comme le schéma), 500, et ce que choisissent les étapes : le statut de *Refuser*, 429 avec `Retry-After` pour *Limiter le
   débit*, 401 pour les signatures, jetons et codes, 404 (ou le statut `missing`) d'un SQL qui attend une ligne, 400/401 des
@@ -650,7 +650,14 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   - `email` : `local@domaine.tld`, 254 caractères au plus, avec les caractères d'une adresse sans guillemets et aucune partie
     vide entre deux points : ce que le service mail sait envoyer (un test du service mail le vérifie). Les espaces autour sont
     **retirés de la valeur transmise aux étapes**. Un contrôle de forme : seul un message envoyé à l'adresse dit si elle existe ;
-  - `siren` : 9 chiffres et clé de Luhn valide.
+  - `siren` : 9 chiffres et clé de Luhn valide ;
+  - `siret` : 14 chiffres et clé de Luhn valide ; pour La Poste (SIREN 356000000), une somme des chiffres multiple de 5
+    convient aussi ;
+  - `vatNumber` : code pays de deux lettres puis 2 à 13 lettres ou chiffres, sans distinction de casse. Un contrôle de forme :
+    ni la liste des pays, ni la clé propre à chacun, ni l'existence du numéro (VIES).
+
+  Pour `siret` et `vatNumber`, **tous les espaces** (insécables compris) sont retirés de la valeur transmise aux étapes, et un
+  champ optionnel peut être vide (un formulaire envoie ainsi un champ laissé blanc) ; obligatoire et vide, il est refusé.
   Un champ optionnel n'est vérifié que s'il est présent, une liste élément par élément, un schéma imbriqué par ses propres
   règles, avec le chemin dans le message (`company.name : …`). Chaque sorte de règle une fois par champ (`E_RULE_DUPLICATE`) ;
   seulement sur des champs texte (`E_RULE_TYPE`) de schémas API (`E_RULE_KIND`) ; et un schéma dont les règles ne sont jamais

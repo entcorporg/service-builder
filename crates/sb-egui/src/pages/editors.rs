@@ -304,7 +304,7 @@ fn rules_text(rules: &[Rule]) -> String {
         .map(|r| match r {
             Rule::Length { min, max } => format!("length {min} {max}"),
             Rule::Email => "email".into(),
-            Rule::Siren => "siren".into(),
+            Rule::Siren | Rule::Siret | Rule::VatNumber => r.kind().into(),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -317,13 +317,15 @@ fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
         let rule = match words.as_slice() {
             ["email"] => Rule::Email,
             ["siren"] => Rule::Siren,
+            ["siret"] => Rule::Siret,
+            ["vatNumber"] => Rule::VatNumber,
             ["length", min, max] => match (min.parse(), max.parse()) {
                 (Ok(min), Ok(max)) if min <= max => Rule::Length { min, max },
                 _ => return Err(format!("« {line} » : length MIN MAX, avec MIN <= MAX.")),
             },
             _ => {
                 return Err(format!(
-                    "« {line} » : règles possibles : length MIN MAX, email, siren."
+                    "« {line} » : règles possibles : length MIN MAX, email, siren, siret, vatNumber."
                 ));
             }
         };
@@ -387,7 +389,7 @@ pub fn field_form(app: &mut App, message: usize, index: Option<usize>) {
                 "Règles (champs texte)",
                 Kind::Multiline(rules_text(current.as_ref().map_or(&[][..], |f| &f.rules))),
             )
-            .help("Une par ligne : length MIN MAX, email, siren. Vérifiées par la route avant toute étape (400 sinon)."),
+            .help("Une par ligne : length MIN MAX, email, siren, siret, vatNumber. Vérifiées par la route avant toute étape (400 sinon)."),
         );
         inputs.push(Input::new(
             "Lu depuis",

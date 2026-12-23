@@ -982,7 +982,7 @@ pub fn add_sealed_text(p: &mut Project) {
 }
 
 /// Adds to the first service a sign-up route whose request carries rules: an e-mail, a password of 10 to 128
-/// characters (the bound that keeps a huge one away from argon2), an optional SIREN, a list of contact
+/// characters (the bound that keeps a huge one away from argon2), an optional SIREN, SIRET and VAT number, a list of contact
 /// e-mails and a nested company. The route reads none of them by hand: the generated handler checks them
 /// before any step runs.
 pub fn add_signup(p: &mut Project) {
@@ -994,6 +994,10 @@ pub fn add_signup(p: &mut Project) {
     };
     let mut siren = ruled("siren", vec![Rule::Siren]);
     siren.optional = true;
+    let mut siret = ruled("siret", vec![Rule::Length { min: 0, max: 20 }, Rule::Siret]);
+    siret.optional = true;
+    let mut vat_number = ruled("vat_number", vec![Rule::VatNumber]);
+    vat_number.optional = true;
     let mut contacts = ruled("contacts", vec![Rule::Email]);
     contacts.repeated = true;
     let company = msg_field("company", "SignupCompany");
@@ -1009,6 +1013,8 @@ pub fn add_signup(p: &mut Project) {
             siren,
             contacts,
             company,
+            siret,
+            vat_number,
         ],
     ));
     p.messages
