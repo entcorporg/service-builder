@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sb_model::names::route_params;
 use sb_model::names::{shouty, snake, topic_const};
-use sb_model::typing::{Scope, TypeRef};
+use sb_model::typing::{Literal, Scope, TypeRef};
 use sb_model::{Assignment, OnFail, PdfAlign, PdfFormat, PdfSeparatorKind, Weakness};
 use sb_model::{
     BodyFormat, CSV_MAX_BODY_BYTES, Column, ColumnType, CsvMode, DEFAULT_HTTP_PORT, Expr,
@@ -23,7 +23,9 @@ use sb_model::{
     sql_row_name,
 };
 
-use crate::expr::{condition_code, log_code, lower, lower_bare, rust_let_type, struct_literal};
+use crate::expr::{
+    condition_code, literal_code, log_code, lower, lower_bare, rust_let_type, struct_literal,
+};
 use crate::writer::Code;
 
 mod sqlread;
@@ -4790,17 +4792,18 @@ fn column_rust(col: &Column) -> String {
     }
 }
 
-/// The value of an SQL parameter. An absent one written in the step says its type: `.bind(None)` alone does not compile.
+/// The value of an SQL parameter. A literal written in the step says its type, that of the column: `.bind(None)` does not
+/// compile, and `.bind(0)` sends an int4 where a variable of the flow sends an int8. sqlx keeps a prepared statement under
+/// its text alone, so two steps with the same text and other types fail on the same connection.
 fn lower_bound(
     project: &Project,
     scope: &Scope,
     expr: &Expr,
     to: &TypeRef,
 ) -> Result<String, CodegenError> {
-    let code = lower(project, scope, expr, to)?;
-    if code != "None" {
-        return Ok(code);
-    }
+    let Expr::Literal { value } = expr else {
+        return lower(project, scope, expr, to);
+    };
     let base = match to.ty {
         FieldType::Bool => "bool",
         FieldType::Int32 => "i32",
@@ -4809,7 +4812,25 @@ fn lower_bound(
         FieldType::Double => "f64",
         _ => "String",
     };
-    Ok(format!("None::<{base}>"))
+    let typed = |lit: &Literal| match lit {
+        Literal::Int(_) | Literal::Float(_) => {
+            let number = literal_code(lit, &TypeRef::scalar(to.ty.clone()));
+            format!("{number}_{base}")
+        }
+        other => literal_code(other, &TypeRef::scalar(to.ty.clone())),
+    };
+    Ok(
+        match sb_model::typing::coerce_literal(value, to).map_err(CodegenError::Internal)? {
+            Literal::None => format!("None::<{base}>"),
+            Literal::List(items) if items.is_empty() => format!("Vec::<{base}>::new()"),
+            Literal::List(items) => {
+                let items: Vec<String> = items.iter().map(typed).collect();
+                format!("vec![{}]", items.join(", "))
+            }
+            lit if to.optional => format!("Some({})", typed(&lit)),
+            lit => typed(&lit),
+        },
+    )
 }
 
 /// What a flow sees for a column (nullable columns are optional).
@@ -4854,7 +4875,7 @@ fn where_condition<'a>(
                 repeated: true,
                 ..TypeRef::scalar(column.ty.field_type())
             };
-            binds.push(lower(project, scope, &cond.value, &list)?);
+            binds.push(lower_bound(project, scope, &cond.value, &list)?);
             let cast = if column.ty.is_text_cast() {
                 format!("::{}[]", column.ty.sql().to_lowercase())
             } else {

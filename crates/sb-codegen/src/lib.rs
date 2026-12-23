@@ -894,6 +894,68 @@ mod tests {
         }
     }
 
+    /// sqlx keeps a prepared statement under its text alone: two steps with the same text must send the same types.
+    #[test]
+    fn a_number_literal_is_bound_with_the_type_of_its_column() {
+        use sb_model::{
+            Assignment, CmpOp, Column, ColumnType, Expr, SqlCondition, SqlOp, SqlTest, Step,
+        };
+        let literal = |value: serde_json::Value| Expr::Literal { value };
+        let columns = [
+            ("qty", ColumnType::Int64, false, "0_i64"),
+            ("rank", ColumnType::Int32, false, "0_i32"),
+            ("ratio", ColumnType::Float, false, "0.0_f32"),
+            ("weight", ColumnType::Double, false, "0.0_f64"),
+            ("spare", ColumnType::Int64, true, "Some(0_i64)"),
+        ];
+        for write in [SqlOp::Insert, SqlOp::Upsert, SqlOp::Update] {
+            let mut p = sample::orders();
+            for (name, ty, nullable, _) in columns {
+                let mut column = Column::new(name, ty);
+                column.nullable = nullable;
+                p.services[0].tables[0].columns.push(column);
+            }
+            let Step::Sql {
+                op,
+                conflict,
+                values,
+                conditions,
+                ..
+            } = &mut p.services[0].routes[0].steps[3]
+            else {
+                panic!("not an SQL step");
+            };
+            *op = write;
+            if write == SqlOp::Upsert {
+                *conflict = vec!["order_id".into()];
+            }
+            for (name, ..) in columns {
+                values.push(Assignment {
+                    field: name.into(),
+                    value: literal(0.into()),
+                });
+            }
+            if write == SqlOp::Update {
+                conditions.push(SqlCondition::new("qty", CmpOp::Gt, literal((-7).into())));
+                for list in [serde_json::json!([1, 2]), serde_json::json!([])] {
+                    let mut within = SqlCondition::new("qty", CmpOp::Eq, literal(list));
+                    within.test = SqlTest::In;
+                    conditions.push(within);
+                }
+            }
+            let files = generate(&p).unwrap();
+            let api = file(&files, "services/orders/src/flows/api.rs");
+            for (name, _, _, code) in columns {
+                assert!(api.contains(&format!(".bind({code})")), "{name}: {api}");
+            }
+            if write == SqlOp::Update {
+                assert!(api.contains(".bind(-7_i64)"), "{api}");
+                assert!(api.contains(".bind(vec![1_i64, 2_i64])"), "{api}");
+                assert!(api.contains(".bind(Vec::<i64>::new())"), "{api}");
+            }
+        }
+    }
+
     #[test]
     fn a_read_model_is_fed_by_an_idempotent_consumer_that_upserts_and_deletes() {
         use sb_model::{CmpOp, Condition, Consumer, Expr, SqlCondition, SqlOp, Step, validate};
