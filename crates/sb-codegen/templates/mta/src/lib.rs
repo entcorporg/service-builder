@@ -8,6 +8,7 @@ pub mod metrics;
 pub mod middlewares;
 pub mod mta;
 pub mod mta_rules;
+pub mod public_address;
 pub mod routes;
 pub mod seed;
 pub mod tags;

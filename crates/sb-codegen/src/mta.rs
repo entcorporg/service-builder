@@ -76,6 +76,10 @@ const FIXED: &[(&str, &str)] = &[
         include_str!("../templates/mta/src/mailbox.rs"),
     ),
     (
+        "src/public_address.rs",
+        include_str!("../templates/mta/src/public_address.rs"),
+    ),
+    (
         "src/mail_failure.rs",
         include_str!("../templates/mta/src/mail_failure.rs"),
     ),

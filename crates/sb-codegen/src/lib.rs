@@ -3495,6 +3495,7 @@ mod tests {
             "services/mailer/src/mta/smtp.rs",
             "services/mailer/src/mta/dkim.rs",
             "services/mailer/src/mailbox.rs",
+            "services/mailer/src/public_address.rs",
             "services/mailer/src/tags.rs",
             "services/mailer/src/bounce/server.rs",
             "services/mailer/migrations/20260302000001_mail_queue.sql",

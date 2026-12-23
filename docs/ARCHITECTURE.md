@@ -1326,7 +1326,11 @@ signe). Les boîtes ne sont pas dans le projet : l'application les définit par 
 username, password}` (`password` omis à la mise à jour = gardé, jamais rendu). Le mot de passe est chiffré en AES-256-GCM
 (`MAILBOX_KEY`). Une CRUD et non un topic : un secret publié dans Kafka resterait dans la rétention et les `.dlq`. Sans boîte
 pour la clé, le mail échoue pour de bon, ou part de l'expéditeur avec `mailboxOptional`. `security: none` et un port autre que
-25, 465, 587, 2525 demandent `MAILBOX_ALLOW_INSECURE=true` (développement). Les routes n'existent que si un événement a
+25, 465, 587, 2525 demandent `MAILBOX_ALLOW_INSECURE=true` (développement). L'hôte vient d'un client : il ne doit pas mener au
+réseau interne. `PUT` refuse (400) une adresse privée et un nom sans point ; à chaque envoi, le nom est résolu et, si une de ses
+adresses n'est pas publique (`public_address.rs` : privée, loopback, lien-local, CGNAT, métadonnées, IPv4 et IPv6), le mail échoue
+pour de bon (`HOTE_INJOIGNABLE`) sans connexion. Sinon la connexion va à l'adresse contrôlée, et le certificat est vérifié sur
+le nom. `MAILBOX_ALLOW_INSECURE=true` lève aussi cette règle. Les routes n'existent que si un événement a
 `mailbox` ; elles sont sur le port HTTP interne du service, à ne pas publier, et un flux les
 appelle par un `httpCall` dont `service` est le service mail.
 
