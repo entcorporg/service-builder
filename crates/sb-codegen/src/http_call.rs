@@ -111,6 +111,7 @@ pub fn http_call_step(
         id,
         method,
         base_url_env,
+        service: _,
         path,
         query,
         headers,

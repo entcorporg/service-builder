@@ -344,6 +344,12 @@ pub fn build(project: &Project, diagnostics: &[Diagnostic]) -> Graph {
                     } if !service.is_empty() => {
                         called.entry(service).or_default().insert(method);
                     }
+                    Step::HttpCall {
+                        service: Some(service),
+                        ..
+                    } => {
+                        called.entry(service).or_default().insert("HTTP");
+                    }
                     _ => {}
                 });
             }

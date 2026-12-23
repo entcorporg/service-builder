@@ -297,7 +297,12 @@ pub fn service(p: &mut Project, from: &str, to: &str) {
         rewrite(steps, |o| {
             if matches!(
                 kind(o),
-                "callRpc" | "publishLive" | "liveGrants" | "sessionTrace" | "sessionRevoke"
+                "callRpc"
+                    | "httpCall"
+                    | "publishLive"
+                    | "liveGrants"
+                    | "sessionTrace"
+                    | "sessionRevoke"
             ) {
                 set_if(o, "service", from, to);
             }
@@ -1006,6 +1011,30 @@ mod tests {
             .unwrap();
         let json = serde_json::to_string(&list.steps).unwrap();
         assert!(!json.contains("purchase_order_lines"), "{json}");
+    }
+
+    #[test]
+    fn renaming_a_service_follows_the_http_calls_sent_to_it() {
+        let mut p = sample::showcase();
+        let mailer = p
+            .services
+            .iter()
+            .find(|s| s.kind == sb_model::ServiceKind::Mta);
+        let mailer = mailer.unwrap().name.clone();
+        let route = p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "create_payment_intent");
+        let sb_model::Step::HttpCall { service: to, .. } = &mut route.unwrap().steps[0] else {
+            panic!("an httpCall")
+        };
+        *to = Some(mailer.clone());
+        service(&mut p, &mailer, "Postman");
+        assert_eq!(
+            p.services[0].http_services().get("STRIPE_API_URL"),
+            Some(&"Postman")
+        );
+        assert_eq!(errors(&p), 0);
     }
 
     #[test]

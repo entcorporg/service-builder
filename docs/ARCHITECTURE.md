@@ -1207,6 +1207,12 @@ workspace généré (avec ses propres tests : `cargo test -p eda-runtime`), et v
     (la clé dans l'en-tête `authHeader`). Les secrets sont lus **dans l'environnement** (`authEnv`, `authPasswordEnv`), à chaque
     appel, vérifiés au démarrage, **jamais journalisés** (ni URL, ni en-tête, ni corps : seulement le statut). Un secret ne part
     jamais en clair en `http://` vers une autre machine que la sienne (`localhost`, `127.*`) : le service ne démarre pas.
+  - **Service du projet** (`service`, facultatif) : l'appel va à un service de la pile qui répond en HTTP (les `/mailboxes` d'un
+    service mail, une route interne) et non à une API externe. `http://` avec un secret est alors admis, mais seulement vers un
+    nom du réseau interne : sans point (`http://mta:8083`), `.svc`, `.svc.cluster.local` ou `.internal` (`check_internal`) ; un
+    hôte public ou une adresse IP reste refusé au démarrage. L'infra exportée pose l'adresse dans la variable `baseUrlEnv` ; le
+    secret vient du fichier d'environnement, commun aux services. Le service visé doit répondre en HTTP, et la variable ne sert
+    qu'à lui (`E_HTTP_CALL_SERVICE`). Limite : ce trafic n'est pas chiffré, le réseau de la pile doit être privé.
   - **Réponse** : `response` est un schéma `api` du projet (`E_HTTP_CALL_RESPONSE` sinon) dans lequel le JSON est lu (les champs
     qu'il ne nomme pas sont ignorés, ceux qui manquent prennent leur défaut), `bind` la variable qui le reçoit, `statusBind` une
     variable `int32` qui reçoit le statut HTTP (`0` : personne n'a répondu). Une réponse 2xx vide donne le schéma par défaut ; une
@@ -1321,7 +1327,8 @@ username, password}` (`password` omis à la mise à jour = gardé, jamais rendu)
 (`MAILBOX_KEY`). Une CRUD et non un topic : un secret publié dans Kafka resterait dans la rétention et les `.dlq`. Sans boîte
 pour la clé, le mail échoue pour de bon, ou part de l'expéditeur avec `mailboxOptional`. `security: none` et un port autre que
 25, 465, 587, 2525 demandent `MAILBOX_ALLOW_INSECURE=true` (développement). Les routes n'existent que si un événement a
-`mailbox` ; elles sont sur le port HTTP interne du service, à ne pas publier. Limites : pas d'OAuth2 (mot de passe ou mot de
+`mailbox` ; elles sont sur le port HTTP interne du service, à ne pas publier, et un flux les
+appelle par un `httpCall` dont `service` est le service mail. Limites : pas d'OAuth2 (mot de passe ou mot de
 passe d'application), et un rebond revient à la boîte de l'utilisateur, pas au service.
 
 **Les étiquettes** (`mail.tags`, `{name, value}` ou `{name, field}`) deviennent des en-têtes SMTP selon `MAIL_TAGS_FORMAT` :

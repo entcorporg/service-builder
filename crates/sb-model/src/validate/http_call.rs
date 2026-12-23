@@ -99,10 +99,77 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn http_call(&mut self, scope: &mut Scope, path: &str, step: &Step) {
+    /// A call to a service of the project: one that answers HTTP, with a variable of its own for the address.
+    fn http_service(&mut self, caller: &Service, name: &str, base_url_env: &str, path: &str) {
+        let project = self.project;
+        let at = format!("{path}/service");
+        let Some(target) = project.service(name) else {
+            self.error("E_UNKNOWN_SERVICE", at, format!("unknown service `{name}`"));
+            return;
+        };
+        if target.name == caller.name {
+            self.error("E_SELF_CALL", at, "a service cannot call itself over HTTP");
+        } else if target.answers_http().is_none() {
+            self.error(
+                "E_HTTP_CALL_SERVICE",
+                at,
+                format!(
+                    "`{name}` does not answer HTTP: it has no route (its RPCs are for `callRpc`)"
+                ),
+            );
+        }
+        // One variable is one address: the exported stack writes it, and the rule on `http://` depends on it.
+        let mut shared = false;
+        for step in caller.handler_steps() {
+            step.walk(&mut |s| {
+                if let Step::HttpCall {
+                    base_url_env: env,
+                    service,
+                    ..
+                } = s
+                {
+                    shared |= env == base_url_env && service.as_deref() != Some(name);
+                }
+            });
+        }
+        if shared {
+            self.error(
+                "E_HTTP_CALL_SERVICE",
+                format!("{path}/baseUrlEnv"),
+                format!(
+                    "another call of this service sends `{base_url_env}` elsewhere than to `{name}`: one variable per service called"
+                ),
+            );
+        }
+        let shouty = crate::names::shouty;
+        if let Some(rpc) = project
+            .services
+            .iter()
+            .find(|s| !s.rpcs.is_empty() && base_url_env == format!("{}_URL", shouty(&s.name)))
+        {
+            self.error(
+                "E_HTTP_CALL_SERVICE",
+                format!("{path}/baseUrlEnv"),
+                format!(
+                    "`{base_url_env}` is the gRPC address of `{}`: use another name (e.g. `{}_HTTP_URL`)",
+                    rpc.name,
+                    shouty(name)
+                ),
+            );
+        }
+    }
+
+    pub(super) fn http_call(
+        &mut self,
+        caller: &Service,
+        scope: &mut Scope,
+        path: &str,
+        step: &Step,
+    ) {
         let Step::HttpCall {
             method,
             base_url_env,
+            service,
             path: url_path,
             query,
             headers,
@@ -137,6 +204,9 @@ impl Checker<'_> {
                      read from the environment, never from the flow"
                 ),
             );
+        }
+        if let Some(name) = service {
+            self.http_service(caller, name, base_url_env, path);
         }
         self.http_path(scope, url_path, &format!("{path}/path"));
         self.http_pairs(
@@ -538,6 +608,38 @@ mod tests {
             fields!(s, path => { *path = "/v1/payment_intents/{input.order_id}".into(); });
         });
         assert_eq!(found, vec![]);
+    }
+
+    #[test]
+    fn a_call_to_a_service_of_the_project_needs_one_that_answers_http_and_a_variable_of_its_own() {
+        let p = showcase();
+        let caller = p.services[0].name.clone();
+        let named = |ok: &dyn Fn(&Service) -> bool| {
+            let found = p.services.iter().find(|s| ok(s));
+            found.unwrap().name.clone()
+        };
+        let mailer = named(&|s| s.kind == ServiceKind::Mta);
+        let silent = named(&|s| s.name != caller && s.answers_http().is_none());
+        let to = |target: &str, env: &str| {
+            with_stripe(|s| {
+                fields!(s, service, base_url_env => {
+                    *service = Some(target.into());
+                    *base_url_env = env.into();
+                });
+            })
+        };
+        assert_eq!(to(&mailer, "MAILER_HTTP_URL"), vec![]);
+        assert!(has(&to("Ghost", "GHOST_HTTP_URL"), "E_UNKNOWN_SERVICE"));
+        assert!(has(&to(&caller, "SELF_HTTP_URL"), "E_SELF_CALL"));
+        assert!(has(&to(&silent, "SILENT_HTTP_URL"), "E_HTTP_CALL_SERVICE"));
+        // The Twilio route sends this variable to an external API.
+        assert!(has(&to(&mailer, "TWILIO_API_URL"), "E_HTTP_CALL_SERVICE"));
+        // The gRPC address of a service.
+        let env = format!(
+            "{}_URL",
+            crate::names::shouty(&named(&|s| !s.rpcs.is_empty()))
+        );
+        assert!(has(&to(&mailer, &env), "E_HTTP_CALL_SERVICE"));
     }
 
     #[test]

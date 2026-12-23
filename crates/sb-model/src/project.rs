@@ -2868,6 +2868,11 @@ pub enum Step {
         method: HttpMethod,
         /// Environment variable that holds the base URL (`https://api.stripe.com`).
         base_url_env: String,
+        /// A service of the project this call goes to, over HTTP inside the stack (the `/mailboxes` of a mail service, an
+        /// internal route), instead of an external API. Its address may then be `http://` even with a secret, but only on a
+        /// name of the internal network (`http://mta:8083`); the exported stack sets `base_url_env`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service: Option<String>,
         /// Starts with `/`; `{variable}` placeholders are values of the flow, encoded as a single segment.
         path: String,
         /// Query string parameters, one `name = value` each (a value that is absent is left out).
@@ -4667,6 +4672,32 @@ impl Service {
             .chain(self.routes.iter().flat_map(|r| &r.steps))
             .chain(self.consumers.iter().flat_map(|c| &c.steps))
             .chain(self.jobs.iter().flat_map(|j| &j.steps))
+    }
+
+    /// The port the service answers HTTP on, if it does.
+    pub fn answers_http(&self) -> Option<u16> {
+        match self.kind {
+            ServiceKind::Standard => self.http_port.filter(|_| !self.routes.is_empty()),
+            ServiceKind::Mta | ServiceKind::Realtime => self.http_port,
+        }
+    }
+
+    /// The services of the project its `httpCall` steps go to: the variable of each address, with the service.
+    pub fn http_services(&self) -> std::collections::BTreeMap<&str, &str> {
+        let mut called = std::collections::BTreeMap::new();
+        for step in self.handler_steps() {
+            step.walk(&mut |s| {
+                if let Step::HttpCall {
+                    base_url_env,
+                    service: Some(service),
+                    ..
+                } = s
+                {
+                    called.insert(base_url_env.as_str(), service.as_str());
+                }
+            });
+        }
+        called
     }
 
     /// The topics the `verifyJwt` steps of the service read their keys from (the source `topic`).

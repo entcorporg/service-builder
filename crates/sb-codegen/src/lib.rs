@@ -3231,6 +3231,45 @@ mod tests {
     }
 
     #[test]
+    fn a_call_to_a_service_of_the_project_is_checked_as_an_internal_one() {
+        let mut p = sample::showcase();
+        let mailer = p
+            .services
+            .iter()
+            .find(|s| s.kind == sb_model::ServiceKind::Mta);
+        let mailer = mailer.unwrap().name.clone();
+        let route = p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "create_payment_intent");
+        let sb_model::Step::HttpCall {
+            base_url_env,
+            service,
+            ..
+        } = &mut route.unwrap().steps[0]
+        else {
+            panic!("an httpCall")
+        };
+        *base_url_env = "MAILER_HTTP_URL".into();
+        *service = Some(mailer);
+        let files = generate(&p).unwrap();
+        let config: String = file(&files, "services/orders/src/app/config.rs")
+            .split_whitespace()
+            .collect();
+        assert!(
+            config.contains(
+                "check_internal(&[(\"MAILER_HTTP_URL\",&[\"STRIPE_SECRET_KEY\"][..])])?;"
+            ),
+            "{config}"
+        );
+        // The external API next to it keeps the strict rule.
+        assert!(
+            config.contains("check_config(&[(\"TWILIO_API_URL\","),
+            "{config}"
+        );
+    }
+
+    #[test]
     fn the_values_of_a_path_go_through_the_segment_encoder_and_optional_values_are_left_out_when_absent()
      {
         let mut p = sample::orders();

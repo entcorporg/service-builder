@@ -8,7 +8,8 @@
 //!   segment, a query or a fragment, nor be `.` or `..`); the query and a form body are encoded here, a header value
 //!   that is not a valid one is a `400`;
 //! * the **secrets** (token, password, key) are read from the environment on each call and never logged; nor is any URL,
-//!   header or body, only the status. A secret is never sent in clear over `http://` to anything but this machine;
+//!   header or body, only the status. A secret is never sent in clear over `http://` to anything but this machine
+//!   or a service of the project on the internal network ([`check_internal`]);
 //! * a call has a **time limit** per attempt, an answer a **size limit** (5 MiB), and a retry only follows a failure that
 //!   means "try again" (no answer in time, host unreachable, 429, 502, 503, 504), with a growing wait.
 //!
@@ -176,6 +177,14 @@ fn is_loopback(host: &str) -> bool {
     host == "localhost" || host.ends_with(".localhost") || host == "[::1]" || host.starts_with("127.")
 }
 
+/// A name only the internal network resolves: a service of the stack (`mta`, no dot), of a Kubernetes cluster
+/// (`mta.prod.svc.cluster.local`), or in `.internal`, which no public domain can use. Never an IP address: it does not say
+/// whose it is.
+fn is_internal(host: &str) -> bool {
+    host.starts_with(|c: char| c.is_ascii_alphabetic())
+        && (!host.contains('.') || [".svc", ".svc.cluster.local", ".internal"].iter().any(|end| host.ends_with(end)))
+}
+
 /// The base address, checked: `http(s)://host[:port][/prefix]`, no credentials, query or fragment.
 fn parse_base(value: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(value.trim()).map_err(|e| anyhow!("not a URL: {e}"))?;
@@ -210,13 +219,23 @@ fn secret(env: &str) -> Result<String> {
 /// when a secret would travel in clear over `http://` to another machine. `targets` are `(base URL variable, secret
 /// variables)`. Nothing is requested here.
 pub fn check_config(targets: &[(&str, &[&str])]) -> Result<()> {
+    check(targets, is_loopback, "use https://")
+}
+
+/// The same for the services of the project a flow calls over HTTP (the `service` of the step): a secret may also travel over
+/// `http://` to a name of the internal network. A public host is refused like in [`check_config`].
+pub fn check_internal(targets: &[(&str, &[&str])]) -> Result<()> {
+    check(targets, |host| is_loopback(host) || is_internal(host), "use the internal name of the service (http://mta:8083) or https://")
+}
+
+fn check(targets: &[(&str, &[&str])], plain_allowed: fn(&str) -> bool, advice: &str) -> Result<()> {
     for (env, secrets) in targets {
         let url = base_url(env)?;
         for s in *secrets {
             secret(s)?;
         }
-        if !secrets.is_empty() && url.scheme() == "http" && !url.host_str().is_some_and(is_loopback) {
-            anyhow::bail!("{env} is http:// and the call carries a secret: use https://");
+        if !secrets.is_empty() && url.scheme() == "http" && !url.host_str().is_some_and(plain_allowed) {
+            anyhow::bail!("{env} is http:// and the call carries a secret: {advice}");
         }
     }
     Ok(())
@@ -695,6 +714,40 @@ mod tests {
         assert!(!ok(&[("EDA_TEST_PLAIN", &["EDA_TEST_SECRET"])]));
         assert!(ok(&[("EDA_TEST_PLAIN", &[])]));
         assert!(ok(&[("EDA_TEST_LOCAL", &["EDA_TEST_SECRET"])]));
+    }
+
+    #[test]
+    fn a_secret_goes_in_clear_to_a_service_of_the_stack_but_never_to_a_public_host() {
+        type Check = fn(&[(&str, &[&str])]) -> Result<()>;
+        unsafe { std::env::set_var("EDA_TEST_INTERNAL_SECRET", "s") };
+        let accepts = |url: &str, check: Check| {
+            unsafe { std::env::set_var("EDA_TEST_INTERNAL_URL", url) };
+            check(&[("EDA_TEST_INTERNAL_URL", &["EDA_TEST_INTERNAL_SECRET"])]).is_ok()
+        };
+        for inside in [
+            "http://mta:8083",
+            "http://mta.prod.svc:8083",
+            "http://mta.prod.svc.cluster.local",
+            "http://mta.internal",
+            "http://127.0.0.1:8083",
+            "https://api.example.com",
+        ] {
+            assert!(accepts(inside, check_internal), "{inside}");
+        }
+        for outside in [
+            "http://api.example.com",
+            "http://mta.example.com:8083",
+            "http://svc.cluster.local.example.com",
+            "http://203.0.113.7:8083",
+            // The same address as one number.
+            "http://3405803783",
+            "http://[2001:db8::1]:8083",
+            "http://mta@api.example.com",
+        ] {
+            assert!(!accepts(outside, check_internal), "{outside}");
+        }
+        // When the project does not say so, the name of a container is an external host like another.
+        assert!(!accepts("http://mta:8083", check_config));
     }
 
     #[tokio::test]

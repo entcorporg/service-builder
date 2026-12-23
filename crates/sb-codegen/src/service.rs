@@ -597,19 +597,30 @@ fn config_rs(project: &Project, service: &Service, publishes: bool) -> String {
             list.join(", ")
         ));
     }
-    let targets = crate::http_call::http_targets(service);
-    if !targets.is_empty() {
+    // The services of the project apart: `http://` with a secret is fine there, on a name of the internal network only.
+    let inside = service.http_services();
+    let (mut external, mut internal) = (vec![], vec![]);
+    for (base, secrets) in crate::http_call::http_targets(service) {
+        let secrets: Vec<String> = secrets.iter().map(|s| format!("{s:?}")).collect();
+        let target = format!("({base:?}, &[{}][..])", secrets.join(", "));
+        if inside.contains_key(base) {
+            internal.push(target);
+        } else {
+            external.push(target);
+        }
+    }
+    if !external.is_empty() {
         c.line("// The external services this one calls: their addresses and secrets are in the environment, and nothing is requested here.");
-        let list: Vec<String> = targets
-            .iter()
-            .map(|(base, secrets)| {
-                let secrets: Vec<String> = secrets.iter().map(|s| format!("{s:?}")).collect();
-                format!("({base:?}, &[{}][..])", secrets.join(", "))
-            })
-            .collect();
         c.line(format!(
             "eda_runtime::http_client::check_config(&[{}])?;",
-            list.join(", ")
+            external.join(", ")
+        ));
+    }
+    if !internal.is_empty() {
+        c.line("// The services of the project this one calls over HTTP: their addresses are names of the internal network.");
+        c.line(format!(
+            "eda_runtime::http_client::check_internal(&[{}])?;",
+            internal.join(", ")
         ));
     }
     let keys = encryption_keys(service);

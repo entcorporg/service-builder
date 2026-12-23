@@ -67,7 +67,7 @@ pub fn has_editor(kind: &str, key: &str, spec_kind: &Kind, table: bool) -> bool 
         | ("cacheGet" | "cacheSet" | "cacheUpdate", "schema")
         | ("sql", "into") => true,
         ("hashPassword" | "verifyPassword", "weakness") => true,
-        ("httpCall", "auth" | "response" | "onError" | "bodyFormat") => true,
+        ("httpCall", "auth" | "response" | "onError" | "bodyFormat" | "service") => true,
         ("sql", "values") => table,
         ("sql", "table") => true,
         (
@@ -183,6 +183,7 @@ pub fn structured(
         ("httpCall", "onError") => labelled(ui, id, text, &HTTP_ON_ERROR),
         ("httpCall", "bodyFormat") => labelled(ui, id, text, &HTTP_BODY_FORMAT),
         ("httpCall", "response") => http_response(app, ui, id, text),
+        ("httpCall", "service") => http_service(app, ui, id, service, text),
         _ => {
             let noun = match spec.key.as_str() {
                 "claims" => "un claim",
@@ -460,6 +461,33 @@ fn http_response(app: &mut App, ui: &mut Ui, id: egui::Id, text: &str) -> Option
         text.to_string()
     };
     super::assignments::pick(ui, id.with("response"), &current, &options, f32::MAX)
+        .map(|v| if v == none { String::new() } else { v })
+}
+
+/// The service of the project a call goes to, among those that answer HTTP; none: an external API.
+fn http_service(
+    app: &mut App,
+    ui: &mut Ui,
+    id: egui::Id,
+    caller: usize,
+    text: &str,
+) -> Option<String> {
+    let none = "aucun : une API externe".to_string();
+    let mut options = vec![none.clone()];
+    options.extend(
+        app.project()
+            .services
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| *i != caller && s.answers_http().is_some())
+            .map(|(_, s)| s.name.clone()),
+    );
+    let current = if text.trim().is_empty() {
+        none.clone()
+    } else {
+        text.to_string()
+    };
+    super::assignments::pick(ui, id.with("service"), &current, &options, f32::MAX)
         .map(|v| if v == none { String::new() } else { v })
 }
 

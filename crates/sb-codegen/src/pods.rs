@@ -151,10 +151,7 @@ fn has(project: &Project, kind: ServiceKind) -> bool {
 
 /// The port a service answers HTTP on, if it does.
 fn http_port(service: &Service) -> Option<u16> {
-    match service.kind {
-        ServiceKind::Standard => service.http_port.filter(|_| !service.routes.is_empty()),
-        ServiceKind::Mta | ServiceKind::Realtime => service.http_port,
-    }
+    service.answers_http()
 }
 
 fn grpc_port(service: &Service) -> Option<u16> {
@@ -795,6 +792,17 @@ fn environment(project: &Project, service: &Service) -> Vec<(String, String)> {
                 {
                     env.push((
                         format!("{}_URL", shouty(&other.name)),
+                        format!("http://{}:{port}", crate_name(other)),
+                    ));
+                }
+            }
+            // Where the services it calls over HTTP answer, in the variable its steps name.
+            for (name, target) in service.http_services() {
+                if let Some(other) = project.service(target)
+                    && let Some(port) = http_port(other)
+                {
+                    env.push((
+                        name.to_string(),
                         format!("http://{}:{port}", crate_name(other)),
                     ));
                 }
@@ -1566,6 +1574,34 @@ mod tests {
             compose.contains(&format!("ORDERS_URL: \"http://orders:{}\"", orders.port)),
             "{compose}"
         );
+    }
+
+    #[test]
+    fn a_service_called_over_http_is_found_by_the_variable_the_step_names() {
+        let mut p = sample::showcase();
+        assert!(!compose_of(&p).contains("MAILER_HTTP_URL"));
+        let mailer = p.services.iter().find(|s| s.kind == ServiceKind::Mta);
+        let mailer = mailer.unwrap().clone();
+        let route = p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "create_payment_intent");
+        let sb_model::Step::HttpCall {
+            base_url_env,
+            service,
+            ..
+        } = &mut route.unwrap().steps[0]
+        else {
+            panic!("an httpCall")
+        };
+        *base_url_env = "MAILER_HTTP_URL".into();
+        *service = Some(mailer.name.clone());
+        let line = format!(
+            "MAILER_HTTP_URL: \"http://{}:{}\"",
+            service_name(&mailer),
+            mailer.http_port.unwrap()
+        );
+        assert_eq!(compose_of(&p).matches(&line).count(), 1, "{line}");
     }
 
     #[test]

@@ -599,7 +599,7 @@ fn mta_doc(svc: &Service) -> String {
     }
     let rules = || svc.consumers.iter().filter_map(|c| c.mail.as_ref());
     if rules().any(|r| r.mailbox.is_some()) {
-        s.push_str("\n### User mailboxes\n\nSet `MAILBOX_KEY` (encrypts the passwords) and `MAILBOX_API_TOKEN`, 32 characters at least each. The application defines a mailbox with `PUT /mailboxes/{key}` (`Authorization: Bearer <token>`, body `{\"email\", \"name\", \"host\", \"port\", \"security\": \"starttls\"|\"tls\", \"username\", \"password\"}`; `GET`, `DELETE`, `GET /mailboxes`). Keep these routes off the public network. In development, `MAILBOX_ALLOW_INSECURE=true` allows `security: none` and any port (Mailpit).\n");
+        s.push_str("\n### User mailboxes\n\nSet `MAILBOX_KEY` (encrypts the passwords) and `MAILBOX_API_TOKEN`, 32 characters at least each. The application defines a mailbox with `PUT /mailboxes/{key}` (`Authorization: Bearer <token>`, body `{\"email\", \"name\", \"host\", \"port\", \"security\": \"starttls\"|\"tls\", \"username\", \"password\"}`; `GET`, `DELETE`, `GET /mailboxes`). A flow of the project calls it with an `httpCall` whose `service` is this one: `http://` is then accepted with the token, on the internal network only. Keep these routes off the public network. In development, `MAILBOX_ALLOW_INSECURE=true` allows `security: none` and any port (Mailpit).\n");
     }
     if rules().any(|r| !r.tags.is_empty()) {
         s.push_str("\n### Tags\n\n`MAIL_TAGS_FORMAT` picks the headers of the sending platform: `header` (default), `ses`, `mailgun`, `postmark`, `sendgrid`, `brevo`.\n");

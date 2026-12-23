@@ -63,7 +63,7 @@ Each step has a `type` and an `id` unique in the project. The families:
 |---|---|
 | Flow | `let`, `assign`, `append`, `branch`, `forEach`, `include`, `respond`, `fail`, `log` |
 | Data | `sql` (select, count, aggregate, insert, update, upsert, delete on a table of the service, in the handler's transaction) |
-| Events and calls | `publish`, `callRpc`, `httpCall` |
+| Events and calls | `publish`, `callRpc`, `httpCall` (an external API; with `service`, one of the project over HTTP: `"service": "Mta", "baseUrlEnv": "MTA_HTTP_URL"` for the `/mailboxes` of a mail service) |
 | Real time | `publishLive`, `liveGrants`, `sessionTrace`, `sessionRevoke` |
 | Cache | `cacheGet`, `cacheSet`, `cacheUpdate`, `cacheDelete` |
 | Protection | `rateLimit`, `verifyChallenge`, `verifyHmac`, `requirePermission`, `checkQuota`, `meter`, `flag` |

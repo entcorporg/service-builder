@@ -5360,7 +5360,7 @@ impl<'a> Checker<'a> {
                 false
             }
             Step::HttpCall { .. } => {
-                self.http_call(scope, path, step);
+                self.http_call(env.service, scope, path, step);
                 false
             }
             // Played before the check: what the fragment holds is checked where it is included.
