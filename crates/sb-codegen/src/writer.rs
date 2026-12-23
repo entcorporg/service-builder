@@ -15,6 +15,9 @@ pub struct Code {
     pub late_place: bool,
     /// Whether the handler being written surely holds its `write_place` at this point of its code.
     pub placed: bool,
+    /// Whether the handler being written notes in `__changed` what its run leaves behind, the record of its event apart: an
+    /// idempotent consumer, one of whose runs at least may leave nothing.
+    pub notes_changes: bool,
     /// The name the connection and the commit of the handler being written are measured under (`<name>__tx_begin`,
     /// `<name>__tx_commit`), in a service that measures.
     pub tx_metric: Option<String>,

@@ -35,6 +35,17 @@ pub async fn first_time(
     Ok(inserted == 1)
 }
 
+/// The commit of this transaction, and of this one only, does not wait for the disk (`synchronous_commit`).
+///
+/// For a handling that wrote nothing but its record: PostgreSQL writes it within a fraction of a second, and if it stops
+/// before, the event is at worst handled again, to change nothing again. (A duplicate needs none of this: it writes nothing,
+/// and its commit has nothing to wait for.)
+pub async fn commit_without_waiting(tx: &mut sqlx::PgConnection) -> Result<()> {
+    // Not `raw_sql`: its future is not `Send` enough for a consumer that is spawned.
+    sqlx::query("SET LOCAL synchronous_commit = off").execute(tx).await?;
+    Ok(())
+}
+
 /// Forgets the events handled more than [`RETENTION_DAYS`] days ago.
 pub async fn purge(db: &PgPool) -> Result<u64> {
     let _place = crate::write_place().await?;
@@ -130,6 +141,25 @@ mod tests {
         // ...and loses when the first commits.
         first.commit().await.unwrap();
         assert!(!second.await.unwrap());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs EDA_TEST_DATABASE_URL"]
+    async fn a_commit_that_does_not_wait_keeps_the_record_and_changes_no_other_transaction() {
+        let db = database("test-relaxed").await;
+        // One connection for both transactions: the setting must not outlive the first.
+        let mut conn = db.acquire().await.unwrap();
+        let setting = "SHOW synchronous_commit";
+        let before: String = sqlx::query_scalar(setting).fetch_one(&mut *conn).await.unwrap();
+        let mut tx = sqlx::Connection::begin(&mut *conn).await.unwrap();
+        assert!(first_time(&mut tx, "test-relaxed", "e1").await.unwrap());
+        commit_without_waiting(&mut tx).await.unwrap();
+        let inside: String = sqlx::query_scalar(setting).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(inside, "off");
+        tx.commit().await.unwrap();
+        let after: String = sqlx::query_scalar(setting).fetch_one(&mut *conn).await.unwrap();
+        assert_eq!(after, before);
+        assert!(!first_time(&mut conn, "test-relaxed", "e1").await.unwrap());
     }
 
     #[tokio::test]

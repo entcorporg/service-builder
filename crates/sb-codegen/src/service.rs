@@ -3024,6 +3024,11 @@ fn consumer_flows_rs(
             commit(&mut c, service);
             c.line("return Ok(());");
             c.close();
+            c.notes_changes = !cons.steps.iter().any(|s| trace(s) == Trace::Always);
+            if c.notes_changes {
+                c.line("// Whether this run leaves anything but the record of its event.");
+                c.line("let mut __changed = false;");
+            }
         }
         let mut scope = Scope::with_input(&topic.message);
         steps(
@@ -3035,6 +3040,11 @@ fn consumer_flows_rs(
             None,
             false,
         )?;
+        if std::mem::take(&mut c.notes_changes) {
+            c.open("if !__changed");
+            c.line("eda_runtime::dedup::commit_without_waiting(&mut tx).await?;");
+            c.close();
+        }
         commit(&mut c, service);
         c.line("Ok(())");
         c.close();
@@ -3157,6 +3167,10 @@ fn steps(
             begin(c, service, writes_itself(step));
         } else if c.tx_open && c.late_place && !c.placed && writes_itself(step) {
             take_place(c);
+        }
+        // Before the step: Rust of the project's own may leave the handler.
+        if c.notes_changes && trace(step) == Trace::Always {
+            c.line("__changed = true;");
         }
         c.line(format!("// {}", describe(step)));
         // A measured step: its run is timed from here. A step that always ends the flow is counted at once (an
@@ -4113,7 +4127,12 @@ fn steps(
                     }
                 }
             }
-            Step::Sql { .. } => sql_step(c, project, service, scope, step)?,
+            Step::Sql { bind, .. } => {
+                sql_step(c, project, service, scope, step)?;
+                if let (true, Trace::Rows, Some(rows)) = (c.notes_changes, trace(step), bind) {
+                    c.line(format!("__changed |= !{rows}.is_empty();"));
+                }
+            }
             Step::HttpCall { .. } => crate::http_call::http_call_step(c, project, scope, step)?,
             Step::HashPassword {
                 input,
@@ -5532,7 +5551,11 @@ fn sql_step(
     // Nothing to read back: run it.
     if *op != SqlOp::Select && columns.is_empty() {
         let q = query(&c.sql_ref(&main_name, &sql), &binds);
-        c.line(format!("{q}.execute(&mut *tx).await?;"));
+        c.line(if c.notes_changes && trace(step) == Trace::Count {
+            format!("__changed |= {q}.execute(&mut *tx).await?.rows_affected() > 0;")
+        } else {
+            format!("{q}.execute(&mut *tx).await?;")
+        });
         return Ok(());
     }
     if *op != SqlOp::Select {
@@ -5802,6 +5825,52 @@ fn only_reads(step: &Step) -> bool {
         | Step::CacheUpdate { .. }
         | Step::CacheDelete { .. } => !has_raw(step),
         _ => !needs_tx(step),
+    }
+}
+
+/// What a step leaves behind once its handler has committed, the steps inside it apart: they say it themselves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trace {
+    /// Nothing that a second run would not find again: a read, a lock, a computation, a key of the cache.
+    Never,
+    /// The rows its statement says it touched.
+    Count,
+    /// The rows it gives back, in a list.
+    Rows,
+    /// Something, or it is not known.
+    Always,
+}
+
+/// See [`Trace`]. An idempotent consumer that leaves nothing but the record of its event can lose this record in a crash: the
+/// event, delivered again, changes nothing again. So what acts elsewhere (another service, a file, the browsers) counts too,
+/// and a step that is not named here always leaves a trace.
+fn trace(step: &Step) -> Trace {
+    match step {
+        Step::Branch { condition, .. } if !has_raw(condition) => Trace::Never,
+        Step::ForEach { list, .. } if !has_raw(list) => Trace::Never,
+        Step::Branch { .. } | Step::ForEach { .. } => Trace::Always,
+        _ if has_raw(step) => Trace::Always,
+        Step::Sql {
+            op, columns, many, ..
+        } => match op {
+            SqlOp::Select | SqlOp::Count | SqlOp::Aggregate => Trace::Never,
+            // It wrote its row, or failed.
+            SqlOp::Insert => Trace::Always,
+            SqlOp::Upsert | SqlOp::Update | SqlOp::Delete if columns.is_empty() => Trace::Count,
+            SqlOp::Upsert | SqlOp::Update | SqlOp::Delete if *many => Trace::Rows,
+            // One row is expected: without it the run fails.
+            SqlOp::Upsert | SqlOp::Update | SqlOp::Delete => Trace::Always,
+        },
+        Step::HttpCall { .. }
+        | Step::ObjectPut { .. }
+        | Step::ObjectDelete { .. }
+        | Step::CallRpc { .. }
+        | Step::PublishLive { .. }
+        | Step::LiveGrants { .. }
+        | Step::SessionTrace { .. }
+        | Step::SessionRevoke { .. } => Trace::Always,
+        _ if only_reads(step) => Trace::Never,
+        _ => Trace::Always,
     }
 }
 

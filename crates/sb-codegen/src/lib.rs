@@ -9,6 +9,8 @@ mod graphql;
 mod graphql_tests;
 mod http_call;
 #[cfg(test)]
+mod idempotent_tests;
+#[cfg(test)]
 mod journal_tests;
 mod mta;
 #[cfg(test)]

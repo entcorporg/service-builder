@@ -1289,6 +1289,13 @@ s'arrête : l'événement est ignoré.
 - Le contrôle et les effets du premier traitement sont **dans la même transaction** : si le handler échoue, l'enregistrement
   est annulé avec le reste et la nouvelle livraison traite l'événement pour de bon. Deux livraisons simultanées ne peuvent pas
   gagner toutes les deux : la seconde attend la première, perd si elle valide, gagne si elle annule (testé sur PostgreSQL).
+- **Un traitement sans effet n'attend pas le disque.** Beaucoup d'événements ne changent rien (l'article renommé n'est dans aucune
+  ligne) et n'écrivent que leur enregistrement. Le flow note dans `__changed` ce qu'il laisse : une écriture SQL qui a touché au
+  moins une ligne, ou un bloc qui agit ailleurs (`publish`, `audit`, `callRpc`, `httpCall`, un objet S3, un événement des
+  navigateurs, du Rust brut…). S'il n'a rien laissé, sa transaction, et elle seule, passe en `synchronous_commit = off` avant son
+  `COMMIT` (`dedup::commit_without_waiting`) : si PostgreSQL tombe juste après, seul l'enregistrement est perdu, et l'événement
+  relivré ne change toujours rien. Un bloc que `trace` (`service.rs`) ne nomme pas garde le commit synchrone ; un flow qui laisse
+  toujours une trace n'a pas ce code. Un doublon n'écrit rien : son commit n'a déjà rien à attendre.
 - Le champ est choisi par l'auteur, faute d'identifiant d'événement dans le pipeline. Il doit identifier l'**événement**, pas
   seulement l'entité : si deux événements différents portent le même `order_id`, le second serait ignoré.
 - La table est créée avec le schéma du service (même s'il n'a aucune table dans la vue Tables), et les événements traités
