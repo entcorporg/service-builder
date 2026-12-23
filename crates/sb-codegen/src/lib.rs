@@ -2919,6 +2919,74 @@ mod tests {
     }
 
     #[test]
+    fn a_service_whose_own_call_found_nobody_says_unavailable_and_its_caller_does_not_blame_it() {
+        // Orders calls Payments, whose RPC calls a third one (here Orders again: only the code matters).
+        let mut p = a_route_that_calls_payments();
+        let mut call = p.services[0]
+            .routes
+            .iter()
+            .find(|r| r.name == "get_order")
+            .unwrap()
+            .steps[0]
+            .clone();
+        if let sb_model::Step::CallRpc {
+            service, method, ..
+        } = &mut call
+        {
+            *service = "Orders".into();
+            *method = "CancelOrder".into();
+        }
+        p.services[1]
+            .rpcs
+            .iter_mut()
+            .find(|r| r.name == "Refund")
+            .unwrap()
+            .steps
+            .push(call);
+        if let sb_model::Step::CallRpc { circuit, .. } = &mut p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "get_order")
+            .unwrap()
+            .steps[0]
+        {
+            *circuit = Some(sb_model::CircuitConfig::default());
+        }
+        let files = generate(&p).unwrap();
+        let flat = |path: &str| {
+            file(&files, path)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        // The one in the middle: `unavailable` with the wait for that error only, any other stays `internal`.
+        let grpc = flat("services/payments/src/transport/grpc.rs");
+        assert!(grpc.contains("crate::app::ctx::status_of(&e)"), "{grpc}");
+        let ctx = flat("services/payments/src/app/ctx.rs");
+        assert!(
+            ctx.contains("h.code.as_deref() == Some(eda_runtime::resilience::UNAVAILABLE)"),
+            "{ctx}"
+        );
+        assert!(ctx.contains("tonic::Status::unavailable("), "{ctx}");
+        assert!(ctx.contains("tonic::Status::internal("), "{ctx}");
+        // The first one: the service it called did answer, its circuit does not count it as a failure.
+        let api: String = files
+            .iter()
+            .filter(|f| f.path.starts_with("services/orders/src/flows/"))
+            .map(|f| f.content.as_str())
+            .collect();
+        assert!(
+            api.contains("crate::app::ctx::relayed_wait(status).is_none()"),
+            "{api}"
+        );
+        // A service that calls no other cannot relay anything: its server is the plain one.
+        let plain = generate(&a_route_that_calls_payments()).unwrap();
+        let grpc = file(&plain, "services/payments/src/transport/grpc.rs");
+        assert!(grpc.contains("Status::internal(format!(\"{e:#}\"))"));
+        assert!(!grpc.contains("status_of"));
+    }
+
+    #[test]
     fn a_call_through_a_circuit_names_its_policy_and_one_without_is_left_as_it_was() {
         let files = generate(&sample::showcase()).unwrap();
         let flat = |path: &str| {

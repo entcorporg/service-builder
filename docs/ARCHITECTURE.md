@@ -521,8 +521,11 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
     `Retry-After` (le temps avant le prochain essai), qui devient un échec du consumer (donc une reprise, puis la DLQ) hors route.
   - **Service appelé arrêté** (`callRpc`, avec ou sans circuit) : un appel qui n'atteint pas le service (gRPC `unavailable`) est
     un `503` avec `Retry-After: 5` et le code `SERVICE_INDISPONIBLE`, le même que pour un refus du circuit ou de la cloison ; le
-    détail reste dans le journal. Toute autre erreur est celle du service appelé et reste un `500`, y compris quand c'est lui
-    qui n'a pas pu en joindre un troisième.
+    détail reste dans le journal. Toute autre erreur est celle du service appelé et reste un `500`.
+  - **Appels en chaîne** (A appelle B, dont le RPC appelle C) : quand B n'a pas pu joindre C (ou que son circuit ou sa cloison
+    refuse l'appel), son serveur gRPC rend `unavailable` avec la métadonnée `dependency-retry-after` (les secondes à attendre), et
+    A répond le même `503`, avec cette attente en `Retry-After`. B a répondu, il va bien : le circuit de A vers B **ne compte pas**
+    cet échec, sinon C arrêté ferait refuser les RPC de B qui n'ont pas besoin de lui. C'est le circuit de B vers C qui protège C.
   - Le **circuit est celui de la dépendance** (l'adresse de base de l'appel sortant, le service appelé) et partagé par toutes les
     étapes de l'instance qui l'appellent ; la **cloison est celle de l'étape**. L'état est **en mémoire de chaque instance** :
     chaque réplica apprend pour lui-même. Chaque changement d'état est écrit dans le journal (`circuit breaker changed state`) et

@@ -146,7 +146,7 @@ pub fn generate(project: &Project, service: &Service) -> Result<Vec<GeneratedFil
         ),
     ));
     if has_rpcs {
-        files.push(file("transport/grpc.rs", grpc_rs(service)));
+        files.push(file("transport/grpc.rs", grpc_rs(project, service)));
     }
     if has_routes {
         let (http, handlers) = http_rs(project, service);
@@ -1103,9 +1103,35 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
         c.line("/// what the service answered itself stays the error it is.");
         c.open("pub fn call_failed(service: &str, status: tonic::Status) -> anyhow::Error");
         c.open("if status.code() == tonic::Code::Unavailable");
-        c.line("return eda_runtime::resilience::unanswered(service, &status.to_string()).into();");
+        c.line("let error = eda_runtime::resilience::unanswered(service, &status.to_string());");
+        c.open("return match relayed_wait(&status)");
+        c.line("Some(seconds) => error.with_retry_after(seconds),");
+        c.line("None => error,");
+        c.close();
+        c.line(".into();");
         c.close();
         c.line("status.into()");
+        c.close();
+        c.blank();
+        c.line("/// The metadata of an `unavailable` a service answers itself, because one it calls is not there: the seconds to wait.");
+        c.line("const RELAYED: &str = \"dependency-retry-after\";");
+        c.blank();
+        c.line("/// The wait of an `unavailable` that the called service answered itself: it is well, a service behind it is not there.");
+        c.line("/// `None` for a call that did not reach it.");
+        c.open("pub fn relayed_wait(status: &tonic::Status) -> Option<u64>");
+        c.line("status.metadata().get(RELAYED)?.to_str().ok()?.parse().ok()");
+        c.close();
+        c.blank();
+        c.line("/// What an RPC of this service answers for the error of its flow: `unavailable` when a service it calls is not there, so");
+        c.line("/// that its caller can say 503 too; any other error is its own.");
+        c.open("pub fn status_of(e: &anyhow::Error) -> tonic::Status");
+        c.line("let down = e.downcast_ref::<eda_runtime::http::HttpError>().filter(|h| h.code.as_deref() == Some(eda_runtime::resilience::UNAVAILABLE));");
+        c.open("let Some(down) = down else");
+        c.line("return tonic::Status::internal(format!(\"{e:#}\"));");
+        c.close_with(";");
+        c.line("let mut status = tonic::Status::unavailable(format!(\"{e:#}\"));");
+        c.line("status.metadata_mut().insert(RELAYED, down.retry_after.unwrap_or(1).into());");
+        c.line("status");
         c.close();
     }
     c.finish()
@@ -1114,7 +1140,13 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
 // ---- transport/ ------------------------------------------------------------------------
 
 /// The tonic server: translates requests and errors, then calls `flows::rpc`.
-fn grpc_rs(service: &Service) -> String {
+fn grpc_rs(project: &Project, service: &Service) -> String {
+    // Only a service that calls another can have to say that one is not there.
+    let status = if called_services(project, service).is_empty() {
+        "Status::internal(format!(\"{e:#}\"))"
+    } else {
+        "crate::app::ctx::status_of(&e)"
+    };
     let mut c = Code::new();
     c.line(HEADER);
     c.line("use contracts::pb;");
@@ -1177,7 +1209,7 @@ fn grpc_rs(service: &Service) -> String {
             "tracing::error!(\"{}.{} failed: {{e:#}}\");",
             service.name, r.name
         ));
-        c.line("Status::internal(format!(\"{e:#}\"))");
+        c.line(status);
         c.close_with(")");
         c.close();
         c.line(".instrument(trace.span())");
@@ -3417,11 +3449,12 @@ fn steps(
                 } else {
                     // Through the circuit and the bulkhead: a call they refuse is a 503 (`?`), and what the service answered says
                     // whether it is unwell: not a refusal of the request (`invalid argument`, `not found`...), but no answer, a
-                    // timeout or an error of its own.
+                    // timeout or an error of its own. An `unavailable` it relays (a service behind it is not there) is an answer: it
+                    // is well, and its other RPCs must not be refused for that.
                     format!(
                         "{{ let __guard = eda_runtime::resilience::enter({}, {service:?}, {id:?})?; \
                          let __result = ctx.{}.clone().{}({literal}).await; \
-                         __guard.finish(!matches!(&__result, Err(status) if matches!(status.code(), \
+                         __guard.finish(!matches!(&__result, Err(status) if crate::app::ctx::relayed_wait(status).is_none() && matches!(status.code(), \
                          tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Internal | tonic::Code::Unknown | tonic::Code::ResourceExhausted))); \
                          __result }}.{failed}.into_inner()",
                         resilience_policy(circuit, max_concurrent),
