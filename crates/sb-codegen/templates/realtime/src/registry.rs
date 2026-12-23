@@ -104,6 +104,8 @@ struct Conn {
     deadline: i64,
     /// Since when the session cannot be checked (the store is out of reach), 0 if it can.
     stale_since: i64,
+    /// Whether the trace of the session was read since the stream opened (or since messages may have been missed).
+    checked: bool,
     tx: mpsc::Sender<Arc<Frame>>,
 }
 
@@ -213,6 +215,9 @@ pub struct Due {
     pub session: Uuid,
     pub account: Uuid,
     pub tenant: Uuid,
+    /// Until when the stream is vouched for. Still ahead: this is the first look at the trace, which only closes the
+    /// stream of a session that is in another company.
+    pub deadline: i64,
 }
 
 pub struct Registry {
@@ -293,6 +298,7 @@ impl Registry {
             perms,
             deadline: who.deadline,
             stale_since: 0,
+            checked: false,
             tx,
         };
         let index = match g.free.pop() {
@@ -399,6 +405,25 @@ impl Registry {
         add(&self.metrics.closed_slow, slow);
     }
 
+    /// A session is in this company now: the streams it has in another one close (its browser opens another, with the
+    /// token of the new company). They are closed and not moved: the rights of a stream come from its token.
+    pub fn session_traced(&self, tenant: Uuid, account: Uuid, session: Uuid) {
+        let mut g = self.lock();
+        let ids: Vec<ConnId> = g
+            .by_account
+            .get(&account)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|id| g.conn(*id).is_some_and(|c| c.session == session && c.tenant != tenant))
+            .collect();
+        for id in &ids {
+            g.remove(*id);
+        }
+        drop(g);
+        add(&self.metrics.closed_moved, ids.len() as u64);
+    }
+
     /// Heartbeat for the streams of one slice of the slots, and the ones whose session must be checked. A slice is
     /// `slice / slices` of the slots: the sweeper takes one a second, so every stream is visited once per cycle.
     pub fn sweep(&self, slice: usize, slices: usize, now: i64) -> Vec<Due> {
@@ -418,8 +443,8 @@ impl Registry {
                     continue;
                 }
             }
-            if conn.deadline <= now {
-                due.push(Due { id, session: conn.session, account: conn.account, tenant: conn.tenant });
+            if conn.deadline <= now || !conn.checked {
+                due.push(Due { id, session: conn.session, account: conn.account, tenant: conn.tenant, deadline: conn.deadline });
             }
         }
         let slow = stuck.len() as u64;
@@ -436,6 +461,21 @@ impl Registry {
         if let Some(conn) = self.lock().conn_mut(id) {
             conn.deadline = until;
             conn.stale_since = 0;
+            conn.checked = true;
+        }
+    }
+
+    /// The trace was read before the deadline and says nothing against the stream, which goes on until its deadline.
+    pub fn checked(&self, id: ConnId) {
+        if let Some(conn) = self.lock().conn_mut(id) {
+            conn.checked = true;
+        }
+    }
+
+    /// The trace says that the session is in another company: the stream closes.
+    pub fn moved(&self, id: ConnId) {
+        if self.lock().remove(id).is_some() {
+            bump(&self.metrics.closed_moved);
         }
     }
 
@@ -457,7 +497,7 @@ impl Registry {
         }
     }
 
-    /// The session ended (revoked, or another company): the stream closes.
+    /// The session ended: the stream closes.
     pub fn expire(&self, id: ConnId) {
         if self.lock().remove(id).is_some() {
             bump(&self.metrics.closed_expired);
@@ -475,12 +515,14 @@ impl Registry {
             .collect()
     }
 
-    /// Tells these streams to read their state again (the ones that closed since are skipped).
+    /// Tells these streams to read their state again (the ones that closed since are skipped). A `session.traced` may have
+    /// been missed too: their traces are read again at the next visit of the sweeper.
     pub fn resync(&self, ids: &[ConnId]) {
         let mut g = self.lock();
         let mut slow = Vec::new();
         for id in ids {
-            let Some(conn) = g.conn(*id) else { continue };
+            let Some(conn) = g.conn_mut(*id) else { continue };
+            conn.checked = false;
             if conn.tx.try_send(self.resync.clone()).is_err() {
                 slow.push(*id);
             }
@@ -758,6 +800,28 @@ mod tests {
         r.dispatch(&event(tenant, "contacts.view"));
         assert!(next(&mut elsewhere).await.is_some());
         assert!(next(&mut other_account).await.is_some());
+        assert_eq!(r.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_changed_company_loses_its_streams_in_the_old_one_only() {
+        let (r, metrics) = registry(10, 5, 8);
+        let (before, after) = (Uuid::new_v4(), Uuid::new_v4());
+        let mine = who(before, &["contacts.view"]);
+        let (account, session) = (mine.account, mine.session);
+        let mut old_tab = r.register(mine.clone()).unwrap();
+        let mut other_old_tab = r.register(mine.clone()).unwrap();
+        let mut new_tab = r.register(Who { tenant: after, ..mine.clone() }).unwrap();
+        let mut other_device = r.register(Who { session: Uuid::new_v4(), ..mine }).unwrap();
+
+        r.session_traced(after, account, session);
+        assert!(old_tab.next().await.is_none() && other_old_tab.next().await.is_none());
+        assert_eq!(metrics.closed_moved.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(r.dispatch(&event(after, "contacts.view")).recipients, 1);
+        assert_eq!(r.dispatch(&event(before, "contacts.view")).recipients, 1);
+        assert!(next(&mut new_tab).await.is_some() && next(&mut other_device).await.is_some());
+        // A renewal in the same company changes nothing.
+        r.session_traced(after, account, session);
         assert_eq!(r.len(), 2);
     }
 

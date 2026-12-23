@@ -12,6 +12,7 @@ pub struct Metrics {
     pub closed_slow: AtomicU64,
     pub closed_expired: AtomicU64,
     pub closed_revoked: AtomicU64,
+    pub closed_moved: AtomicU64,
     pub closed_evicted: AtomicU64,
     /// Streams refused: the instance is full, or the token is not valid.
     pub rejected_full: AtomicU64,
@@ -63,6 +64,7 @@ impl Metrics {
             ("slow", &self.closed_slow),
             ("expired", &self.closed_expired),
             ("revoked", &self.closed_revoked),
+            ("moved", &self.closed_moved),
             ("evicted", &self.closed_evicted),
         ] {
             let _ = writeln!(out, "realtime_closed_total{{reason=\"{reason}\"}} {}", counter.load(Relaxed));

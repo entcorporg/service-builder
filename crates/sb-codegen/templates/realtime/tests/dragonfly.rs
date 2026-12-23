@@ -235,6 +235,44 @@ async fn a_stream_outlives_its_token_while_the_session_is_renewed_and_ends_when_
 
 #[tokio::test]
 #[ignore = "needs REALTIME_TEST_DRAGONFLY_URL"]
+async fn a_session_that_changes_company_loses_its_stream_at_once_and_the_next_one_gets_the_events() {
+    let app = start(|_| {}).await;
+    let (account, session) = (Uuid::new_v4(), Uuid::new_v4());
+    let (before, after) = (Uuid::new_v4(), Uuid::new_v4());
+    trace(session, account, before, now() + 900, 900).await;
+    let mut old = Stream::open(app.addr, &token(account, before, session, now() + 900, &["contacts.view"])).await;
+    // The same account, signed in on another device, stays where it is.
+    let mut other_device = Stream::open(app.addr, &token(account, before, Uuid::new_v4(), now() + 900, &["contacts.view"])).await;
+
+    // The change of company: what the step `sessionTrace` does.
+    trace(session, account, after, now() + 900, 900).await;
+    publish(json!({"type": "session.traced", "sessionId": session, "accountId": account, "tenantId": after})).await;
+    assert!(old.closed().await, "{}", old.text);
+
+    // The browser comes back with its new token.
+    let mut new = Stream::open(app.addr, &token(account, after, session, now() + 900, &["contacts.view"])).await;
+    publish(json!({"type": "session.traced", "sessionId": session, "accountId": account, "tenantId": after})).await;
+    publish(json!({"type": "contact.updated", "tenantId": after, "permission": "contacts.view"})).await;
+    assert!(new.until("event: contact.updated").await, "{}", new.text);
+    publish(json!({"type": "contact.updated", "tenantId": before, "permission": "contacts.view"})).await;
+    assert!(other_device.until("event: contact.updated").await, "{}", other_device.text);
+    assert!(!other_device.text.contains("session.traced"), "a control message is not shown to the browsers");
+    assert_eq!(app.state.registry.len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "needs REALTIME_TEST_DRAGONFLY_URL"]
+async fn a_change_of_company_whose_message_was_missed_is_seen_in_the_trace_long_before_the_token_expires() {
+    let app = start(|_| {}).await;
+    let (account, session) = (Uuid::new_v4(), Uuid::new_v4());
+    // The stream opens with the token of the company the session has just left.
+    trace(session, account, Uuid::new_v4(), now() + 900, 900).await;
+    let mut late = Stream::open(app.addr, &token(account, Uuid::new_v4(), session, now() + 900, &[])).await;
+    assert!(late.closed_within(20).await, "{}", late.text);
+}
+
+#[tokio::test]
+#[ignore = "needs REALTIME_TEST_DRAGONFLY_URL"]
 async fn the_rights_of_an_account_change_in_flight_and_a_removed_member_loses_the_stream() {
     let app = start(|_| {}).await;
     let (account, tenant) = (Uuid::new_v4(), Uuid::new_v4());

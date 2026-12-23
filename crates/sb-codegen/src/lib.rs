@@ -2903,7 +2903,7 @@ mod tests {
         );
         assert!(
             flat.contains(
-                "live.trace(\"sess\", order_id.to_string(), order_id.to_string(), None, 900"
+                "live.trace(\"live-events\", \"sess\", order_id.to_string(), order_id.to_string(), None, 900"
             ),
             "{flat}"
         );

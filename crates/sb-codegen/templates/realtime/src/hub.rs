@@ -129,6 +129,9 @@ pub fn handle(payload: &[u8], registry: &Registry, metrics: &Metrics) {
         Ok(Message::GrantsUpdated { tenant_id, account_id, permissions }) => {
             registry.grants_updated(tenant_id, account_id, permissions);
         }
+        Ok(Message::SessionTraced { tenant_id, account_id, session_id }) => {
+            registry.session_traced(tenant_id, account_id, session_id);
+        }
         Err(refused) => {
             bump(&metrics.events_refused);
             tracing::warn!(error = %refused, "message ignored");

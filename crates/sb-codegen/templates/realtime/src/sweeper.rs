@@ -4,6 +4,9 @@
 //! closes an idle connection, and so that a dead connection is noticed: its queue fills and it is closed) and those whose
 //! deadline has passed have their session read again, in batches. So a stream is visited every `CYCLE` seconds, which is
 //! also how late a revoked session can be noticed, on top of the 5 minutes of a token.
+//!
+//! The first visit of a stream reads its session as well, before the deadline: a session that is already in another company
+//! (its token was replaced while the stream was opening) must not hold a silent stream until then.
 
 use std::{sync::Arc, time::Duration};
 
@@ -12,7 +15,7 @@ use tokio::time::MissedTickBehavior;
 use crate::{
     metrics::{Metrics, bump},
     registry::{Due, Registry},
-    sessions::{Query, Sessions},
+    sessions::{Query, Sessions, State},
 };
 
 /// Seconds for a full visit of the streams.
@@ -40,16 +43,21 @@ pub fn spawn(registry: Arc<Registry>, sessions: Sessions, metrics: Arc<Metrics>,
     });
 }
 
-/// Reads the sessions of the streams whose deadline passed, and extends, closes or keeps each of them.
+/// Reads the sessions of the streams whose deadline passed, and extends, closes or keeps each of them. Those that are read
+/// before their deadline are only closed by a trace that names another company and is not older than their token: a
+/// missing trace proves nothing yet.
 pub async fn renew(registry: &Registry, sessions: &Sessions, metrics: &Metrics, due: Vec<Due>, now: i64, grace_secs: i64) {
     for batch in due.chunks(BATCH) {
         let queries: Vec<Query> = batch.iter().map(|d| Query { session: d.session, account: d.account, tenant: d.tenant }).collect();
         bump(&metrics.renew_batches);
-        match sessions.active_until_many(&queries, now).await {
+        match sessions.states(&queries, now).await {
             Ok(answers) => {
-                for (d, until) in batch.iter().zip(answers) {
-                    match until {
-                        Some(until) if until > now => registry.renewed(d.id, until.min(now + MAX_EXTENSION_SECS)),
+                for (d, state) in batch.iter().zip(answers) {
+                    let early = d.deadline > now;
+                    match state {
+                        State::Elsewhere { until, named } if !early || (named && until >= d.deadline) => registry.moved(d.id),
+                        _ if early => registry.checked(d.id),
+                        State::Active { until } => registry.renewed(d.id, until.min(now + MAX_EXTENSION_SECS)),
                         _ => registry.expire(d.id),
                     }
                 }
@@ -57,7 +65,8 @@ pub async fn renew(registry: &Registry, sessions: &Sessions, metrics: &Metrics, 
             Err(err) => {
                 bump(&metrics.renew_errors);
                 tracing::warn!(error = ?err, streams = batch.len(), "sessions: cannot be read, streams kept for now");
-                for d in batch {
+                // Those read before their deadline are read again at the next visit.
+                for d in batch.iter().filter(|d| d.deadline <= now) {
                     registry.unverified(d.id, now, RETRY_SECS, grace_secs);
                 }
             }
@@ -98,6 +107,41 @@ mod tests {
         assert_eq!(registry.len(), 1);
         // The deadline moved: the survivor is not due any more.
         assert!(registry.sweep(0, 1, 500).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stream_opened_with_the_token_of_the_company_just_left_closes_at_the_first_visit() {
+        let (registry, sessions, metrics) = setup();
+        let open = |tenant_id: Option<Option<Uuid>>, exp: i64| {
+            let who = Who { account: Uuid::new_v4(), tenant: Uuid::new_v4(), session: Uuid::new_v4(), client: None, permissions: vec![], deadline: 1_000 };
+            if let Some(tenant_id) = tenant_id {
+                sessions.record(who.session, Trace { account_id: who.account, tenant_id, exp });
+            }
+            registry.register(who).unwrap()
+        };
+        let _moved = open(Some(Some(Uuid::new_v4())), 1_000);
+        // Kept until their deadline: no trace, a trace older than the token, a trace that names no company.
+        let _kept = [open(None, 0), open(Some(Some(Uuid::new_v4())), 999), open(Some(None), 1_000)];
+        let due = registry.sweep(0, 1, 500);
+        assert_eq!(due.len(), 4);
+        renew(&registry, &sessions, &metrics, due, 500, 120).await;
+        assert_eq!(registry.len(), 3);
+        assert_eq!(metrics.closed_moved.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // Read once, not at each visit; and again when messages may have been missed.
+        assert!(registry.sweep(0, 1, 500).is_empty());
+        registry.resync(&registry.ids());
+        assert_eq!(registry.sweep(0, 1, 500).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_first_visit_that_cannot_read_the_trace_is_made_again() {
+        let (registry, _, metrics) = setup();
+        let down = Sessions::new("redis://127.0.0.1:1").unwrap();
+        let _s = registry.register(Who { account: Uuid::new_v4(), tenant: Uuid::new_v4(), session: Uuid::new_v4(), client: None, permissions: vec![], deadline: 1_000 }).unwrap();
+        let due = registry.sweep(0, 1, 500);
+        renew(&registry, &down, &metrics, due, 500, 0).await;
+        assert_eq!(registry.len(), 1, "its token still vouches for it");
+        assert_eq!(registry.sweep(0, 1, 515).len(), 1);
     }
 
     #[tokio::test]

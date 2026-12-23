@@ -1681,7 +1681,8 @@ pub enum Step {
     },
     /// Leaves the trace of a session where a real-time service reads it: `<sessionKeyPrefix>:<sessionId>` =
     /// `{accountId, tenantId, exp}`, with a lifetime of `ttlSeconds` (the one of the access token it goes with). A stream
-    /// of the real-time service lives while that trace does. The prefix is the one of the service's settings, so both
+    /// of the real-time service lives while that trace does; when the session changed company, its streams in the old one
+    /// close at once and the browser opens another with its new token. The prefix is the one of the service's settings, so both
     /// sides cannot drift. Written once the flow has committed, best effort, like `publishLive`.
     #[serde(rename_all = "camelCase")]
     SessionTrace {

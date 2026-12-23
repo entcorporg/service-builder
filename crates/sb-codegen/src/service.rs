@@ -3281,7 +3281,8 @@ fn steps(
                     &TypeRef::scalar(FieldType::Int64),
                 )?;
                 c.line(format!(
-                    "live.trace({:?}, {}, {}, {tenant}, {ttl});",
+                    "live.trace({:?}, {:?}, {}, {}, {tenant}, {ttl});",
+                    target.channel,
                     target.session_key_prefix,
                     text(session_id)?,
                     text(account_id)?

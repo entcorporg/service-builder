@@ -13,6 +13,9 @@ use uuid::Uuid;
 /// in that company adopt them without closing and the browser is told (`grants.updated`, so that it reads its state
 /// again). Without `permissions` (the account left the company), those streams close.
 pub const GRANTS_UPDATED: &str = "grants.updated";
+/// The control message published each time the API leaves the trace of a session (`sessions`). It names the company the
+/// session is in now: the streams it still has in another one close, and the browser opens another with its new token.
+pub const SESSION_TRACED: &str = "session.traced";
 /// Sent to every open stream after the subscription to the channel was lost and came back: events may have been missed,
 /// so the browser reads its state again. The streams are not closed.
 pub const RESYNC: &str = "resync";
@@ -35,6 +38,7 @@ pub const NO_TENANT: Uuid = Uuid::nil();
 struct Envelope {
     #[serde(rename = "type")]
     kind: String,
+    session_id: Option<Uuid>,
     account_id: Option<Uuid>,
     tenant_id: Option<Uuid>,
     permissions: Option<Vec<String>>,
@@ -78,6 +82,11 @@ pub enum Message {
         account_id: Uuid,
         permissions: Option<Vec<String>>,
     },
+    SessionTraced {
+        tenant_id: Uuid,
+        account_id: Uuid,
+        session_id: Uuid,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -114,6 +123,14 @@ impl Message {
                     permissions: envelope.permissions,
                 }),
                 None => Err(Refused::NoAudience(envelope.kind)),
+            };
+        }
+        if envelope.kind == SESSION_TRACED {
+            return match (envelope.account_id, envelope.session_id) {
+                (Some(account_id), Some(session_id)) => {
+                    Ok(Message::SessionTraced { tenant_id: envelope.tenant_id.unwrap_or(NO_TENANT), account_id, session_id })
+                }
+                _ => Err(Refused::NoAudience(envelope.kind)),
             };
         }
         // The name of the control event is not one an application event can take: the browser would take it for a
@@ -246,6 +263,21 @@ mod tests {
         );
         assert!(parse(json!({"type": "grants.updated", "tenantId": tenant})).is_err(), "it needs the account");
         assert!(parse(json!({"type": "grants.updated", "tenantId": tenant, "accountId": account, "permissions": ["clients.edit"]})).is_err());
+    }
+
+    #[test]
+    fn session_traced_is_a_control_message() {
+        let (tenant, account, session) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(
+            parse(json!({"type": "session.traced", "sessionId": session, "accountId": account, "tenantId": tenant})).unwrap(),
+            Message::SessionTraced { tenant_id: tenant, account_id: account, session_id: session }
+        );
+        assert_eq!(
+            parse(json!({"type": "session.traced", "sessionId": session, "accountId": account})).unwrap(),
+            Message::SessionTraced { tenant_id: NO_TENANT, account_id: account, session_id: session }
+        );
+        assert!(parse(json!({"type": "session.traced", "accountId": account})).is_err(), "it needs the session");
+        assert!(parse(json!({"type": "session.traced", "sessionId": session})).is_err(), "it needs the account");
     }
 
     #[test]

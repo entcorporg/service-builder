@@ -93,7 +93,8 @@ pub struct Live {
 /// What a `sessionTrace` or `sessionRevoke` step leaves for the real-time service, which reads `<prefix>:<session>`.
 #[derive(Debug, Clone, PartialEq)]
 enum Trace {
-    Write { key: String, json: String, ttl: i64 },
+    /// `told` goes on `channel` right after the trace: the streams of the session open in another company close.
+    Write { key: String, json: String, ttl: i64, channel: &'static str, told: String },
     Delete { key: String },
 }
 
@@ -108,8 +109,9 @@ impl Live {
     }
 
     /// Keeps the trace of a session until [`Live::flush`]: `<prefix>:<session>` = `{accountId, tenantId, exp}`, which
-    /// expires after `ttl_seconds` (the lifetime of the access token); `exp` is that moment, in unix seconds.
-    pub fn trace(&mut self, prefix: &str, session: String, account: String, tenant: Option<String>, ttl_seconds: i64) {
+    /// expires after `ttl_seconds` (the lifetime of the access token); `exp` is that moment, in unix seconds. The real-time
+    /// service is told on `channel`, so that a session that changed company does not keep a stream in the old one.
+    pub fn trace(&mut self, channel: &'static str, prefix: &str, session: String, account: String, tenant: Option<String>, ttl_seconds: i64) {
         if ttl_seconds <= 0 {
             tracing::error!(%session, ttl_seconds, "session trace dropped: the lifetime is not positive");
             return;
@@ -118,7 +120,13 @@ impl Live {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64)
             .saturating_add(ttl_seconds);
-        self.traces.push(Trace::Write { key: format!("{prefix}:{session}"), json: trace_json(&account, tenant.as_deref(), exp), ttl: ttl_seconds });
+        self.traces.push(Trace::Write {
+            key: format!("{prefix}:{session}"),
+            json: trace_json(&account, tenant.as_deref(), exp),
+            ttl: ttl_seconds,
+            channel,
+            told: traced_message(&session, &account, tenant.as_deref()),
+        });
     }
 
     /// Keeps the deletion of the trace of a session until [`Live::flush`].
@@ -180,6 +188,18 @@ fn trace_json(account: &str, tenant: Option<&str>, exp: i64) -> String {
     Value::Object(m).to_string()
 }
 
+/// The control message `session.traced`, as the real-time service reads it (`events.rs` of its template).
+fn traced_message(session: &str, account: &str, tenant: Option<&str>) -> String {
+    let mut m = Map::new();
+    m.insert("type".into(), json!("session.traced"));
+    m.insert("sessionId".into(), json!(session));
+    m.insert("accountId".into(), json!(account));
+    if let Some(t) = tenant {
+        m.insert("tenantId".into(), json!(t));
+    }
+    Value::Object(m).to_string()
+}
+
 async fn write_traces(traces: &[Trace]) -> Result<()> {
     let mut connection = CONNECTION
         .get_or_try_init(|| async { ConnectionManager::new(redis::Client::open(url()?)?).await.map_err(anyhow::Error::from) })
@@ -188,7 +208,10 @@ async fn write_traces(traces: &[Trace]) -> Result<()> {
     let mut pipe = redis::pipe();
     for t in traces {
         match t {
-            Trace::Write { key, json, ttl } => pipe.cmd("SET").arg(key).arg(json).arg("EX").arg(*ttl).ignore(),
+            // The trace first: a stream that opens after the message finds it.
+            Trace::Write { key, json, ttl, channel, told } => {
+                pipe.cmd("SET").arg(key).arg(json).arg("EX").arg(*ttl).ignore().cmd("PUBLISH").arg(*channel).arg(told).ignore()
+            }
             Trace::Delete { key } => pipe.cmd("DEL").arg(key).ignore(),
         };
     }
@@ -259,10 +282,18 @@ mod tests {
     }
 
     #[test]
+    fn a_trace_tells_the_real_time_service_where_the_session_is() {
+        let json: Value = serde_json::from_str(&traced_message("s", "a", Some("t"))).unwrap();
+        assert_eq!(json, json!({"type": "session.traced", "sessionId": "s", "accountId": "a", "tenantId": "t"}));
+        let json: Value = serde_json::from_str(&traced_message("s", "a", None)).unwrap();
+        assert_eq!(json, json!({"type": "session.traced", "sessionId": "s", "accountId": "a"}));
+    }
+
+    #[test]
     fn traces_are_kept_under_the_prefix_and_a_lifetime_that_is_not_positive_is_refused() {
         let mut live = Live::default();
-        live.trace("sess", "s1".into(), "a".into(), None, 900);
-        live.trace("sess", "s2".into(), "a".into(), None, 0);
+        live.trace("c", "sess", "s1".into(), "a".into(), None, 900);
+        live.trace("c", "sess", "s2".into(), "a".into(), None, 0);
         live.revoke("sess", "s3".into());
         assert_eq!(live.traces.len(), 2);
         assert!(matches!(&live.traces[0], Trace::Write { key, ttl: 900, .. } if key == "sess:s1"));

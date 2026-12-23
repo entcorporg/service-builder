@@ -7,6 +7,9 @@
 //! and its stream closes at the next deadline, 5 minutes after the revocation at most. It is state with a lifetime, not a
 //! message: a renewal whose message was lost is seen all the same.
 //!
+//! A change of company does not wait for the deadline: the API also says it on the channel (`session.traced`). As a message
+//! can be lost, or come just before a stream opens with the old token, the trace is read once soon after a stream opens too.
+//!
 //! The traces are read in batches (`MGET`) over one connection that is shared and re-established by itself: 50 000
 //! streams renewing every 5 minutes are about 170 keys a second, not 170 connections.
 
@@ -39,11 +42,27 @@ pub struct Trace {
 }
 
 impl Trace {
-    /// Until when the session stays alive for this account in this company; `None` if it moved to another company (from
-    /// another tab) or if its last token expired.
-    pub fn active_until(&self, account: Uuid, tenant: Uuid, now: i64) -> Option<i64> {
-        (self.account_id == account && self.tenant_id.unwrap_or(NO_TENANT) == tenant && self.exp > now).then_some(self.exp)
+    /// What the trace says of a stream of this account in this company.
+    pub fn state(&self, account: Uuid, tenant: Uuid, now: i64) -> State {
+        if self.account_id != account || self.exp <= now {
+            State::Ended
+        } else if self.tenant_id.unwrap_or(NO_TENANT) == tenant {
+            State::Active { until: self.exp }
+        } else {
+            State::Elsewhere { until: self.exp, named: self.tenant_id.is_some() }
+        }
     }
+}
+
+/// A session, seen from one of its streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// Alive in the company of the stream, until then (unix seconds).
+    Active { until: i64 },
+    /// Alive, but not in the company of the stream: it changed company. `named`: the trace says which.
+    Elsewhere { until: i64, named: bool },
+    /// No trace, expired, or another account.
+    Ended,
 }
 
 /// A session to look up.
@@ -95,9 +114,9 @@ impl Sessions {
         format!("{SESSION_PREFIX}:{session}")
     }
 
-    /// For each query, until when its session is alive (`None`: no trace, expired, or another account or company). An
-    /// error means the store could not be read: the sessions are neither alive nor dead, which is not the same thing.
-    pub async fn active_until_many(&self, queries: &[Query], now: i64) -> anyhow::Result<Vec<Option<i64>>> {
+    /// For each query, what became of its session. An error means the store could not be read: the sessions are neither
+    /// alive nor dead, which is not the same thing.
+    pub async fn states(&self, queries: &[Query], now: i64) -> anyhow::Result<Vec<State>> {
         if queries.is_empty() {
             return Ok(Vec::new());
         }
@@ -123,7 +142,7 @@ impl Sessions {
         Ok(queries
             .iter()
             .zip(traces)
-            .map(|(q, trace)| trace.and_then(|t| t.active_until(q.account, q.tenant, now)))
+            .map(|(q, trace)| trace.map_or(State::Ended, |t| t.state(q.account, q.tenant, now)))
             .collect())
     }
 }
@@ -153,20 +172,20 @@ mod tests {
     fn a_trace_without_a_company_vouches_for_a_stream_without_one_only() {
         let account = Uuid::new_v4();
         let t: Trace = serde_json::from_value(serde_json::json!({"accountId": account, "exp": 1_000})).unwrap();
-        assert_eq!(t.active_until(account, NO_TENANT, 700), Some(1_000));
-        assert_eq!(t.active_until(account, Uuid::new_v4(), 700), None);
+        assert_eq!(t.state(account, NO_TENANT, 700), State::Active { until: 1_000 });
+        assert_eq!(t.state(account, Uuid::new_v4(), 700), State::Elsewhere { until: 1_000, named: false });
         // And a trace with a company does not vouch for a stream that claims none.
-        assert_eq!(trace(account, Uuid::new_v4(), 1_000).active_until(account, NO_TENANT, 700), None);
+        assert_eq!(trace(account, Uuid::new_v4(), 1_000).state(account, NO_TENANT, 700), State::Elsewhere { until: 1_000, named: true });
     }
 
     #[test]
     fn a_trace_vouches_for_its_account_and_company_until_it_expires() {
         let (account, tenant) = (Uuid::new_v4(), Uuid::new_v4());
         let t = trace(account, tenant, 1_000);
-        assert_eq!(t.active_until(account, tenant, 700), Some(1_000));
-        assert_eq!(t.active_until(account, tenant, 1_000), None);
-        assert_eq!(t.active_until(account, Uuid::new_v4(), 700), None);
-        assert_eq!(t.active_until(Uuid::new_v4(), tenant, 700), None);
+        assert_eq!(t.state(account, tenant, 700), State::Active { until: 1_000 });
+        assert_eq!(t.state(account, tenant, 1_000), State::Ended);
+        assert_eq!(t.state(account, Uuid::new_v4(), 700), State::Elsewhere { until: 1_000, named: true });
+        assert_eq!(t.state(Uuid::new_v4(), tenant, 700), State::Ended);
     }
 
     #[tokio::test]
@@ -177,15 +196,15 @@ mod tests {
         sessions.record(a.0, trace(a.1, a.2, now + 300));
         sessions.record(c.0, trace(c.1, c.2, now - 1));
         let q = |t: (Uuid, Uuid, Uuid)| Query { session: t.0, account: t.1, tenant: t.2 };
-        let answers = sessions.active_until_many(&[q(a), q(b), q(c)], now).await.unwrap();
-        assert_eq!(answers, vec![Some(now + 300), None, None]);
-        assert!(sessions.active_until_many(&[], now).await.unwrap().is_empty());
+        let answers = sessions.states(&[q(a), q(b), q(c)], now).await.unwrap();
+        assert_eq!(answers, vec![State::Active { until: now + 300 }, State::Ended, State::Ended]);
+        assert!(sessions.states(&[], now).await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn a_store_out_of_reach_is_an_error_not_a_dead_session() {
         let sessions = Sessions::new("redis://127.0.0.1:1").unwrap();
         let q = Query { session: Uuid::new_v4(), account: Uuid::new_v4(), tenant: Uuid::new_v4() };
-        assert!(sessions.active_until_many(&[q], 0).await.is_err());
+        assert!(sessions.states(&[q], 0).await.is_err());
     }
 }

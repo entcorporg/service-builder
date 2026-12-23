@@ -1412,7 +1412,12 @@ jamais un événement sans `tenantId`, ni l'inverse. Sans permissions non plus, 
 destinataire explicite est refusé ; le type (`domaine.action`) devient la ligne `event:` et ne peut pas contenir de retour à la ligne ;
 l'onglet auteur (`origin`) est exclu. `grants.updated` met à jour les droits d'un flux en cours de route, ou le ferme (membre retiré).
 Un flux vit **tant que sa session vit** : l'API laisse `<préfixe>:<session>` = `{accountId, tenantId, exp}` à chaque jeton émis, et à
-l'échéance du jeton le service relit cette trace au lieu de fermer.
+l'échéance du jeton le service relit cette trace au lieu de fermer. **Changement d'entreprise** : `sessionTrace` publie aussi, sur le
+même canal, le message de contrôle `session.traced` (`{sessionId, accountId, tenantId}`), et les flux que la session a encore dans une
+autre entreprise se ferment aussitôt ; `EventSource` rouvre 2 s après (`retry: 2000`) avec le nouveau jeton. Le flux est fermé et non
+rattaché, car ses droits viennent du jeton. Un message pouvant se perdre, ou arriver juste avant qu'un flux s'ouvre avec l'ancien
+jeton, la trace est aussi lue au premier passage du balayeur (15 s au plus) après l'ouverture et après un `resync` : seule une trace qui
+nomme une autre entreprise, et pas plus ancienne que le jeton du flux, ferme alors avant l'échéance.
 
 **Pourquoi il n'est pas une copie de `svc-realtime`.** Ce service-là envoie chaque événement à un `broadcast` que *chacun* des flux
 ouverts lit pour décider s'il le concerne : le coût d'un événement est le nombre de flux ouverts. À 50 000 flux et 1 000 événements par
@@ -1512,7 +1517,7 @@ navigateur relit son état ; sans, ils se ferment (le compte a quitté l'entrepr
   (`eda_runtime::live::check_config`) ; la connexion est faite au premier événement puis gardée. Le client Redis n'est compilé que par
   les services qui ont l'étape (feature `live` du runtime).
 - **Validation** (les règles du service, vues avant l'exécution) : `E_LIVE_SERVICE` (inconnu ou pas temps réel), `E_LIVE_EVENT` (format,
-  64 caractères, et les noms réservés `grants.updated` et `resync`), `E_LIVE_PERMISSION`, `E_LIVE_AUDIENCE` (aucun destinataire, ou un
+  64 caractères, et les noms réservés `grants.updated`, `session.traced` et `resync`), `E_LIVE_PERMISSION`, `E_LIVE_AUDIENCE` (aucun destinataire, ou un
   compte mêlé à une permission, une entreprise ou une liste), `E_LIVE_DATA` (plus de 4 entrées, clé non alphanumérique ou en double), et
   les types des expressions (UUID pour les comptes, l'entreprise et l'onglet d'origine).
 

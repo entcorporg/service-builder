@@ -648,7 +648,8 @@ fn realtime_doc(svc: &Service) -> String {
          \"contacts.view\", \"data\": {{\"id\": \"...\"}}}}`; it reaches the streams whose rights hold the permission, \
          `accountIds` without it, or every stream of `accountId`. `tenantId` is optional: a system with no companies leaves it out of the \
          tokens (`tid`) and of the events, and everything happens in one scope; a scope never leaks into another. A stream lives while its session does: the API \
-         leaves `{}:<session id>` = `{{\"accountId\", \"tenantId\" (optional), \"exp\"}}` with each token it issues. `/livez`, `/readyz` and \
+         leaves `{}:<session id>` = `{{\"accountId\", \"tenantId\" (optional), \"exp\"}}` with each token it issues, and says so on the channel (`session.traced`): a session that changed company \
+         loses the streams it had in the old one at once, and the browser opens another with its new token. `/livez`, `/readyz` and \
          `/metrics` are on the HTTP port.\n\n\
          Built for tens of thousands of streams on one instance: an event is looked up by account and by (company, permission) and \
          handed to its recipients only, a stream holds no task and no timer, and its memory is bounded by `REALTIME_MAX_CONNECTIONS`. \
