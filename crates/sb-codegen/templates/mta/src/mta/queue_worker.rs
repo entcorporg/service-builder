@@ -367,6 +367,9 @@ async fn give_up(db: &PgPool, id: Uuid, reason: &str, failure: Option<Failure<'_
         mail_failure::publish(&mut tx, failure).await?;
     }
     tx.commit().await?;
+    if failure.is_some() {
+        eda_runtime::outbox::wake();
+    }
     Ok(())
 }
 

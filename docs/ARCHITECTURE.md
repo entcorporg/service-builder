@@ -1569,24 +1569,30 @@ dans la table `outbox`, et un **relais** la transmet au broker.
 ```mermaid
 flowchart LR
   F["flow<br/>(transaction tx)"] -- "INSERT" --> O[("outbox")]
-  O -. "NOTIFY / LISTEN" .-> R["relais"]
+  O -- "lignes dues" --> R["relais"]
+  F -. "réveil après le commit" .-> R
   R -- "publie" --> K(("topic"))
   R -. "après X échecs" .-> D(("topic.dlq"))
 ```
 
-- **Réveil** : un trigger `AFTER INSERT` envoie `NOTIFY outbox`, le relais est en `LISTEN` : l'événement part dès le
-  commit. Un minuteur couvre les reprises et les notifications perdues (reconnexion).
+- **Réveil** : après son commit, le flow réveille le relais **de son propre processus** (`outbox::wake()`, en mémoire) :
+  l'événement part aussitôt. Un commit écrit à la main sans cet appel est vu quelques dizaines de millisecondes après
+  (`enqueue` dit au relais de regarder à 25 ms, puis de moins en moins souvent). Un minuteur (1 s) couvre les reprises et
+  les événements d'un réplica arrêté. **Jamais de `NOTIFY` dans la transaction** : PostgreSQL garde un verrou unique de la
+  notification à la fin du `COMMIT`, et tous les commits qui publient passent alors un par un (10 fois moins de débit).
 - **Reprises** : backoff exponentiel (1 s, 2 s, 4 s… jusqu'à 60 s). Après `maxAttempts` échecs (réglage du projet,
   surchargeable par `OUTBOX_MAX_ATTEMPTS`), l'événement est écrit sur `<topic>.dlq` avec les en-têtes `x-origin`,
   `x-attempts` et `x-error`, et la ligne reste dans la table avec `dead_at` renseigné. Si la DLQ est elle-même
   injoignable, la ligne reste en attente : rien n'est perdu en silence.
+- **Débit** : un lot de 50 lignes part clé par clé en parallèle ; dans une clé, chaque événement attend l'accusé du
+  précédent (sur un poste de développement : environ 3 000 événements/s sur 40 clés, 200/s sur une seule).
 - **Ordre** : les événements d'une même clé restent dans l'ordre, un événement en attente de reprise retient les
   suivants de sa clé (jusqu'à ce qu'il parte en DLQ). Un seul relais travaille à la fois entre les réplicas
-  (verrou consultatif).
+  (verrou consultatif) ; celui qui trouve la place prise réessaie 50 ms plus tard.
 - **Garanties** : at-least-once. Un crash entre l'accusé de Kafka et le commit republie la ligne ; les consumers
   doivent être idempotents. Les lignes publiées sont supprimées.
 - **Étape Code Rust** : `tx` est disponible pour écrire ses propres données. Un `return` anticipé doit appeler
-  `tx.commit().await?` avant, sinon tout est annulé (événements compris).
+  `tx.commit().await?` avant, sinon tout est annulé (événements compris), puis `eda_runtime::outbox::wake()` s'il a publié.
 
 Ce qui n'est pas modélisé s'écrit à la main dans une étape *Code Rust* : un `HAVING` ou une jointure d'une table à elle-même, un corps JSON imbriqué pour un appel à une API externe.
 

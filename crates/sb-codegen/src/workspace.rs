@@ -549,11 +549,12 @@ fn readme(project: &Project) -> String {
          - Events are protobuf messages (see `contracts/proto`). Field numbers are stable across regenerations.\n\
          - Consumers are at-least-once: a record that keeps failing is parked on `<topic>.dlq`. Make handlers idempotent.\n\
          - Every service owns a PostgreSQL database (created on start-up). A flow runs in one transaction, `tx`, opened by its first step that needs it: the events it \
-         publishes are written to the service's `outbox` table in that transaction, then relayed to Kafka (woken by `LISTEN/NOTIFY`). \
+         publishes are written to the service's `outbox` table in that transaction, then relayed to Kafka (woken right after the commit). \
          An event that still cannot be published after `OUTBOX_MAX_ATTEMPTS` attempts is parked on `<topic>.dlq` and kept in the table \
          with `dead_at` set. Delivery is at-least-once.\n\
          - In a *Code Rust* step use `tx` for your own queries, and call `tx.commit().await?` before an early `return`: \
-         otherwise the transaction, and the events queued in it, are rolled back.\n\
+         otherwise the transaction, and the events queued in it, are rolled back. After a commit of your own that queued events, \
+         `eda_runtime::outbox::wake()` publishes them at once (without it, some tens of milliseconds later).\n\
          - HTTP routes (for the front) speak JSON with the field names of the API schema. `{param}` of the path fills the field of the same \
          name; the other fields come from the JSON body (POST, PUT, PATCH) or the query string (GET, DELETE). Errors are `{ \"error\": \"...\" }`: \
          a flow picks the status with `return Err(eda_runtime::http::HttpError::not_found(\"...\").into());`, any other error is a 500 \

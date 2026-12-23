@@ -2248,7 +2248,8 @@ mod tests {
             flat.contains("live.push(\"live-events\", eda_runtime::live::Event { kind: \"orders.created\", account_id: None, tenant_id: None, permission: Some(\"orders.view\"), account_ids: Vec::new(), origin: None, grants: None, data: vec![(\"id\", order_id.to_string())], });"),
             "{flat}"
         );
-        let commit = flat.find("tx.commit().await?; live.flush().await;");
+        let commit =
+            flat.find("tx.commit().await?; eda_runtime::outbox::wake(); live.flush().await;");
         assert!(commit.is_some(), "{flat}");
         assert!(flat.find("live.push(").unwrap() < commit.unwrap());
         // Only this service brings the Redis client in, and it checks where the server is at start-up.
@@ -2988,7 +2989,7 @@ mod tests {
             "{flat}"
         );
         let commit = flat
-            .find("tx.commit().await?; live.flush().await;")
+            .find("tx.commit().await?; eda_runtime::outbox::wake(); live.flush().await;")
             .expect("flushed after the commit");
         assert!(flat.find("live.trace(").unwrap() < commit);
     }
@@ -4030,6 +4031,25 @@ mod tests {
         assert!(config.contains("ORDERS_DATABASE_URL"));
         assert!(config.contains("localhost:5432/orders"));
         assert!(file(&files, "services/orders/src/app/ctx.rs").contains("pub db: sqlx::PgPool"));
+    }
+
+    /// A NOTIFY in the transaction of a flow makes the commits of the whole server wait for each other: the relay is woken
+    /// from memory, after the commit, and only by the flows that publish.
+    #[test]
+    fn a_flow_that_publishes_wakes_the_relay_after_its_commit() {
+        let files = generate(&sample::orders()).unwrap();
+        let outbox = file(&files, "runtime/src/outbox.rs");
+        assert!(!outbox.contains("pg_notify") && !outbox.contains("CREATE TRIGGER"));
+        // The databases of the earlier versions lose the trigger at start-up.
+        assert!(outbox.contains("DROP TRIGGER IF EXISTS outbox_notify ON outbox;"));
+        let rpc = file(&files, "services/orders/src/flows/rpc.rs");
+        let flat = rpc.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("tx.commit().await?; eda_runtime::outbox::wake();"),
+            "{rpc}"
+        );
+        let consumers = file(&files, "services/notifications/src/flows/consumers.rs");
+        assert!(!consumers.contains("outbox::wake"));
     }
 
     #[test]

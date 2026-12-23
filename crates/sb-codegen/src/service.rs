@@ -2069,6 +2069,9 @@ fn tx_line(c: &mut Code, what: &str, statement: &str) {
 
 fn commit_tx(c: &mut Code) {
     tx_line(c, "commit", "tx.commit().await?;");
+    if c.publishes {
+        c.line("eda_runtime::outbox::wake();");
+    }
 }
 
 /// The commit of a run. The events for the browsers are sent right after it, so that a run that fails sends none, and the
@@ -2126,6 +2129,7 @@ fn rpc_flows_rs(project: &Project, service: &Service) -> Result<(String, SqlLeav
         ));
         c.tx_metric = measures(project, service).then(|| snake(&r.name));
         c.tx_open = false;
+        c.publishes = false;
         c.tail = always_returns(&r.steps);
         let mut scope = Scope::with_input(&r.request);
         steps(
@@ -2846,6 +2850,7 @@ fn api_flows(
         ));
         c.tx_metric = measures(project, service).then(|| r.name.clone());
         c.tx_open = false;
+        c.publishes = false;
         c.tail = always_returns(&r.steps);
         let mut scope = Scope::with_input(&r.request);
         steps(
@@ -2919,6 +2924,7 @@ fn consumer_flows_rs(
         ));
         c.tx_metric = measures(project, service).then(|| cons.name.clone());
         c.tx_open = false;
+        c.publishes = false;
         c.tail = false;
         if let Some(field) = &cons.idempotent_on {
             begin(&mut c, service);
@@ -2973,6 +2979,7 @@ fn job_flows_rs(project: &Project, service: &Service) -> Result<(String, SqlLeav
         ));
         c.tx_metric = measures(project, service).then(|| job.name.clone());
         c.tx_open = false;
+        c.publishes = false;
         c.tail = false;
         // No request, no event: there is no `input`.
         let mut scope = Scope::default();
@@ -5868,6 +5875,7 @@ fn publish_lines(
         .topic(topic)
         .ok_or_else(|| CodegenError::Internal(format!("unknown topic `{topic}`")))?;
     let literal = struct_literal(project, scope, &t.message, payload)?;
+    c.publishes = true;
     c.block();
     c.line(format!("let event = {literal};"));
     let key = match &t.key_field {

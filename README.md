@@ -248,7 +248,7 @@ La CI le fait.
 À savoir avant de s'en servir sérieusement :
 
 - **Le code généré n'a pas été exécuté de bout en bout** : il compile (sans warning). Le relais de l'outbox
-  (réveil `NOTIFY`, reprises, ordre par clé, DLQ) a été éprouvé contre un vrai PostgreSQL et un vrai broker, mais
+  (réveil après le commit, reprises, ordre par clé, DLQ) a été éprouvé contre un vrai PostgreSQL et un vrai broker, mais
   pas les consumers ni les appels gRPC entre services démarrés ensemble.
 - Les flèches du canvas sont **dérivées** du modèle. On ne peut tracer à la souris que *topic → service* (cela crée
   un consumer) et *service → topic* (cela déclare le producteur) ; publier et appeler un RPC se configurent dans les
