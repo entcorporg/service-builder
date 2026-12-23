@@ -631,7 +631,8 @@ fn mta_doc(svc: &Service) -> String {
          Environment (required): `SMTP_FROM_EMAIL`, `SMTP_FROM_NAME`, `DKIM_SELECTOR`, `DKIM_DOMAIN` and the key, \
          `DKIM_PRIVATE_KEY_PATH` or `DKIM_PRIVATE_KEY_PEM` (RSA, PKCS#1 or PKCS#8: `openssl genrsa -out dkim.pem 2048`); \
          publish the public key in DNS as `<DKIM_SELECTOR>._domainkey.<DKIM_DOMAIN>`.\n\
-         Optional: `SMTP_HOST` and `SMTP_PORT` (a relay; without them each mail goes straight to the MX of its recipient; in \
+         Optional: `SMTP_HOST` and `SMTP_PORT` (a relay; without them each mail goes straight to the MX of its recipient, \
+         which must be on the public internet: a mail server of the private network is reached through a relay; in \
          development `SMTP_HOST=localhost SMTP_PORT=1025` delivers to Mailpit, whose interface is on \
          http://localhost:8025), `BOUNCE_LISTEN_PORT` (2525) and `BOUNCE_HOSTNAME` for the inbound SMTP server that receives \
          bounces, `WORKER_BATCH_SIZE` (500), `WORKER_CONCURRENCY` (50), `SERVER_PORT`, `{db}`, `METRICS_TOKEN` (or \

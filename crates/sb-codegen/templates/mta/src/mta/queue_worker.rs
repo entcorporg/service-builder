@@ -283,14 +283,15 @@ async fn process_job(
     // 8. Déterminer la liste des hôtes SMTP cibles
     //    - Mode relay (SMTP_HOST défini) : livraison directe via le smarthost (ex: Mailpit en dev)
     //    - Mode MTA direct : lookup DNS MX puis essai dans l'ordre de priorité
-    let smtp_targets: Vec<(String, u16)> = match &state.config.smtp_relay_host {
+    let (via, smtp_targets): (smtp::Via, Vec<(String, u16)>) = match &state.config.smtp_relay_host {
         Some(relay_host) => {
             tracing::debug!(
                 relay = %relay_host,
                 port = state.config.smtp_relay_port,
                 "Mode relay SMTP — bypass DNS MX"
             );
-            vec![(relay_host.clone(), state.config.smtp_relay_port)]
+            let relay = (relay_host.clone(), state.config.smtp_relay_port);
+            (smtp::Via::Relay, vec![relay])
         }
         None => {
             let domain = dns::domain_of(recipient)?;
@@ -298,7 +299,8 @@ async fn process_job(
             if mx_records.is_empty() {
                 anyhow::bail!("Aucun MX trouvé pour {domain}");
             }
-            mx_records.into_iter().map(|mx| (mx.host, 25)).collect()
+            let targets = mx_records.into_iter().map(|mx| (mx.host, 25)).collect();
+            (smtp::Via::Mx, targets)
         }
     };
 
@@ -306,6 +308,7 @@ async fn process_job(
     let mut last_err = None;
     for (host, port) in &smtp_targets {
         match smtp::deliver(
+            via,
             host,
             *port,
             &state.config.smtp_from_email,

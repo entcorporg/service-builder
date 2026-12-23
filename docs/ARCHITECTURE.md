@@ -1308,7 +1308,10 @@ Le fixe : file `mail_queue` (verrouillage `FOR UPDATE SKIP LOCKED`, reprises à 
 MX du destinataire ou par un relais (`SMTP_HOST`), serveur SMTP entrant qui reçoit les **rebonds** (DSN) et les rattache au
 message par son `Message-ID`, `/health` `/livez` `/readyz`, `/metrics` Prometheus (jeton `METRICS_TOKEN`). Les secrets (clé DKIM,
 relais) sont dans l'environnement, jamais dans le projet ; le README généré liste les variables, et `docker-compose.yml` ajoute
-Mailpit (SMTP sur 1025, interface sur 8025) pour voir les mails en développement.
+Mailpit (SMTP sur 1025, interface sur 8025) pour voir les mails en développement. En envoi direct, le MX vient du domaine du
+destinataire, donc d'un tiers : il est résolu et, si une de ses adresses n'est pas publique (`public_address.rs`), il n'est pas
+joint (le MX suivant est essayé, puis la file reprend le mail). Le relais, réglé par l'exploitant, peut être interne : c'est lui
+qu'il faut pour livrer à un serveur de mail du réseau privé.
 
 **La règle d'un événement** (`MailRule`) : le champ qui porte l'**adresse** (facultatif : sans adresse l'événement est ignoré
 au lieu d'être une erreur), le champ qui **identifie** l'événement, et quoi faire sans identité (`recipient`,

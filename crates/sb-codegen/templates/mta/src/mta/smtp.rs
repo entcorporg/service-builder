@@ -6,6 +6,8 @@
 //! Séquence :
 //!   TCP connect → EHLO → [STARTTLS + EHLO] → MAIL FROM → RCPT TO → DATA → QUIT
 
+use std::net::SocketAddr;
+
 use anyhow::{Context, Result, bail};
 use native_tls::TlsConnector;
 use tokio::{
@@ -14,6 +16,8 @@ use tokio::{
     time::{Duration, timeout},
 };
 use tokio_native_tls::TlsStream;
+
+use crate::public_address::is_public;
 
 /// Timeout par commande SMTP (RFC 5321 §4.5.3.2)
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -111,9 +115,19 @@ fn expect_2xx(code: u16, context: &str) -> Result<()> {
 
 // ─── Client SMTP ─────────────────────────────────────────────────────────────
 
+/// D'où vient l'hôte à joindre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    /// Le relais réglé par l'exploitant (`SMTP_HOST`), souvent sur le réseau interne.
+    Relay,
+    /// Le DNS du domaine du destinataire, donc un tiers : seul l'internet public est joignable.
+    Mx,
+}
+
 /// Livre un message RFC 5322 (bytes bruts, avec en-têtes DKIM) au serveur SMTP.
 ///
 /// # Paramètres
+/// - `via`        : d'où vient `host`
 /// - `host`       : nom d'hôte MX (ex: "mail.google.com")
 /// - `port`       : port SMTP (25 ou 587)
 /// - `from`       : adresse enveloppe MAIL FROM (ex: "noreply@example.dev")
@@ -121,6 +135,7 @@ fn expect_2xx(code: u16, context: &str) -> Result<()> {
 /// - `raw_message`: message RFC 5322 complet (avec DKIM-Signature en tête)
 /// - `our_domain` : notre domaine pour le EHLO (ex: "example.dev")
 pub async fn deliver(
+    via: Via,
     host: &str,
     port: u16,
     from: &str,
@@ -131,13 +146,9 @@ pub async fn deliver(
     tracing::debug!(host, port, to, "SMTP : connexion");
 
     // ── TCP connect ──────────────────────────────────────────────────────────
-    let stream = timeout(
-        CONNECT_TIMEOUT,
-        TcpStream::connect(format!("{host}:{port}")),
-    )
-    .await
-    .context("SMTP : timeout TCP connect")?
-    .with_context(|| format!("SMTP : connexion à {host}:{port} refusée"))?;
+    let stream = timeout(CONNECT_TIMEOUT, connect(via, host, port))
+        .await
+        .context("SMTP : timeout TCP connect")??;
 
     let mut transport = Transport::Plain(BufReader::new(stream));
 
@@ -202,6 +213,23 @@ pub async fn deliver(
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+/// Un MX est résolu puis contrôlé, et la connexion va aux adresses contrôlées : le nom pourrait désigner autre chose un
+/// instant plus tard.
+async fn connect(via: Via, host: &str, port: u16) -> Result<TcpStream> {
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("SMTP : résolution de {host}"))?
+        .collect();
+    if via == Via::Mx
+        && let Some(address) = addresses.iter().find(|a| !is_public(a.ip()))
+    {
+        bail!("SMTP : le MX {host} désigne {}, hors de l'internet public", address.ip());
+    }
+    TcpStream::connect(addresses.as_slice())
+        .await
+        .with_context(|| format!("SMTP : connexion à {host}:{port} refusée"))
+}
 
 async fn smtp_ehlo(transport: &mut Transport, domain: &str) -> Result<String> {
     transport
@@ -320,6 +348,7 @@ mod extra_tests {
         let (port, server) = fake_smtp("250 ok\r\n").await;
         let raw = b"Subject: test\r\n\r\n.ligne qui commence par un point\r\nnormale\r\n";
         deliver(
+            Via::Relay,
             "127.0.0.1",
             port,
             "noreply@example.dev",
@@ -345,6 +374,7 @@ mod extra_tests {
     async fn a_550_on_rcpt_is_reported_as_a_refused_address() {
         let (port, _server) = fake_smtp("550 5.1.1 no such user\r\n").await;
         let err = deliver(
+            Via::Relay,
             "127.0.0.1",
             port,
             "a@example.dev",
@@ -365,6 +395,7 @@ mod extra_tests {
     async fn a_452_on_rcpt_is_an_error_so_the_job_is_retried() {
         let (port, _server) = fake_smtp("452 4.2.2 mailbox full\r\n").await;
         let err = deliver(
+            Via::Relay,
             "127.0.0.1",
             port,
             "a@example.dev",
@@ -384,10 +415,30 @@ mod extra_tests {
         let port = closed.local_addr().unwrap().port();
         drop(closed);
         assert!(
-            deliver("127.0.0.1", port, "a@b.fr", "c@d.fr", b"x", "b.fr")
+            deliver(Via::Relay, "127.0.0.1", port, "a@b.fr", "c@d.fr", b"x", "b.fr")
                 .await
                 .is_err()
         );
+    }
+
+    /// Le MX vient du domaine du destinataire : il ne mène pas au réseau du service, qu'il soit un nom ou une adresse.
+    #[tokio::test]
+    async fn an_mx_on_an_internal_address_is_never_joined() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for host in ["localhost", "127.0.0.1", "127.1"] {
+            let attempt = deliver(Via::Mx, host, port, "a@b.fr", "c@d.fr", b"x", "b.fr");
+            tokio::select! {
+                _ = listener.accept() => panic!("{host} : connexion ouverte"),
+                sent = attempt => {
+                    let err = sent.unwrap_err().to_string();
+                    assert!(err.contains("hors de l'internet public"), "{host} : {err}");
+                }
+            }
+        }
+        // Le refus précède la connexion : rien n'attend dans la file de l'écouteur.
+        let pending = timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(pending.is_err(), "une connexion a été ouverte");
     }
 
     /// RFC 5321 §2.3.8 : toute fin de ligne des données est CRLF. Un LF seul est
@@ -397,6 +448,7 @@ mod extra_tests {
         let (port, server) = fake_smtp("250 ok\r\n").await;
         let raw = b"Subject: test\r\n\r\ncorps\r\n";
         deliver(
+            Via::Relay,
             "127.0.0.1",
             port,
             "a@example.dev",
