@@ -4,6 +4,7 @@
 //! (topics, types d'événements, statuts) : jamais d'adresse e-mail.
 
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use prometheus::{
     Histogram, IntCounterVec, IntGaugeVec, register_histogram, register_int_counter_vec,
@@ -92,6 +93,9 @@ pub fn init(topics: &[&str]) {
         QUEUE_JOBS.with_label_values(&[status]);
     }
 }
+
+/// Délai entre deux relevés de `mta_queue_jobs` : chacun lit toute la table.
+pub const QUEUE_JOBS_EVERY: Duration = Duration::from_secs(30);
 
 /// Rafraîchit `mta_queue_jobs` depuis la base. Les statuts absents du
 /// résultat sont remis à 0 pour ne pas garder une ancienne valeur.

@@ -605,7 +605,7 @@ fn mta_doc(svc: &Service) -> String {
     if rules().any(|r| r.mailbox.is_some()) {
         s.push_str("\n### User mailboxes\n\nSet `MAILBOX_KEY` (encrypts the passwords) and `MAILBOX_API_TOKEN`, 32 characters at least each. The application defines a mailbox with `PUT /mailboxes/{key}` (`Authorization: Bearer <token>`, body `{\"email\", \"name\", \"host\", \"port\", \"security\": \"starttls\"|\"tls\", \"username\", \"password\"}`; `GET`, `DELETE`, `GET /mailboxes`). A flow of the project calls it with an `httpCall` whose `service` is this one: `http://` is then accepted with the token, on the internal network only. Keep these routes off the public network. In development, `MAILBOX_ALLOW_INSECURE=true` allows `security: none`, any port and any host (Mailpit). Without it the host must be on the public internet: a private address is a 400, and a name that resolves to one (private, loopback, link-local, CGNAT, metadata) fails for good with `HOTE_INJOIGNABLE`, without a connection.\n\n`POST /mailboxes/{key}/test` with `{\"to\"}` sends a short mail from the mailbox at once and answers a 200 `{\"code\"}` within 10 seconds (give the call a longer timeout): `OK`, `AUTH_REFUSEE`, `HOTE_INJOIGNABLE`, `TLS_INVALIDE`, `EXPEDITEUR_REFUSE`, `DESTINATAIRE_REFUSE`, `MESSAGE_REFUSE`, `REFUS_TEMPORAIRE` or `ERREUR_INTERNE`; a 404 when the key has no mailbox.\n");
         if let Some(topic) = &svc.mail_failure_topic {
-            s.push_str(&format!("\nA mail of a mailbox that fails for good is told on `{topic}`, with the key of the mailbox and the same codes (and `BOITE_INCONNUE`): at once when the server refuses it (5xx), after the last attempt otherwise.\n"));
+            s.push_str(&format!("\nA mail of a mailbox that fails for good is told on `{topic}`, with the key of the mailbox and the same codes (and `BOITE_INCONNUE`): at once when the server refuses it (5xx) or an address of the event is malformed, after the last attempt otherwise.\n"));
         }
     }
     if rules().any(|r| !r.tags.is_empty()) {
@@ -639,7 +639,9 @@ fn mta_doc(svc: &Service) -> String {
          which must be on the public internet: a mail server of the private network is reached through a relay; in \
          development `SMTP_HOST=localhost SMTP_PORT=1025` delivers to Mailpit, whose interface is on \
          http://localhost:8025), `BOUNCE_LISTEN_PORT` (2525) and `BOUNCE_HOSTNAME` for the inbound SMTP server that receives \
-         bounces, `WORKER_BATCH_SIZE` (500), `WORKER_CONCURRENCY` (50), `SERVER_PORT`, `{db}`, `METRICS_TOKEN` (or \
+         bounces, `MAIL_RETENTION_DAYS` (30, from 8 to 3650: how long a mail that was given up on, and a bounce, stay in the \
+         database; it must be longer than the retention of the topics, or an event Kafka delivers again is mailed again), \
+         `WORKER_BATCH_SIZE` (500), `WORKER_CONCURRENCY` (50), `SERVER_PORT`, `{db}`, `METRICS_TOKEN` (or \
          `METRICS_ALLOW_OPEN=true`).\n\n"
     ));
     s

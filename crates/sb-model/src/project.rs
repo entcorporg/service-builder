@@ -418,7 +418,8 @@ pub enum Rule {
     /// Between `min` and `max` **characters** (not bytes), once trimmed. The upper bound is what stops a huge
     /// password from reaching argon2.
     Length { min: u32, max: u32 },
-    /// Looks like an e-mail address: `local@domain.tld`, 254 characters at most.
+    /// Looks like an e-mail address: `local@domain.tld`, 254 characters at most. The spaces around it are removed from
+    /// the value the steps get.
     Email,
     /// A French company number: 9 digits, with a valid Luhn check digit.
     Siren,
@@ -4455,7 +4456,22 @@ impl Project {
 
     /// Whether checking a `name` means running rules: its own, or those of a schema nested in it.
     pub fn has_rules(&self, name: &str) -> bool {
-        fn walk<'a>(p: &'a Project, name: &'a str, seen: &mut Vec<&'a str>) -> bool {
+        self.any_field(name, &|f| !f.rules.is_empty())
+    }
+
+    /// Whether checking a `name` also cleans it: an e-mail address is kept without the spaces around it.
+    pub fn rules_clean(&self, name: &str) -> bool {
+        self.any_field(name, &|f| f.rules.contains(&Rule::Email))
+    }
+
+    /// Whether a field of the schema, or of one nested in it, is `wanted`.
+    fn any_field(&self, name: &str, wanted: &dyn Fn(&Field) -> bool) -> bool {
+        fn walk<'a>(
+            p: &'a Project,
+            name: &'a str,
+            wanted: &dyn Fn(&Field) -> bool,
+            seen: &mut Vec<&'a str>,
+        ) -> bool {
             if seen.contains(&name) {
                 return false;
             }
@@ -4464,11 +4480,11 @@ impl Project {
                 return false;
             };
             m.fields.iter().any(|f| {
-                !f.rules.is_empty()
-                    || matches!(&f.ty, FieldType::Message { name } if walk(p, name, seen))
+                wanted(f)
+                    || matches!(&f.ty, FieldType::Message { name } if walk(p, name, wanted, seen))
             })
         }
-        walk(self, name, &mut Vec::new())
+        walk(self, name, wanted, &mut Vec::new())
     }
 
     /// Brings a project saved by an older version up to date.

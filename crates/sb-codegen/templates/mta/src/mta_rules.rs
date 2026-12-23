@@ -92,7 +92,7 @@ impl EventRule {
     /// Décide de la mise en file d'un événement. Fonction pure : l'INSERT
     /// `ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING` est fixe.
     pub fn plan(&self, payload: &Value) -> Result<Plan> {
-        let recipient = match payload[self.recipient_field].as_str() {
+        let recipient = match payload[self.recipient_field].as_str().map(str::trim) {
             Some(r) if !(self.optional_recipient && r.is_empty()) => r,
             _ if self.optional_recipient => return Ok(Plan::Skip),
             _ => bail!(
@@ -224,6 +224,15 @@ mod tests {
     }
 
     #[test]
+    fn the_address_is_queued_without_the_spaces_around_it() {
+        let rule = rule("email", false, DedupFallback::Recipient);
+        let Plan::Enqueue { recipient, dedup_key } = rule.plan(&json!({ "email": " a@b.fr " })).unwrap() else {
+            panic!("skipped")
+        };
+        assert_eq!((recipient.as_str(), dedup_key.as_str()), ("a@b.fr", "t.event:a@b.fr"));
+    }
+
+    #[test]
     fn a_missing_recipient_is_an_error_unless_the_rule_says_it_is_optional() {
         let mandatory = rule("email", false, DedupFallback::Recipient);
         for payload in [json!({}), json!({ "email": 3 }), json!({ "email": null })] {
@@ -232,7 +241,7 @@ mod tests {
         // An empty address is an address that is not there only when the rule allows it.
         assert!(mandatory.plan(&json!({ "email": "" })).is_ok());
         let optional = rule("email", true, DedupFallback::Reject);
-        for payload in [json!({}), json!({ "email": "" }), json!({ "email": null })] {
+        for payload in [json!({}), json!({ "email": "" }), json!({ "email": " " }), json!({ "email": null })] {
             assert_eq!(optional.plan(&payload).unwrap(), Plan::Skip, "{payload}");
         }
         // Optional only skips what has no address: with one, the identity is still required.

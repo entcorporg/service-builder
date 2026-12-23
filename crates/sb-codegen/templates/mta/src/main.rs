@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use mta_service::core::{config::Config, consumer};
 use mta_service::handlers::metrics::MetricsAccess;
 use mta_service::mta::queue_worker::{self, WorkerState};
+use mta_service::mta::retention;
 use mta_service::{bounce, routes};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -65,6 +66,7 @@ async fn main() -> Result<()> {
     // 1. Consumer Kafka — insère les events dans mail_queue (idempotent).
     // 2. Queue worker  — livre les jobs en attente (SMTP raw + DKIM).
     // 3. Bounce SMTP   — reçoit les NDR/DSN entrants et met à jour la file.
+    // 4. Rétention     — supprime les mails abandonnés et les bounces trop anciens.
     let kafka_handle = consumer::spawn(&config.brokers, db.clone());
 
     let worker_handle = {
@@ -88,6 +90,9 @@ async fn main() -> Result<()> {
             }
         })
     };
+
+    // Ne se termine pas : une purge qui échoue est journalisée et reprise au passage suivant.
+    tokio::spawn(retention::run(db.clone(), config.mail_retention_days));
 
     // ── Serveur HTTP (health / readiness / metrics) ─────────────────────────────
     let http_addr = format!("0.0.0.0:{}", config.server_port);

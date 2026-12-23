@@ -72,6 +72,10 @@ const FIXED: &[(&str, &str)] = &[
         include_str!("../templates/mta/migrations/20261222000001_mailboxes.sql"),
     ),
     (
+        "migrations/20261223000001_retention.sql",
+        include_str!("../templates/mta/migrations/20261223000001_retention.sql"),
+    ),
+    (
         "src/mailbox.rs",
         include_str!("../templates/mta/src/mailbox.rs"),
     ),
@@ -115,6 +119,10 @@ const FIXED: &[(&str, &str)] = &[
     (
         "src/mta/queue_worker.rs",
         include_str!("../templates/mta/src/mta/queue_worker.rs"),
+    ),
+    (
+        "src/mta/retention.rs",
+        include_str!("../templates/mta/src/mta/retention.rs"),
     ),
     (
         "src/mta/smtp.rs",

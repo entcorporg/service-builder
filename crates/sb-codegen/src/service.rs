@@ -1689,7 +1689,8 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
             && raw_body_field(project, r).is_none()
             && !csv_in;
         let query_checked = !r.method.has_body() && !required.is_empty();
-        let m = if params.is_empty() && sourced.is_empty() {
+        let cleaned = project.rules_clean(&r.request);
+        let m = if params.is_empty() && sourced.is_empty() && !cleaned {
             ""
         } else {
             "mut "
@@ -1863,8 +1864,9 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
         if project.has_rules(&r.request) {
             // The rules of the schema, before any step: the first that fails is a 400.
             c.line(format!(
-                "{}(&input).map_err(invalid)?;",
-                rules_fn(&r.request)
+                "{}({}input).map_err(invalid)?;",
+                rules_fn(&r.request),
+                if cleaned { "&mut " } else { "&" }
             ));
         }
         c.line(format!(
@@ -2279,22 +2281,32 @@ fn rules_rs(c: &mut Code, project: &Project, service: &Service) {
             "/// The rules of `{name}`: the first that fails is a 400."
         ));
         c.open(format!(
-            "fn {}(m: &pb::{name}) -> Result<(), String>",
-            rules_fn(name)
+            "fn {}(m: {}pb::{name}) -> Result<(), String>",
+            rules_fn(name),
+            if project.rules_clean(name) {
+                "&mut "
+            } else {
+                "&"
+            }
         ));
         for f in &m.fields {
             let field = &f.name;
             if let FieldType::Message { name: inner } = &f.ty {
                 if project.has_rules(inner) {
                     let check = rules_fn(inner);
+                    let (iter, by) = if project.rules_clean(inner) {
+                        ("iter_mut", "&mut ")
+                    } else {
+                        ("iter", "&")
+                    };
                     // The path of the field travels with the message: `company.name`, `contacts[2].email`.
                     if f.repeated {
                         c.line(format!(
-                            "for (i, item) in m.{field}.iter().enumerate() {{ {check}(item).map_err(|e| format!(\"{field}[{{i}}].{{e}}\"))?; }}"
+                            "for (i, item) in m.{field}.{iter}().enumerate() {{ {check}(item).map_err(|e| format!(\"{field}[{{i}}].{{e}}\"))?; }}"
                         ));
                     } else {
                         c.line(format!(
-                            "if let Some(item) = &m.{field} {{ {check}(item).map_err(|e| format!(\"{field}.{{e}}\"))?; }}"
+                            "if let Some(item) = {by}m.{field} {{ {check}(item).map_err(|e| format!(\"{field}.{{e}}\"))?; }}"
                         ));
                     }
                 }
@@ -2311,19 +2323,27 @@ fn rules_rs(c: &mut Code, project: &Project, service: &Service) {
                         Rule::Length { min, max } => {
                             format!("eda_runtime::validation::length({field:?}, v, {min}, {max})")
                         }
-                        Rule::Email => format!("eda_runtime::validation::email({field:?}, v)"),
+                        // Trimmed where it is, so that the steps get what was checked.
+                        Rule::Email => format!(
+                            "eda_runtime::validation::trim(v); eda_runtime::validation::email({field:?}, v)"
+                        ),
                         Rule::Siren => format!("eda_runtime::validation::siren({field:?}, v)"),
                     };
                     format!("{call}?;")
                 })
                 .collect();
             let body = calls.join(" ");
-            if f.repeated {
-                c.line(format!("for v in &m.{field} {{ {body} }}"));
-            } else if f.optional {
-                c.line(format!("if let Some(v) = &m.{field} {{ {body} }}"));
+            let by = if f.rules.contains(&Rule::Email) {
+                "&mut "
             } else {
-                c.line(format!("{{ let v = &m.{field}; {body} }}"));
+                "&"
+            };
+            if f.repeated {
+                c.line(format!("for v in {by}m.{field} {{ {body} }}"));
+            } else if f.optional {
+                c.line(format!("if let Some(v) = {by}m.{field} {{ {body} }}"));
+            } else {
+                c.line(format!("{{ let v = {by}m.{field}; {body} }}"));
             }
         }
         c.line("Ok(())");

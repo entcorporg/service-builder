@@ -13,18 +13,36 @@ pub fn length(field: &str, value: &str, min: u32, max: u32) -> Result<(), String
     }
 }
 
-/// `local@domain.tld`, 254 characters at most. A syntax check: only a message sent to the address says whether
-/// it exists.
+/// Removes the spaces around a value, where it is: what is checked is then what the steps get.
+pub fn trim(value: &mut String) {
+    let trimmed = value.trim();
+    if trimmed.len() != value.len() {
+        *value = trimmed.to_owned();
+    }
+}
+
+/// `local@domain.tld`, 254 characters at most, as the mail service (`mta`) can send to: no empty part between two dots,
+/// and only the characters an address has without quotes. A syntax check: only a message sent to the address says
+/// whether it exists.
 pub fn email(field: &str, value: &str) -> Result<(), String> {
     let value = value.trim();
-    let valid = value.chars().count() <= 254
+    let valid = value.len() <= 254
         && value.split_once('@').is_some_and(|(local, domain)| {
-            !local.is_empty()
-                && !domain.contains('@')
+            local.len() <= 64
+                && local.split('.').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || "!#$%&'*+-/=?^_`{|}~".contains(c))
+                })
                 && domain.contains('.')
-                && !domain.starts_with('.')
-                && !domain.ends_with('.')
-                && !value.chars().any(char::is_whitespace)
+                && domain.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+                })
         });
     if valid {
         Ok(())
@@ -67,6 +85,9 @@ mod tests {
     fn email_rules() {
         assert!(email("email", "a@b.fr").is_ok());
         assert!(email("email", " a@b.fr ").is_ok(), "trimmed");
+        for good in ["jean.o'neil+tag@mail.my-shop.co.uk", "a_b@1and1.fr", "rené@société.fr"] {
+            assert!(email("email", good).is_ok(), "{good}");
+        }
         for bad in [
             "",
             "a",
@@ -76,10 +97,32 @@ mod tests {
             "a@.fr",
             "a b@c.fr",
             "a@b@c.fr",
+            "a@b..fr",
+            "a..b@c.fr",
+            ".a@b.fr",
+            "a.@b.fr",
+            "a,b@c.fr",
+            "<a@b.fr>",
+            "a@b,c.fr",
+            "a@b_c.fr",
+            "a@-b.fr",
+            "a@b-.fr",
+            "a@b.fr\r\nBcc:c@d.fr",
+            &format!("{}@b.fr", "a".repeat(65)),
+            &format!("a@{}.fr", "b".repeat(64)),
             &format!("{}@b.fr", "a".repeat(260)),
         ] {
             let error = email("email", bad).unwrap_err();
             assert_eq!(error, "email: invalid e-mail address", "{bad}");
+        }
+    }
+
+    #[test]
+    fn trimming_only_removes_what_is_around() {
+        for (sent, kept) in [(" a@b.fr\n", "a@b.fr"), ("a@b.fr", "a@b.fr"), ("a b", "a b"), ("  ", "")] {
+            let mut value = sent.to_string();
+            trim(&mut value);
+            assert_eq!(value, kept);
         }
     }
 

@@ -50,6 +50,8 @@ pub struct Config {
     pub worker_batch_size: u32,
     /// Nombre de jobs traités en parallèle (WORKER_CONCURRENCY, défaut 50).
     pub worker_concurrency: usize,
+    /// Jours pendant lesquels un mail abandonné et un bounce restent en base (MAIL_RETENTION_DAYS, défaut 30).
+    pub mail_retention_days: i32,
 
     // ── Expéditeurs supplémentaires (`senders` du projet) ─────────────────────
     /// Par identifiant : adresse, nom et identité DKIM propres. Les clés viennent de
@@ -198,6 +200,9 @@ impl Config {
                 .unwrap_or_else(|_| "50".into())
                 .parse()
                 .context("WORKER_CONCURRENCY invalide")?,
+            mail_retention_days: crate::mta::retention::days(
+                &env::var("MAIL_RETENTION_DAYS").unwrap_or_default(),
+            )?,
         })
     }
 
@@ -207,10 +212,10 @@ impl Config {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn config() -> Config {
+    pub(crate) fn config() -> Config {
         let mut senders = HashMap::new();
         senders.insert(
             "achats".to_owned(),
@@ -239,6 +244,7 @@ mod tests {
             bounce_hostname: String::new(),
             worker_batch_size: 1,
             worker_concurrency: 1,
+            mail_retention_days: 30,
             senders,
             mailboxes: None,
             tags_format: Default::default(),

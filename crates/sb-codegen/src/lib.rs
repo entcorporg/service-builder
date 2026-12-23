@@ -2099,7 +2099,7 @@ mod tests {
         assert!(body.contains("eda_runtime::validation::length(\"password\", v, 10, 128)?;"));
         // An optional field is checked when present, a list element by element, a nested schema by its own function.
         assert!(body.contains("if let Some(v) = &m.siren {"));
-        assert!(body.contains("for v in &m.contacts {"));
+        assert!(body.contains("for v in &mut m.contacts {"));
         // The path of the field travels with the message: `company.name`.
         assert!(
             body.contains("check_signup_company(item).map_err(|e| format!(\"company.{e}\"))?;")
@@ -2109,12 +2109,33 @@ mod tests {
         let handler = &http[http.find("async fn handle_signup(").unwrap()..];
         assert!(
             handler
-                .find("check_signup_body(&input).map_err(invalid)?;")
+                .find("check_signup_body(&mut input).map_err(invalid)?;")
                 .unwrap()
                 < handler.find("flows::api::signup").unwrap()
         );
         // A schema without rules costs nothing, and the other routes are left alone.
         assert!(!http.contains("check_place_order_body"));
+    }
+
+    #[test]
+    fn an_address_reaches_the_steps_without_the_spaces_around_it() {
+        let mut p = sample::orders();
+        sample::add_signup(&mut p);
+        let files = generate(&p).unwrap();
+        let http = file(&files, "services/orders/src/transport/http.rs");
+        let body = &http[http.find("fn check_signup_body(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        // What was checked is what the flow gets: the request itself is trimmed, a list element by element.
+        assert!(body.starts_with("fn check_signup_body(m: &mut pb::SignupBody)"));
+        assert!(body.contains("let v = &mut m.email;"), "{body}");
+        assert!(body.contains("for v in &mut m.contacts {"), "{body}");
+        // Only the addresses: a password keeps the spaces it was sent with.
+        assert_eq!(
+            body.matches("validation::trim(v);").count(),
+            body.matches("validation::email(").count(),
+            "{body}"
+        );
+        assert!(body.contains("let v = &m.password;"), "{body}");
     }
 
     #[test]
@@ -3810,6 +3831,29 @@ mod tests {
                 .iter()
                 .any(|f| f.path == "services/orders/src/flows/api/mod.rs")
         );
+    }
+
+    #[test]
+    fn a_mail_service_forgets_the_mails_it_gave_up_on() {
+        let files = generate(&with_mailer()).unwrap();
+        for (path, text) in [
+            (
+                "services/mailer/migrations/20261223000001_retention.sql",
+                "ADD COLUMN ended_at",
+            ),
+            (
+                "services/mailer/src/mta/retention.rs",
+                "FOR UPDATE SKIP LOCKED",
+            ),
+            ("services/mailer/src/main.rs", "retention::run("),
+            (
+                "services/mailer/src/core/config.rs",
+                "\"MAIL_RETENTION_DAYS\"",
+            ),
+            ("README.md", "`MAIL_RETENTION_DAYS` (30"),
+        ] {
+            assert!(file(&files, path).contains(text), "{path}: {text}");
+        }
     }
 
     #[test]

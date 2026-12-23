@@ -647,8 +647,9 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   - `length` (`min`, `max`) : entre `min` et `max` **caractères** (pas octets), texte rogné avant d'être compté ; la borne
     haute est ce qui empêche un mot de passe gigantesque d'arriver jusqu'à argon2 (`E_RULE_LENGTH` si elle est
     impossible à satisfaire) ;
-  - `email` : `local@domaine.tld`, 254 caractères au plus, sans espace ni second `@` : un contrôle de forme, seul un message
-    envoyé à l'adresse dit si elle existe ;
+  - `email` : `local@domaine.tld`, 254 caractères au plus, avec les caractères d'une adresse sans guillemets et aucune partie
+    vide entre deux points : ce que le service mail sait envoyer (un test du service mail le vérifie). Les espaces autour sont
+    **retirés de la valeur transmise aux étapes**. Un contrôle de forme : seul un message envoyé à l'adresse dit si elle existe ;
   - `siren` : 9 chiffres et clé de Luhn valide.
   Un champ optionnel n'est vérifié que s'il est présent, une liste élément par élément, un schéma imbriqué par ses propres
   règles, avec le chemin dans le message (`company.name : …`). Chaque sorte de règle une fois par champ (`E_RULE_DUPLICATE`) ;
@@ -1323,6 +1324,13 @@ destinataire, donc d'un tiers : il est résolu et, si une de ses adresses n'est 
 joint (le MX suivant est essayé, puis la file reprend le mail). Le relais, réglé par l'exploitant, peut être interne : c'est lui
 qu'il faut pour livrer à un serveur de mail du réseau privé.
 
+**Ce que la base garde.** Un mail livré est supprimé tout de suite. Un mail abandonné (`failed`, `bounced`) reste avec sa cause
+(`error`) et la date de l'abandon (`ended_at`), puis `retention.rs` le supprime au bout de `MAIL_RETENTION_DAYS` jours (30), comme
+les `bounces` ; une ligne d'avant cette colonne est datée par `next_attempt_at`. La purge passe au démarrage puis toutes les
+heures, par lots, et `SKIP LOCKED` laisse chaque réplica prendre les siens. Supprimer une ligne libère sa clé de déduplication :
+la rétention doit dépasser celle des topics, d'où un minimum de 8 jours (Kafka garde 7 jours par défaut), refusé au démarrage en
+dessous. Une adresse mal formée (destinataire, `Reply-To`) est un échec définitif dès le premier essai.
+
 **La règle d'un événement** (`MailRule`) : le champ qui porte l'**adresse** (facultatif : sans adresse l'événement est ignoré
 au lieu d'être une erreur), le champ qui **identifie** l'événement, et quoi faire sans identité (`recipient`,
 `topicAndRecipient`, `reject`), éventuellement un champ « entreprise » (l'expéditeur s'affiche `entreprise via <nom>`) et un
@@ -1352,7 +1360,7 @@ message court, en 10 s au plus. La réponse est un 200 `{code}` (404 sans boîte
 `AUTH_REFUSEE`, `HOTE_INJOIGNABLE`, `TLS_INVALIDE`, `EXPEDITEUR_REFUSE`, `DESTINATAIRE_REFUSE`, `MESSAGE_REFUSE`,
 `REFUS_TEMPORAIRE`, `ERREUR_INTERNE`. Le dialogue SMTP est déroulé étape par étape (`mailbox.rs`) : le même refus 550 n'a pas le
 même sens à `MAIL`, à `RCPT` ou après le contenu. `mailFailureTopic` (sur le service) nomme le topic où est dit l'**échec
-définitif** d'un mail qui devait partir d'une boîte : tout de suite sur un refus 5xx, après la dernière tentative sinon. Son
+définitif** d'un mail qui devait partir d'une boîte : tout de suite sur un refus 5xx ou une adresse mal formée, après la dernière tentative sinon. Son
 événement a les textes `event_id`, `event_type` (le nom du topic), `mailbox` (la clé) et `code` (les mêmes, et
 `BOITE_INCONNUE`), et `mail_event` (le topic du mail) s'il le déclare ; ni adresse, ni contenu, ni réponse du serveur. Il est
 écrit dans l'outbox par la transaction qui passe le mail en `failed` (`E_MTA_FAILURE_TOPIC`, `E_MTA_FAILURE_SCHEMA`). Un

@@ -1,7 +1,11 @@
 //! Worker de la file d'attente : lit les jobs `pending` dans `mail_queue`,
 //! construit le message MIME, le signe en DKIM, résout les MX et livre via SMTP.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crate::core::config::Config;
 use anyhow::{Context, Result};
@@ -63,10 +67,14 @@ pub async fn run(state: WorkerState) -> ! {
     tracing::info!(batch_size, concurrency, "Queue worker démarré");
 
     let state = Arc::new(state);
+    let mut counted: Option<Instant> = None;
 
     loop {
-        if let Err(e) = metrics::refresh_queue_jobs(&state.db).await {
-            tracing::warn!(error = %e, "Rafraîchissement de mta_queue_jobs échoué");
+        if counted.is_none_or(|at| at.elapsed() >= metrics::QUEUE_JOBS_EVERY) {
+            if let Err(e) = metrics::refresh_queue_jobs(&state.db).await {
+                tracing::warn!(error = %e, "Rafraîchissement de mta_queue_jobs échoué");
+            }
+            counted = Some(Instant::now());
         }
         match tick(state.clone(), batch_size, concurrency).await {
             Ok(n) if n == batch_size as usize => {
@@ -177,9 +185,9 @@ async fn tick(state: Arc<WorkerState>, batch_size: u32, concurrency: usize) -> R
                         mail_event: &event_type,
                     });
                 let next = if is_permanent(&e) {
-                    fail_now(&state.db, id, &e.to_string(), failure).await
+                    fail_now(&state.db, id, &format!("{e:#}"), failure).await
                 } else {
-                    reschedule_or_fail(&state.db, id, failure).await
+                    reschedule_or_fail(&state.db, id, &format!("{e:#}"), failure).await
                 };
                 match next {
                     Ok(Retry::Scheduled) => {
@@ -246,9 +254,7 @@ async fn process_job(
             &rendered.text,
             domain,
         )
-        .map_err(|e| {
-            mailbox::SendError::new(mailbox::Code::ErreurInterne, false, format!("{e:#}"))
-        })?;
+        .map_err(unbuilt)?;
         let raw = [tags.as_bytes(), &msg.raw].concat();
         mailbox.deliver(recipient, &raw).await?;
         return Ok(msg.message_id);
@@ -339,14 +345,25 @@ enum Retry {
     GaveUp,
 }
 
-/// Un échec qu'une nouvelle tentative ne changera pas (expéditeur inconnu) : pas de backoff.
+/// Un échec qu'une nouvelle tentative ne changera pas (expéditeur inconnu, adresse mal formée) : pas de backoff.
 pub(crate) fn is_permanent(e: &anyhow::Error) -> bool {
     e.downcast_ref::<crate::core::config::UnknownSender>()
         .is_some()
+        || e.downcast_ref::<message::InvalidAddress>().is_some()
         || e.downcast_ref::<mailbox::UnknownMailbox>().is_some()
         // Refus définitif du serveur de la boîte (identifiants, adresse).
         || e.downcast_ref::<mailbox::SendError>()
             .is_some_and(|e| e.permanent)
+}
+
+/// Le message d'une boîte n'a pas pu être construit : pour de bon si une adresse de l'événement est mal formée.
+fn unbuilt(e: anyhow::Error) -> mailbox::SendError {
+    let invalid = e.downcast_ref::<message::InvalidAddress>();
+    let code = match invalid {
+        Some(address) if address.role == message::RECIPIENT => mailbox::Code::DestinataireRefuse,
+        _ => mailbox::Code::ErreurInterne,
+    };
+    mailbox::SendError::new(code, invalid.is_some(), format!("{e:#}"))
 }
 
 /// La clé de la boîte que demande la règle de l'événement.
@@ -358,11 +375,14 @@ fn mailbox_key(job: &MailJob) -> Option<String> {
 /// Passe le mail en `failed` et, s'il devait partir d'une boîte, le dit dans la même transaction.
 async fn give_up(db: &PgPool, id: Uuid, reason: &str, failure: Option<Failure<'_>>) -> Result<()> {
     let mut tx = db.begin().await?;
-    sqlx::query("UPDATE mail_queue SET status = 'failed', error = $2 WHERE id = $1")
-        .bind(id)
-        .bind(reason)
-        .execute(&mut *tx)
-        .await?;
+    // `ended_at` : la date dont part la rétention (`retention.rs`).
+    sqlx::query(
+        "UPDATE mail_queue SET status = 'failed', error = $2, ended_at = NOW() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?;
     if let Some(failure) = &failure {
         mail_failure::publish(&mut tx, failure).await?;
     }
@@ -384,9 +404,11 @@ async fn fail_now(
     Ok(Retry::GaveUp)
 }
 
+/// `cause` est gardée dans `error`, que le mail soit repris ou abandonné.
 async fn reschedule_or_fail(
     db: &PgPool,
     id: Uuid,
+    cause: &str,
     failure: Option<Failure<'_>>,
 ) -> Result<Retry> {
     // Récupère le nombre de tentatives actuelles
@@ -398,8 +420,9 @@ async fn reschedule_or_fail(
     let (attempts, max_attempts) = row;
 
     if attempts >= max_attempts {
-        give_up(db, id, "max_attempts atteints", failure).await?;
-        tracing::warn!(%id, "Job marqué failed (max_attempts atteints)");
+        let reason = format!("abandon après {attempts} tentatives : {cause}");
+        give_up(db, id, &reason, failure).await?;
+        tracing::warn!(%id, reason, "Job marqué failed");
         Ok(Retry::GaveUp)
     } else {
         // Backoff exponentiel : 2^attempts * 60s + jitter(0..60s)
@@ -407,11 +430,13 @@ async fn reschedule_or_fail(
         sqlx::query(
             "UPDATE mail_queue
              SET status = 'pending',
-                 next_attempt_at = NOW() + make_interval(secs => $2)
+                 next_attempt_at = NOW() + make_interval(secs => $2),
+                 error = $3
              WHERE id = $1",
         )
         .bind(id)
         .bind(delay_secs as f64)
+        .bind(cause)
         .execute(db)
         .await?;
         tracing::debug!(%id, delay_secs, "Job replanifié");
@@ -492,7 +517,7 @@ pub async fn record_bounce(
     raw_dsn: &str,
 ) -> Result<()> {
     // 1. Mettre à jour mail_queue
-    sqlx::query("UPDATE mail_queue SET status = 'bounced' WHERE message_id = $1")
+    sqlx::query("UPDATE mail_queue SET status = 'bounced', ended_at = NOW() WHERE message_id = $1")
         .bind(message_id)
         .execute(db)
         .await?;
@@ -544,6 +569,7 @@ pub async fn reset_stale_sending(db: &PgPool) -> Result<u64> {
 #[cfg(test)]
 mod extra_tests {
     use super::*;
+    use crate::mta_rules::EVENT_RULES;
     use serde_json::json;
 
     fn vars(value: Value) -> HashMap<String, Value> {
@@ -566,13 +592,13 @@ mod extra_tests {
         };
         // Une nouvelle tentative est prévue : rien à dire encore.
         sqlx::query("UPDATE mail_queue SET attempts = 1").execute(&db).await.unwrap();
-        assert!(matches!(reschedule_or_fail(&db, id, failure()).await, Ok(Retry::Scheduled)));
+        assert!(matches!(reschedule_or_fail(&db, id, "535", failure()).await, Ok(Retry::Scheduled)));
         let told = async || -> Vec<(String, Vec<u8>)> {
             sqlx::query_as("SELECT topic, payload FROM outbox").fetch_all(&db).await.unwrap()
         };
         assert!(told().await.is_empty());
         sqlx::query("UPDATE mail_queue SET attempts = max_attempts").execute(&db).await.unwrap();
-        assert!(matches!(reschedule_or_fail(&db, id, failure()).await, Ok(Retry::GaveUp)));
+        assert!(matches!(reschedule_or_fail(&db, id, "535", failure()).await, Ok(Retry::GaveUp)));
         let rows = told().await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, topic);
@@ -582,6 +608,64 @@ mod extra_tests {
         // Un mail qui ne part pas d'une boîte échoue sans rien dire.
         fail_now(&db, id, "x", None).await.unwrap();
         assert_eq!(told().await.len(), 1);
+    }
+
+    /// La cause se lit dans la file, pas seulement « trop de tentatives », et la date de l'abandon avec elle.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_mail_keeps_the_cause_of_its_failure_and_the_date_it_was_given_up(db: PgPool) {
+        let id = enqueue(&db, "some.event", "a@b.fr", &json!({})).await.unwrap();
+        let row = async || -> (String, Option<String>, bool) {
+            sqlx::query_as("SELECT status::text, error, ended_at IS NOT NULL FROM mail_queue")
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        };
+        assert!(matches!(reschedule_or_fail(&db, id, "DNS muet", None).await, Ok(Retry::Scheduled)));
+        assert_eq!(row().await, ("pending".into(), Some("DNS muet".into()), false));
+        sqlx::query("UPDATE mail_queue SET attempts = max_attempts").execute(&db).await.unwrap();
+        assert!(matches!(reschedule_or_fail(&db, id, "DNS muet", None).await, Ok(Retry::GaveUp)));
+        let error = "abandon après 5 tentatives : DNS muet".to_string();
+        assert_eq!(row().await, ("failed".into(), Some(error), true));
+    }
+
+    /// Un destinataire qui n'est pas une adresse : un seul essai, et sa cause.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_malformed_recipient_is_given_up_at_the_first_attempt(db: PgPool) {
+        let Some(rule) = EVENT_RULES
+            .iter()
+            .find(|r| r.sender_id.is_none() && (r.mailbox_field.is_none() || r.mailbox_optional))
+        else {
+            return;
+        };
+        sqlx::query("INSERT INTO mail_templates (event_type, subject, html_body, text_body) VALUES ($1, 's', 'h', 't')")
+            .bind(rule.topic)
+            .execute(&db)
+            .await
+            .unwrap();
+        enqueue(&db, rule.topic, "b029f61c1bdf2460", &json!({})).await.unwrap();
+        let config = Arc::new(crate::core::config::tests::config());
+        let state = Arc::new(WorkerState { db: db.clone(), config });
+        assert_eq!(tick(state.clone(), 10, 1).await.unwrap(), 1);
+        let (status, attempts, error): (String, i32, String) =
+            sqlx::query_as("SELECT status::text, attempts, error FROM mail_queue")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!((status.as_str(), attempts), ("failed", 1), "{error}");
+        assert!(error.contains("adresse destinataire invalide"), "{error}");
+        assert_eq!(tick(state, 10, 1).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn a_malformed_address_is_also_final_for_a_mail_of_a_mailbox() {
+        let build = |to: &str, reply_to: Option<&str>| {
+            message::build("a@b.fr", "A", to, None, reply_to, "s", "h", "t", "b.fr").err().unwrap()
+        };
+        let e = unbuilt(build("b029f61c1bdf2460", None));
+        assert_eq!((e.code, e.permanent), (mailbox::Code::DestinataireRefuse, true), "{e}");
+        let e = unbuilt(build("a@b.fr", Some("nobody")));
+        assert_eq!((e.code, e.permanent), (mailbox::Code::ErreurInterne, true), "{e}");
+        assert!(!unbuilt(anyhow::anyhow!("autre")).permanent);
     }
 
     #[test]
