@@ -233,6 +233,11 @@ fn the_mail_service_declares_senders_and_a_rule_picks_one() {
     h.state_mut().edit(|p| {
         p.services[si].consumers[0].mail.as_mut().unwrap().sender = Some("expediteur".into());
     });
+    // A mail that leaves from a user's mailbox shows where its failures are told.
+    h.state_mut().edit(|p| {
+        p.services[si].consumers[0].mail.as_mut().unwrap().mailbox = Some("user_id".into());
+    });
+    h.run_steps(3);
     sb_egui::pages::mailcanvas::open(h.state_mut(), si, "accounts.registered");
     h.run_steps(3);
     assert!(
@@ -240,6 +245,7 @@ fn the_mail_service_declares_senders_and_a_rule_picks_one() {
             .iter()
             .all(|d| d.severity != sb_model::Severity::Error)
     );
+    h.state_mut().undo();
     h.state_mut().undo();
     h.run_steps(3);
     assert!(

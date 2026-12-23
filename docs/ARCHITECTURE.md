@@ -1328,7 +1328,18 @@ username, password}` (`password` omis à la mise à jour = gardé, jamais rendu)
 pour la clé, le mail échoue pour de bon, ou part de l'expéditeur avec `mailboxOptional`. `security: none` et un port autre que
 25, 465, 587, 2525 demandent `MAILBOX_ALLOW_INSECURE=true` (développement). Les routes n'existent que si un événement a
 `mailbox` ; elles sont sur le port HTTP interne du service, à ne pas publier, et un flux les
-appelle par un `httpCall` dont `service` est le service mail. Limites : pas d'OAuth2 (mot de passe ou mot de
+appelle par un `httpCall` dont `service` est le service mail.
+
+`POST /mailboxes/{key}/test` (`{to}`) essaie la boîte tout de suite : connexion, chiffrement, authentification et envoi d'un
+message court, en 10 s au plus. La réponse est un 200 `{code}` (404 sans boîte, 400 si `to` n'est pas une adresse) : `OK`,
+`AUTH_REFUSEE`, `HOTE_INJOIGNABLE`, `TLS_INVALIDE`, `EXPEDITEUR_REFUSE`, `DESTINATAIRE_REFUSE`, `MESSAGE_REFUSE`,
+`REFUS_TEMPORAIRE`, `ERREUR_INTERNE`. Le dialogue SMTP est déroulé étape par étape (`mailbox.rs`) : le même refus 550 n'a pas le
+même sens à `MAIL`, à `RCPT` ou après le contenu. `mailFailureTopic` (sur le service) nomme le topic où est dit l'**échec
+définitif** d'un mail qui devait partir d'une boîte : tout de suite sur un refus 5xx, après la dernière tentative sinon. Son
+événement a les textes `event_id`, `event_type` (le nom du topic), `mailbox` (la clé) et `code` (les mêmes, et
+`BOITE_INCONNUE`), et `mail_event` (le topic du mail) s'il le déclare ; ni adresse, ni contenu, ni réponse du serveur. Il est
+écrit dans l'outbox par la transaction qui passe le mail en `failed` (`E_MTA_FAILURE_TOPIC`, `E_MTA_FAILURE_SCHEMA`). Un
+événement dont le champ `mailbox` est vide échoue sans être dit : il n'y a personne à prévenir. Limites : pas d'OAuth2 (mot de passe ou mot de
 passe d'application), et un rebond revient à la boîte de l'utilisateur, pas au service.
 
 **Les étiquettes** (`mail.tags`, `{name, value}` ou `{name, field}`) deviennent des en-têtes SMTP selon `MAIL_TAGS_FORMAT` :

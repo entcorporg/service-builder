@@ -214,6 +214,7 @@ pub fn orders() -> Project {
         graphql_mutation_roles: Default::default(),
         fragments: Vec::new(),
         jwks_publish: None,
+        mail_failure_topic: None,
         rpcs: vec![
             Rpc {
                 name: "CreateOrder".into(),
@@ -502,6 +503,7 @@ pub fn orders() -> Project {
         graphql_mutation_roles: Default::default(),
         fragments: Vec::new(),
         jwks_publish: None,
+        mail_failure_topic: None,
         rpcs: vec![],
         http_port: None,
         routes: vec![],
@@ -576,6 +578,7 @@ pub fn orders() -> Project {
         graphql_mutation_roles: Default::default(),
         fragments: Vec::new(),
         jwks_publish: None,
+        mail_failure_topic: None,
         rpcs: vec![],
         http_port: None,
         routes: vec![],
@@ -4489,6 +4492,7 @@ pub fn add_mailer(p: &mut Project) {
         graphql_mutation_roles: Default::default(),
         fragments: Vec::new(),
         jwks_publish: None,
+        mail_failure_topic: None,
     });
 }
 
@@ -4562,6 +4566,7 @@ pub fn add_realtime(p: &mut Project) {
         graphql_mutation_roles: Default::default(),
         fragments: Vec::new(),
         jwks_publish: None,
+        mail_failure_topic: None,
     });
 }
 

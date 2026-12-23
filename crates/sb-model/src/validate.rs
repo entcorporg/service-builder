@@ -1489,6 +1489,9 @@ impl<'a> Checker<'a> {
     /// A mail service is fixed code with two inputs, the events it mails and the mails: it has nothing of its own
     /// to draw, and each event has exactly one mail.
     fn mta_service(&mut self, s: &Service, base: &str) {
+        if let Some(topic) = &s.mail_failure_topic {
+            self.mail_failure_topic(s, topic, format!("{base}/mailFailureTopic"));
+        }
         if s.kind != ServiceKind::Mta {
             if !s.templates.is_empty() {
                 self.error(
@@ -1657,6 +1660,47 @@ impl<'a> Checker<'a> {
                     format!("the event `{}` has no mail: add its template", c.topic),
                 );
             }
+        }
+    }
+
+    /// The topic told of the mails a user's mailbox refused: one this service produces, whose event has the texts it writes.
+    fn mail_failure_topic(&mut self, s: &Service, topic: &str, at: String) {
+        let from_a_mailbox = |c: &Consumer| c.mail.as_ref().is_some_and(|r| r.mailbox.is_some());
+        if s.kind != ServiceKind::Mta || !s.consumers.iter().any(from_a_mailbox) {
+            self.error(
+                "E_MTA_FAILURE_TOPIC",
+                at,
+                format!(
+                    "`{}` sends no mail from a user's mailbox: `mailFailureTopic` belongs to a service of kind `mta` with a `mail.mailbox`",
+                    s.name
+                ),
+            );
+            return;
+        }
+        let p = self.project;
+        let Some(t) = p.topic(topic) else {
+            self.error("E_UNKNOWN_TOPIC", at, format!("unknown topic `{topic}`"));
+            return;
+        };
+        if !p.is_mail_failure(&t.message) {
+            self.error(
+                "E_MTA_FAILURE_SCHEMA",
+                at.clone(),
+                format!(
+                    "the event of `{topic}` (`{}`) cannot tell a mail failure: it needs the required texts `event_id`, `event_type`, `mailbox` and `code` (and may have the text `mail_event`)",
+                    t.message
+                ),
+            );
+        }
+        if !t.producers.contains(&s.name) {
+            self.error(
+                "E_NOT_PRODUCER",
+                at,
+                format!(
+                    "`{}` is not a producer of `{topic}`: declare it on the topic (draw the arrow from the service to the topic)",
+                    s.name
+                ),
+            );
         }
     }
 
@@ -7387,6 +7431,10 @@ impl<'a> Checker<'a> {
             if let Some(j) = &s.jwks_publish {
                 published.insert((s.name.as_str(), j.topic.as_str()));
             }
+            // The mails a user's mailbox refused.
+            if let Some(topic) = &s.mail_failure_topic {
+                published.insert((s.name.as_str(), topic.as_str()));
+            }
         }
         let consumed: BTreeSet<&str> = p
             .services
@@ -12485,6 +12533,84 @@ mod tests {
         ];
         for (code, break_it) in cases {
             let mut p = with_mailer();
+            break_it(&mut p);
+            assert!(
+                errors(&p).contains(&code.to_string()),
+                "{code}: {:?}",
+                errors(&p)
+            );
+        }
+    }
+
+    /// A mail service that sends from mailboxes and tells `mail.failed` when one refuses.
+    fn with_mail_failures() -> Project {
+        let mut p = with_mailer();
+        p.messages.push(Message {
+            name: "MailFailed".into(),
+            kind: MessageKind::Event,
+            fields: crate::MAIL_FAILURE_FIELDS
+                .iter()
+                .map(|n| Field::new(*n, FieldType::String))
+                .collect(),
+        });
+        let mut topic = p.topics[0].clone();
+        topic.name = "mail.failed".into();
+        topic.message = "MailFailed".into();
+        topic.key_field = Some("mailbox".into());
+        topic.producers = vec!["Mailer".into()];
+        p.topics.push(topic);
+        rule_of(&mut p).mailbox = Some("user_id".into());
+        mailer(&mut p).mail_failure_topic = Some("mail.failed".into());
+        p
+    }
+
+    #[test]
+    fn the_topic_told_of_the_mail_failures_is_checked() {
+        let p = with_mail_failures();
+        assert_eq!(errors(&p), Vec::<String>::new());
+        let index = p.topics.len() - 1;
+        assert!(
+            !validate(&p)
+                .iter()
+                .any(|d| d.code == "W_PRODUCER_NEVER_PUBLISHES"
+                    && d.path.starts_with(&format!("/topics/{index}/"))),
+            "the service publishes there"
+        );
+        type Case<'a> = (&'a str, &'a dyn Fn(&mut Project));
+        let failed = |p: &mut Project| -> usize {
+            p.messages
+                .iter()
+                .position(|m| m.name == "MailFailed")
+                .unwrap()
+        };
+        let cases: [Case; 7] = [
+            ("E_MTA_FAILURE_TOPIC", &|p| rule_of(p).mailbox = None),
+            ("E_MTA_FAILURE_TOPIC", &|p| {
+                p.services[0].mail_failure_topic = Some("mail.failed".into())
+            }),
+            ("E_UNKNOWN_TOPIC", &|p| {
+                mailer(p).mail_failure_topic = Some("ghost".into())
+            }),
+            ("E_NOT_PRODUCER", &|p| {
+                p.topics.last_mut().unwrap().producers.clear()
+            }),
+            ("E_MTA_FAILURE_SCHEMA", &|p| {
+                let i = failed(p);
+                p.messages[i].fields.pop();
+            }),
+            ("E_MTA_FAILURE_SCHEMA", &|p| {
+                let i = failed(p);
+                p.messages[i].fields[3].optional = true;
+            }),
+            ("E_MTA_FAILURE_SCHEMA", &|p| {
+                let i = failed(p);
+                p.messages[i]
+                    .fields
+                    .push(Field::new("mail_event", FieldType::Bool));
+            }),
+        ];
+        for (code, break_it) in cases {
+            let mut p = with_mail_failures();
             break_it(&mut p);
             assert!(
                 errors(&p).contains(&code.to_string()),

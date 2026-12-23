@@ -3576,6 +3576,60 @@ mod tests {
     }
 
     #[test]
+    fn a_mail_service_tells_the_refusals_of_a_mailbox_on_the_topic_of_the_project() {
+        let path = "services/mailer/src/mail_failure.rs";
+        // Without a topic there is nothing to publish, and no outbox.
+        let plain = file(&generate(&with_mailer()).unwrap(), path);
+        assert!(plain.contains("pub const TOPIC: Option<&str> = None;"));
+        assert!(!plain.contains("outbox::") && !plain.contains("::TOPIC::"));
+
+        let mut p = with_mailer();
+        let mut fields: Vec<_> = sb_model::MAIL_FAILURE_FIELDS
+            .iter()
+            .map(|n| sb_model::Field::new(*n, sb_model::FieldType::String))
+            .collect();
+        p.messages.push(sb_model::Message {
+            name: "MailFailed".into(),
+            kind: sb_model::MessageKind::Event,
+            fields: fields.clone(),
+        });
+        let mut topic = p.topics[0].clone();
+        topic.name = "mail.failed".into();
+        topic.message = "MailFailed".into();
+        topic.key_field = Some("mailbox".into());
+        topic.producers = vec!["Mailer".into()];
+        p.topics.push(topic);
+        let mailer = p.services.iter_mut().find(|s| s.name == "Mailer").unwrap();
+        mailer.consumers[0].mail.as_mut().unwrap().mailbox = Some("user_id".into());
+        mailer.mail_failure_topic = Some("mail.failed".into());
+        let files = generate(&p).unwrap();
+        let told = file(&files, path);
+        for expected in [
+            "Some(contracts::topics::MAIL_FAILED)",
+            "contracts::topics::MAIL_FAILED_DLQ",
+            "contracts::pb::MailFailed {",
+            "event_type: contracts::topics::MAIL_FAILED.to_string()",
+            "Some(event.mailbox.as_str())",
+        ] {
+            assert!(told.contains(expected), "{expected}: {told}");
+        }
+        assert!(!told.contains("failure.mail_event"));
+        assert!(!told.contains("..Default::default()"));
+        assert!(file(&files, "README.md").contains("told on `mail.failed`"));
+
+        // The message may ask for the mail that failed, and carry fields of its own.
+        fields.push(sb_model::Field::new(
+            sb_model::MAIL_FAILURE_EVENT,
+            sb_model::FieldType::String,
+        ));
+        fields.push(sb_model::Field::new("note", sb_model::FieldType::String));
+        p.messages.last_mut().unwrap().fields = fields;
+        let told = file(&generate(&p).unwrap(), path);
+        assert!(told.contains("mail_event: failure.mail_event.to_string()"));
+        assert!(told.contains("..Default::default()"));
+    }
+
+    #[test]
     fn a_mail_service_without_senders_keeps_the_service_address() {
         let files = generate(&with_mailer()).unwrap();
         let rules = file(&files, "services/mailer/src/mta_rules.rs");

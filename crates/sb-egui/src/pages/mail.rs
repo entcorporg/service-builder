@@ -402,6 +402,60 @@ pub fn senders_section(app: &mut App, ui: &mut Ui, p: &Project, si: usize) {
     );
 }
 
+/// Where a mail service tells that a user's mailbox refused a mail: shown when a mail leaves from a mailbox.
+pub fn failure_section(app: &mut App, ui: &mut Ui, p: &Project, si: usize) {
+    let svc = &p.services[si];
+    let from_mailbox = |c: &Consumer| c.mail.as_ref().is_some_and(|r| r.mailbox.is_some());
+    if svc.mail_failure_topic.is_none() && !svc.consumers.iter().any(from_mailbox) {
+        return;
+    }
+    separator(ui);
+    let none = "(aucun)".to_string();
+    let mut options = vec![none.clone()];
+    options.extend(
+        p.topics
+            .iter()
+            .filter(|t| p.is_mail_failure(&t.message))
+            .map(|t| t.name.clone()),
+    );
+    let selected = svc
+        .mail_failure_topic
+        .clone()
+        .unwrap_or_else(|| none.clone());
+    let picked = section(
+        ui,
+        "Boîtes des utilisateurs",
+        "publish",
+        |_| {},
+        |ui| {
+            field(
+                ui,
+                "Échecs",
+                "Le topic prévenu quand un mail parti de la boîte d’un utilisateur échoue pour de bon. Son événement a les textes event_id, event_type, mailbox (la clé) et code, et au besoin mail_event (le topic du mail).",
+                |ui| choice(ui, ("mail-failures", si), &options, &selected),
+            )
+        },
+    );
+    if let Some(v) = picked {
+        let topic = Some(v).filter(|v| *v != none);
+        app.edit(|p| set_failure_topic(p, si, topic));
+    }
+}
+
+/// Picks the topic of the failures, the service becoming one of its producers.
+pub fn set_failure_topic(p: &mut Project, si: usize, topic: Option<String>) {
+    let name = p.services[si].name.clone();
+    if let Some(t) = p
+        .topics
+        .iter_mut()
+        .find(|t| Some(&t.name) == topic.as_ref())
+        && !t.producers.contains(&name)
+    {
+        t.producers.push(name);
+    }
+    p.services[si].mail_failure_topic = topic;
+}
+
 /// The sending settings of the mail of consumer `ci` (address, identity, sender, subject), applied when left.
 pub fn rule_settings(app: &mut App, ui: &mut Ui, p: &Project, si: usize, ci: usize) {
     let Some(c) = p.services[si].consumers.get(ci) else {
@@ -673,6 +727,20 @@ mod tests {
         let p = sb_model::sample::showcase();
         let si = p.services.iter().position(|s| s.name == "Mailer").unwrap();
         (p, si)
+    }
+
+    #[test]
+    fn the_service_becomes_a_producer_of_the_topic_of_its_failures() {
+        let (mut p, si) = mailer();
+        let topic = p.topics[0].name.clone();
+        for _ in 0..2 {
+            set_failure_topic(&mut p, si, Some(topic.clone()));
+        }
+        assert_eq!(p.services[si].mail_failure_topic.as_ref(), Some(&topic));
+        let named = p.topics[0].producers.iter().filter(|s| *s == "Mailer");
+        assert_eq!(named.count(), 1);
+        set_failure_topic(&mut p, si, None);
+        assert_eq!(p.services[si].mail_failure_topic, None);
     }
 
     #[test]

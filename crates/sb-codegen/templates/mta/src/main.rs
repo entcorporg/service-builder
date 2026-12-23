@@ -48,6 +48,11 @@ async fn main() -> Result<()> {
         tracing::info!(count = seeded, "mails du projet ajoutés");
     }
 
+    // Le topic des échecs d'envoi depuis la boîte d'un utilisateur, si le projet en nomme un.
+    mta_service::mail_failure::start(&config.brokers, &db)
+        .await
+        .context("topic des échecs d'envoi")?;
+
     // Remet les jobs bloqués en `sending` à `pending` (reprise après crash).
     let stale = queue_worker::reset_stale_sending(&db).await?;
     if stale > 0 {

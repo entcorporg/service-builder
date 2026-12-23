@@ -1,6 +1,7 @@
 pub mod bounce;
 pub mod core;
 pub mod handlers;
+pub mod mail_failure;
 pub mod mailbox;
 pub mod message;
 pub mod metrics;

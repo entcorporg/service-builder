@@ -249,6 +249,10 @@ pub fn topic(p: &mut Project, from: &str, to: &str) {
         {
             publish.topic = to.into();
         }
+        // The topic a mail service tells its failures on.
+        if s.mail_failure_topic.as_deref() == Some(from) {
+            s.mail_failure_topic = Some(to.into());
+        }
     }
     for steps in handlers(p, true, |_| true) {
         rewrite(steps, |o| {
@@ -1035,6 +1039,23 @@ mod tests {
             Some(&"Postman")
         );
         assert_eq!(errors(&p), 0);
+    }
+
+    #[test]
+    fn renaming_a_topic_follows_the_mail_failures_told_on_it() {
+        let mut p = sample::showcase();
+        let from = p.topics[0].name.clone();
+        let mailer = p
+            .services
+            .iter()
+            .position(|s| s.kind == sb_model::ServiceKind::Mta)
+            .unwrap();
+        p.services[mailer].mail_failure_topic = Some(from.clone());
+        topic(&mut p, &from, "mail.failed");
+        assert_eq!(
+            p.services[mailer].mail_failure_topic.as_deref(),
+            Some("mail.failed")
+        );
     }
 
     #[test]

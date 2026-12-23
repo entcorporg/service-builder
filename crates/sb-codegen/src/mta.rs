@@ -75,6 +75,10 @@ const FIXED: &[(&str, &str)] = &[
         "src/mailbox.rs",
         include_str!("../templates/mta/src/mailbox.rs"),
     ),
+    (
+        "src/mail_failure.rs",
+        include_str!("../templates/mta/src/mail_failure.rs"),
+    ),
     ("src/tags.rs", include_str!("../templates/mta/src/tags.rs")),
     (
         "src/message/mod.rs",
@@ -156,6 +160,7 @@ pub fn generate(project: &Project, service: &Service) -> Result<Vec<GeneratedFil
                 .replace("::SPAWN::", &spawn_consumers(project, service))
                 .replace("::TESTS::", &field_tests(project, service)),
             "src/seed.rs" => content.replace("::SEED::", &seed(service)),
+            "src/mail_failure.rs" => content.replace("::TOPIC::", &mail_failure(project, service)),
             _ => (*content).to_string(),
         };
         files.push(GeneratedFile::new(format!("{dir}/{path}"), content));
@@ -369,6 +374,73 @@ fn seed(service: &Service) -> String {
     }
     out.push_str("];");
     out
+}
+
+/// The part of `mail_failure.rs` that depends on the project: the topic the failures are told on, if there is one.
+fn mail_failure(project: &Project, service: &Service) -> String {
+    let topic = service.mail_failure_topic.as_deref();
+    let found = topic.and_then(|t| {
+        let t = project.topic(t)?;
+        Some((t, project.message(&t.message)?))
+    });
+    let Some((topic, message)) = found else {
+        return "/// Le projet ne nomme aucun topic (`mailFailureTopic`) : l'échec reste dans `mail_queue`.\n\
+             pub const TOPIC: Option<&str> = None;\n\n\
+             pub async fn start(_brokers: &str, _db: &PgPool) -> Result<()> {\n    Ok(())\n}\n\n\
+             pub async fn publish(_tx: &mut Transaction<'_, Postgres>, _failure: &Failure<'_>) -> Result<()> {\n    Ok(())\n}"
+            .to_string();
+    };
+    let konst = topic_const(&topic.name);
+    let mut fields = vec![
+        "event_id: eda_runtime::new_id()".to_string(),
+        format!("event_type: topics::{konst}.to_string()"),
+        "mailbox: failure.mailbox.to_string()".to_string(),
+        "code: failure.code.to_string()".to_string(),
+    ];
+    if message.field(sb_model::MAIL_FAILURE_EVENT).is_some() {
+        fields.push("mail_event: failure.mail_event.to_string()".to_string());
+    }
+    if message.fields.len() > fields.len() {
+        fields.push("..Default::default()".to_string());
+    }
+    // Only the texts written above can be a key: any other field of the message is empty.
+    let written =
+        |k: &str| sb_model::MAIL_FAILURE_FIELDS.contains(&k) || k == sb_model::MAIL_FAILURE_EVENT;
+    let key = match topic.key_field.as_deref() {
+        Some(k) if written(k) => format!("Some(event.{k}.as_str())"),
+        Some(_) => "Some(failure.mailbox)".to_string(),
+        None => "None".to_string(),
+    };
+    let specs: String = ["", "_DLQ"]
+        .iter()
+        .map(|suffix| {
+            format!(
+                "            eda_runtime::TopicSpec {{ name: topics::{konst}{suffix}.to_string(), partitions: {}, replication: {} }},\n",
+                topic.partitions, topic.replication_factor
+            )
+        })
+        .collect();
+    format!(
+        "/// Le topic où les échecs sont dits.\n\
+         pub const TOPIC: Option<&str> = Some(topics::{konst});\n\n\
+         /// Crée le topic et la table `outbox`, puis lance le relais qui la publie.\n\
+         pub async fn start(brokers: &str, db: &PgPool) -> Result<()> {{\n    \
+             eda_runtime::ensure_topics(\n        brokers,\n        &[\n{specs}        ],\n    )\n    .await?;\n    \
+             eda_runtime::outbox::migrate(db).await?;\n    \
+             let attempts = eda_runtime::env_or(\"OUTBOX_MAX_ATTEMPTS\", \"{attempts}\").parse()?;\n    \
+             let settings = eda_runtime::outbox::Settings::new(attempts);\n    \
+             let relay = eda_runtime::outbox::Relay::new(db.clone(), brokers, settings)?;\n    \
+             tokio::spawn(relay.run());\n    Ok(())\n}}\n\n\
+         /// `{name}` ({message}), écrit dans l'outbox par la transaction qui passe le mail en `failed`.\n\
+         pub async fn publish(tx: &mut Transaction<'_, Postgres>, failure: &Failure<'_>) -> Result<()> {{\n    \
+             let event = contracts::pb::{message} {{\n        {fields}\n    }};\n    \
+             eda_runtime::outbox::enqueue(tx, topics::{konst}, {key}, &event).await\n}}",
+        attempts = project.outbox.max_attempts,
+        name = topic.name,
+        message = topic.message,
+        fields = fields.join(",\n        "),
+    )
+    .replace("topics::", "contracts::topics::")
 }
 
 /// One test per event: the fields its rule reads exist under those names in the JSON of the message, which is where the

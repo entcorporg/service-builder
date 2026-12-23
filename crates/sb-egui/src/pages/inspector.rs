@@ -309,6 +309,7 @@ fn service(app: &mut App, ui: &mut Ui, name: &str) {
             super::mail::mails_section(app, ui, &project, si);
             separator(ui);
             super::mail::senders_section(app, ui, &project, si);
+            super::mail::failure_section(app, ui, &project, si);
         }
         ServiceKind::Realtime => super::mail::realtime_section(app, ui, &project, si),
         ServiceKind::Standard => {}

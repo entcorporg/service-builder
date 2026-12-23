@@ -630,7 +630,19 @@ pub struct Service {
     /// memory (see [`JwksPublish`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks_publish: Option<JwksPublish>,
+    /// In a `mta` with a rule that has a `mailbox`: the topic told when a mail that had to leave from a user's mailbox fails
+    /// for good (see [`MAIL_FAILURE_FIELDS`]). The service must be one of its producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_failure_topic: Option<String>,
 }
+
+/// The texts of the event of a `mailFailureTopic`: a new `event_id`, `event_type` (the name of the topic), the key of the
+/// `mailbox` and a stable `code` (`AUTH_REFUSEE`, `HOTE_INJOIGNABLE`...). An optional text [`MAIL_FAILURE_EVENT`] also gets
+/// the topic of the mail that failed. The address, the content and the password never travel.
+pub const MAIL_FAILURE_FIELDS: [&str; 4] = ["event_id", "event_type", "mailbox", "code"];
+
+/// The field of a mail failure with the topic of the event whose mail failed, filled when the message has it.
+pub const MAIL_FAILURE_EVENT: &str = "mail_event";
 
 /// The public keys of a service that signs tokens, published as a JWKS on a topic: when the service starts, then every
 /// `JWKS_PUBLISH_EVERY_SECS` (300 by default), so that a topic that forgets its old records still holds them. The record is
@@ -4506,6 +4518,20 @@ impl Project {
             }
         }
         self.schema_version = SCHEMA_VERSION;
+    }
+
+    /// Whether the schema `message` can tell that a user's mailbox refused a mail: it has the texts of
+    /// [`MAIL_FAILURE_FIELDS`] ([`MAIL_FAILURE_EVENT`] is a text too, if it is there).
+    pub fn is_mail_failure(&self, message: &str) -> bool {
+        let text = |f: &Field| {
+            matches!(f.ty, FieldType::String | FieldType::Uuid) && !f.repeated && !f.optional
+        };
+        self.message(message).is_some_and(|m| {
+            MAIL_FAILURE_FIELDS
+                .iter()
+                .all(|n| m.field(n).is_some_and(text))
+                && m.field(MAIL_FAILURE_EVENT).is_none_or(text)
+        })
     }
 
     /// Whether the schema `message` has the shape of a JWKS: `keys`, a list of a schema with the texts of a JWK

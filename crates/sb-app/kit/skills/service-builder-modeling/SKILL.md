@@ -22,7 +22,7 @@ The reference is the program itself: `sb schema` is derived from the model of th
 |---|---|
 | `messages` | Schemas, by `kind`: `event` (payload of a topic), `proto` (gRPC request/response and shared value objects), `api` (body, parameters and response of an HTTP route) |
 | `topics` | A Kafka topic carries exactly one `event` message, has a `keyField` and lists its `producers` |
-| `services` | `kind` `standard` (drawn by you), `mta` (ready-made mail service: its consumers carry a `mail` rule, its mails are `templates`; `mail.mailbox` = text field with the key of a user mailbox, defined at run time by `PUT /mailboxes/{key}`, with `mailboxOptional`; `mail.tags` = `[{name, value|field}]`) or `realtime` (ready-made SSE service) |
+| `services` | `kind` `standard` (drawn by you), `mta` (ready-made mail service: its consumers carry a `mail` rule, its mails are `templates`; `mail.mailbox` = text field with the key of a user mailbox, defined at run time by `PUT /mailboxes/{key}`, with `mailboxOptional`, tried at once by `POST /mailboxes/{key}/test` `{to}` -> `{code}`; `mailFailureTopic` = topic told of its final failures, event texts `event_id`, `event_type`, `mailbox`, `code`; `mail.tags` = `[{name, value|field}]`) or `realtime` (ready-made SSE service) |
 
 A `standard` service holds:
 

@@ -12,6 +12,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
+    mail_failure::{self, Failure},
     mailbox, message,
     metrics::{self, DELIVERIES, DELIVERY_DURATION},
     mta::{dkim, dns, smtp},
@@ -144,16 +145,17 @@ async fn tick(state: Arc<WorkerState>, batch_size: u32, concurrency: usize) -> R
                 let _permit = sem.acquire_owned().await;
                 let id = job.id;
                 let event_type = job.event_type.clone();
+                let mailbox = mailbox_key(&job).unwrap_or_default();
                 let timer = DELIVERY_DURATION.start_timer();
                 let outcome = process_job(&state, &templates, job).await;
                 timer.observe_duration();
-                (id, event_type, outcome)
+                (id, event_type, mailbox, outcome)
             })
         })
         .collect();
 
     while let Some(result) = futures.next().await {
-        let (id, event_type, outcome) = result.map_err(|e| anyhow::anyhow!("tokio join: {e}"))?;
+        let (id, event_type, mailbox, outcome) = result.map_err(|e| anyhow::anyhow!("tokio join: {e}"))?;
         match outcome {
             Ok(message_id) => {
                 DELIVERIES
@@ -166,10 +168,18 @@ async fn tick(state: Arc<WorkerState>, batch_size: u32, concurrency: usize) -> R
             }
             Err(e) => {
                 tracing::warn!(%id, error = %e, "Échec de livraison");
+                // La boîte de l'utilisateur est en cause : l'application l'apprend si l'échec est définitif.
+                let failure = mailbox::failure_code(&e)
+                    .filter(|_| !mailbox.is_empty())
+                    .map(|code| Failure {
+                        mailbox: &mailbox,
+                        code: code.as_str(),
+                        mail_event: &event_type,
+                    });
                 let next = if is_permanent(&e) {
-                    fail_now(&state.db, id, &e.to_string()).await
+                    fail_now(&state.db, id, &e.to_string(), failure).await
                 } else {
-                    reschedule_or_fail(&state.db, id).await
+                    reschedule_or_fail(&state.db, id, failure).await
                 };
                 match next {
                     Ok(Retry::Scheduled) => {
@@ -235,7 +245,10 @@ async fn process_job(
             &rendered.html,
             &rendered.text,
             domain,
-        )?;
+        )
+        .map_err(|e| {
+            mailbox::SendError::new(mailbox::Code::ErreurInterne, false, format!("{e:#}"))
+        })?;
         let raw = [tags.as_bytes(), &msg.raw].concat();
         mailbox.deliver(recipient, &raw).await?;
         return Ok(msg.message_id);
@@ -329,21 +342,47 @@ pub(crate) fn is_permanent(e: &anyhow::Error) -> bool {
         .is_some()
         || e.downcast_ref::<mailbox::UnknownMailbox>().is_some()
         // Refus définitif du serveur de la boîte (identifiants, adresse).
-        || e.downcast_ref::<lettre::transport::smtp::Error>()
-            .is_some_and(|e| e.is_permanent())
+        || e.downcast_ref::<mailbox::SendError>()
+            .is_some_and(|e| e.permanent)
 }
 
-async fn fail_now(db: &PgPool, id: Uuid, reason: &str) -> Result<Retry> {
+/// La clé de la boîte que demande la règle de l'événement.
+fn mailbox_key(job: &MailJob) -> Option<String> {
+    let field = EmailEvent::from_subject(&job.event_type)?.rule().mailbox_field?;
+    job.payload.get(field)?.as_str().map(str::to_owned)
+}
+
+/// Passe le mail en `failed` et, s'il devait partir d'une boîte, le dit dans la même transaction.
+async fn give_up(db: &PgPool, id: Uuid, reason: &str, failure: Option<Failure<'_>>) -> Result<()> {
+    let mut tx = db.begin().await?;
     sqlx::query("UPDATE mail_queue SET status = 'failed', error = $2 WHERE id = $1")
         .bind(id)
         .bind(reason)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+    if let Some(failure) = &failure {
+        mail_failure::publish(&mut tx, failure).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn fail_now(
+    db: &PgPool,
+    id: Uuid,
+    reason: &str,
+    failure: Option<Failure<'_>>,
+) -> Result<Retry> {
+    give_up(db, id, reason, failure).await?;
     tracing::warn!(%id, reason, "Job marqué failed (échec définitif)");
     Ok(Retry::GaveUp)
 }
 
-async fn reschedule_or_fail(db: &PgPool, id: Uuid) -> Result<Retry> {
+async fn reschedule_or_fail(
+    db: &PgPool,
+    id: Uuid,
+    failure: Option<Failure<'_>>,
+) -> Result<Retry> {
     // Récupère le nombre de tentatives actuelles
     let row: (i32, i32) =
         sqlx::query_as("SELECT attempts, max_attempts FROM mail_queue WHERE id = $1")
@@ -353,12 +392,7 @@ async fn reschedule_or_fail(db: &PgPool, id: Uuid) -> Result<Retry> {
     let (attempts, max_attempts) = row;
 
     if attempts >= max_attempts {
-        sqlx::query(
-            "UPDATE mail_queue SET status = 'failed', error = 'max_attempts atteints' WHERE id = $1",
-        )
-        .bind(id)
-        .execute(db)
-        .await?;
+        give_up(db, id, "max_attempts atteints", failure).await?;
         tracing::warn!(%id, "Job marqué failed (max_attempts atteints)");
         Ok(Retry::GaveUp)
     } else {
@@ -508,6 +542,51 @@ mod extra_tests {
 
     fn vars(value: Value) -> HashMap<String, Value> {
         payload_to_map(&value).unwrap()
+    }
+
+    /// L'échec d'un mail parti d'une boîte est dit une fois, avec la clé et le code, sans adresse ni contenu.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_mail_that_fails_for_good_is_told_when_the_project_names_a_topic(db: PgPool) {
+        let Some(topic) = mail_failure::TOPIC else { return };
+        eda_runtime::outbox::migrate(&db).await.unwrap();
+        let payload = json!({ "secret": "contenu" });
+        let id = enqueue(&db, "some.event", "a@b.fr", &payload).await.unwrap();
+        let failure = || {
+            Some(Failure {
+                mailbox: "org-1",
+                code: mailbox::Code::AuthRefusee.as_str(),
+                mail_event: "some.event",
+            })
+        };
+        // Une nouvelle tentative est prévue : rien à dire encore.
+        sqlx::query("UPDATE mail_queue SET attempts = 1").execute(&db).await.unwrap();
+        assert!(matches!(reschedule_or_fail(&db, id, failure()).await, Ok(Retry::Scheduled)));
+        let told = async || -> Vec<(String, Vec<u8>)> {
+            sqlx::query_as("SELECT topic, payload FROM outbox").fetch_all(&db).await.unwrap()
+        };
+        assert!(told().await.is_empty());
+        sqlx::query("UPDATE mail_queue SET attempts = max_attempts").execute(&db).await.unwrap();
+        assert!(matches!(reschedule_or_fail(&db, id, failure()).await, Ok(Retry::GaveUp)));
+        let rows = told().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, topic);
+        let text = String::from_utf8_lossy(&rows[0].1);
+        assert!(text.contains("org-1") && text.contains("AUTH_REFUSEE"), "{text}");
+        assert!(!text.contains("a@b.fr") && !text.contains("contenu"), "{text}");
+        // Un mail qui ne part pas d'une boîte échoue sans rien dire.
+        fail_now(&db, id, "x", None).await.unwrap();
+        assert_eq!(told().await.len(), 1);
+    }
+
+    #[test]
+    fn a_failure_is_told_only_when_the_mailbox_is_the_cause() {
+        let refused = mailbox::SendError::new(mailbox::Code::AuthRefusee, true, "535");
+        let refused = anyhow::Error::from(refused);
+        assert!(is_permanent(&refused));
+        assert_eq!(mailbox::failure_code(&refused), Some(mailbox::Code::AuthRefusee));
+        let unknown = anyhow::Error::from(mailbox::UnknownMailbox("org-1".into()));
+        assert_eq!(mailbox::failure_code(&unknown), Some(mailbox::Code::BoiteInconnue));
+        assert_eq!(mailbox::failure_code(&anyhow::anyhow!("MX")), None);
     }
 
     #[test]
