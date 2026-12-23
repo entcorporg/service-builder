@@ -1575,7 +1575,14 @@ lectures, qui peuvent aussi utiliser tout le reste. Un second pool figerait le p
 que les écritures n'utilisent pas. Lit seulement un flow dont **aucun** bloc, sur aucun chemin, n'écrit en SQL, ne verrouille
 (`lock`), ne publie, ni ne contient du Rust brut (`only_reads`, `service.rs` : un bloc qui n'y est pas nommé écrit) ; les écritures
 du cache, les événements des navigateurs et `callRpc` n'écrivent pas dans cette base. Le relais et la purge des doublons prennent
-une place eux aussi. L'attente d'une place compte dans `<handler>__tx_begin` et abandonne comme celle du pool (5 s).
+une place eux aussi.
+
+Un flow qui n'écrit que sur **certains** chemins (un `GET` qui recopie une donnée absente) commence comme une lecture, et ne prend sa
+place qu'au premier bloc qui écrit (`late_place`, `take_place`). Il ne la demande jamais en tenant sa connexion : les écritures qui
+ont une place et attendent une connexion, et lui qui aurait l'inverse, se bloqueraient. Il clôt donc sa transaction, qui n'a fait que
+lire sans verrou, prend la place, puis en ouvre une autre ; en `READ COMMITTED` chaque instruction voit de toute façon ce qui est
+validé quand elle s'exécute. Ce qu'il écrit reste dans une seule transaction. Un flow dont tous les chemins qui aboutissent écrivent
+(un refus ne compte pas) prend sa place d'emblée, sans cet aller-retour ; une boucle qui écrit la prend avant son premier tour. L'attente d'une place compte dans `<handler>__tx_begin` et abandonne comme celle du pool (5 s).
 
 ```mermaid
 flowchart LR

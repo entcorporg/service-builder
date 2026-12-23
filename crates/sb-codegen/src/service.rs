@@ -2037,11 +2037,18 @@ fn flows_header(doc: &str) -> Code {
 
 /// Every run is one transaction: what a flow writes through `tx` and the events it publishes
 /// (queued in the outbox) commit together, or not at all.
-fn begin(c: &mut Code, service: &Service) {
+///
+/// `writes`: the step it is opened for writes (or may), so that a place is taken first.
+fn begin(c: &mut Code, service: &Service, writes: bool) {
     c.tx_open = true;
+    c.placed = !c.reads_only && (writes || !c.late_place);
     c.line("// One transaction per run, opened by the first step that needs it: state written through `tx` and the events");
     c.line("// published below commit together.");
     if c.reads_only {
+        tx_line(c, "begin", "let mut tx = ctx.db.begin().await?;");
+    } else if !c.placed {
+        c.line("// Only some paths write: this one starts as a read, and takes a place if it comes to a write.");
+        c.line("let mut __place: Option<eda_runtime::WritePlace> = None;");
         tx_line(c, "begin", "let mut tx = ctx.db.begin().await?;");
     } else {
         // Before the connection, never after: a run that waits for its place holds nothing.
@@ -2061,6 +2068,32 @@ fn begin(c: &mut Code, service: &Service) {
         );
         c.line("let mut __cache = eda_runtime::cache::Pending::default();");
     }
+}
+
+/// Before the first write of a handler that started as a read. Its transaction has only read, without a lock: ending it
+/// loses nothing (each statement sees what is committed when it runs, in one transaction or in two), and gives the
+/// connection back. Waiting for a place with a connection in hand would block for good the writers that have a place and
+/// wait for a connection.
+fn take_place(c: &mut Code) {
+    c.open("if __place.is_none()");
+    tx_line(c, "commit", "tx.commit().await?;");
+    tx_line(
+        c,
+        "begin",
+        "__place = Some(eda_runtime::write_place().await?);\ntx = ctx.db.begin().await?;",
+    );
+    c.close();
+    c.placed = true;
+}
+
+/// How the handler made of these steps takes its `write_place`: never, before its connection, or where it writes.
+fn plan_place(c: &mut Code, steps: &[Step]) {
+    c.reads_only = steps.iter().all(only_reads);
+    c.late_place = !c.reads_only && {
+        let (goes_on, answers) = read_paths(steps);
+        goes_on || answers
+    };
+    c.placed = false;
 }
 
 /// A statement that opens or commits the transaction, timed (the wait for a connection of the pool, the commit) where the
@@ -2144,7 +2177,7 @@ fn rpc_flows_rs(project: &Project, service: &Service) -> Result<(String, SqlLeav
         c.tx_metric = measures(project, service).then(|| snake(&r.name));
         c.tx_open = false;
         c.publishes = false;
-        c.reads_only = r.steps.iter().all(only_reads);
+        plan_place(&mut c, &r.steps);
         c.tail = always_returns(&r.steps);
         let mut scope = Scope::with_input(&r.request);
         steps(
@@ -2866,7 +2899,7 @@ fn api_flows(
         c.tx_metric = measures(project, service).then(|| r.name.clone());
         c.tx_open = false;
         c.publishes = false;
-        c.reads_only = r.steps.iter().all(only_reads);
+        plan_place(&mut c, &r.steps);
         c.tail = always_returns(&r.steps);
         let mut scope = Scope::with_input(&r.request);
         steps(
@@ -2941,10 +2974,12 @@ fn consumer_flows_rs(
         c.tx_metric = measures(project, service).then(|| cons.name.clone());
         c.tx_open = false;
         c.publishes = false;
-        c.reads_only = cons.idempotent_on.is_none() && cons.steps.iter().all(only_reads);
+        plan_place(&mut c, &cons.steps);
         c.tail = false;
         if let Some(field) = &cons.idempotent_on {
-            begin(&mut c, service);
+            // The record of the event is a write.
+            c.reads_only = false;
+            begin(&mut c, service, true);
             // Recorded in this transaction: a handling that fails leaves no trace, and the retry does the work.
             c.open(format!(
                 "if !eda_runtime::dedup::first_time(&mut tx, {:?}, &input.{field}.to_string()).await?",
@@ -2997,7 +3032,7 @@ fn job_flows_rs(project: &Project, service: &Service) -> Result<(String, SqlLeav
         c.tx_metric = measures(project, service).then(|| job.name.clone());
         c.tx_open = false;
         c.publishes = false;
-        c.reads_only = job.steps.iter().all(only_reads);
+        plan_place(&mut c, &job.steps);
         c.tail = false;
         // No request, no event: there is no `input`.
         let mut scope = Scope::default();
@@ -3087,7 +3122,9 @@ fn steps(
     for (i, step) in list.iter().enumerate() {
         c.tail = outer_tail && i + 1 == list.len();
         if !c.tx_open && opens_here(step) {
-            begin(c, service);
+            begin(c, service, writes_itself(step));
+        } else if c.tx_open && c.late_place && !c.placed && writes_itself(step) {
+            take_place(c);
         }
         c.line(format!("// {}", describe(step)));
         // A measured step: its run is timed from here. A step that always ends the flow is counted at once (an
@@ -3412,6 +3449,7 @@ fn steps(
                 // An arm may open the transaction for itself (it then always answers): the other arm, and what follows the
                 // branch, start from what was open before it.
                 let open = c.tx_open;
+                let placed = c.placed;
                 // An `if` with an `else` whose arms both answer is the value of the function when it comes last.
                 let here = c.tail;
                 c.tail = here
@@ -3428,6 +3466,7 @@ fn steps(
                     reply,
                 )?;
                 c.tx_open = open;
+                c.placed = placed;
                 if !otherwise.is_empty() {
                     c.close_open("else");
                     steps(
@@ -3440,6 +3479,7 @@ fn steps(
                         reply,
                     )?;
                     c.tx_open = open;
+                    c.placed = placed;
                 }
                 c.tail = here;
                 c.close();
@@ -5730,6 +5770,41 @@ fn only_reads(step: &Step) -> bool {
         | Step::CacheDelete { .. } => !has_raw(step),
         _ => !needs_tx(step),
     }
+}
+
+/// Whether a place to write must be held before this step. A branch leaves it to its arms, unless its condition is Rust of
+/// the project's own; a loop that writes takes it before its first turn.
+fn writes_itself(step: &Step) -> bool {
+    match step {
+        Step::Branch { condition, .. } => has_raw(condition),
+        _ => !only_reads(step),
+    }
+}
+
+/// The paths through these steps that write nothing: whether one reaches their end, and whether one answers on the way. A
+/// refusal does not count: most handlers that write refuse some requests first.
+fn read_paths(steps: &[Step]) -> (bool, bool) {
+    let mut answers = false;
+    for step in steps {
+        if writes_itself(step) {
+            return (false, answers);
+        }
+        match step {
+            Step::Respond { .. } => return (false, true),
+            Step::Fail { .. } => return (false, answers),
+            Step::Branch {
+                then, otherwise, ..
+            } => {
+                let (then, otherwise) = (read_paths(then), read_paths(otherwise));
+                answers |= then.1 || otherwise.1;
+                if !(then.0 || otherwise.0) {
+                    return (false, answers);
+                }
+            }
+            _ => {}
+        }
+    }
+    (true, answers)
 }
 
 /// The Rust variable that holds a PDF document: a name no variable of a flow can have, so that a document and a

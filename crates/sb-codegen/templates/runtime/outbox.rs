@@ -135,10 +135,14 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The places of the transactions that write: the pool, less what is reserved to the reads.
 static WRITERS: OnceLock<Semaphore> = OnceLock::new();
 
-/// The place of a transaction that writes, to take **before** its connection and keep until its commit. One that only reads
+/// What [`write_place`] gives; dropped, it lets another transaction write.
+pub type WritePlace = Option<SemaphorePermit<'static>>;
+
+/// The place of a transaction that writes, to take **before** its connection and keep until its commit: waited for with a
+/// connection in hand, it would block the writers that have theirs and wait for a connection. One that only reads
 /// takes none: it may use the whole pool, and always finds the reserved connections free of writers. Like the pool, it
 /// gives up with `PoolTimedOut`. `None` when nothing is reserved.
-pub async fn write_place() -> Result<Option<SemaphorePermit<'static>>, sqlx::Error> {
+pub async fn write_place() -> Result<WritePlace, sqlx::Error> {
     match WRITERS.get() {
         Some(places) => place_in(places).await.map(Some),
         None => Ok(None),

@@ -49,7 +49,7 @@ pub mod validation;
 pub mod webauthn;
 pub mod webhook;
 
-pub use outbox::{connect as connect_database, write_place};
+pub use outbox::{WritePlace, connect as connect_database, write_place};
 
 pub mod http {
     //! What a flow returns to pick the status of an HTTP answer:

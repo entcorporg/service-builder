@@ -562,7 +562,8 @@ fn readme(project: &Project) -> String {
          - Environment: `KAFKA_BROKERS`, `<SERVICE>_PORT` (gRPC), `<SERVICE>_HTTP_PORT`, `CORS_ORIGINS`, `<SERVICE>_URL` (address used to call \
          another service), `<SERVICE>_DATABASE_URL`, `DATABASE_MAX_CONNECTIONS` (the connections of the pool of an instance, 10 by default; \
          PostgreSQL accepts 100 in all unless told otherwise), `DATABASE_READ_RESERVED_CONNECTIONS` (those of them that the handlers \
-         that write leave to the ones that only read, so that a slow commit does not hold the reads: a quarter by default, 0 for none), \
+         that write leave to the ones that only read, so that a slow commit does not hold the reads: a quarter by default, 0 for none; a handler that writes on some paths only \
+         counts as a read until it writes), \
          `OUTBOX_MAX_ATTEMPTS`, and `DRAGONFLY_URL` for a service that pushes events to the browsers, counts a shared rate limit \
          or keeps a cache (a `publishLive` step and the cache writes: sent right after the commit, best effort), and the key a service signs its proof-of-work challenges with \
          (`CHALLENGE_HMAC_KEY` by default, the same on every replica, required in production). `LIMIT_WAIT_MS` (10000) is how long a step with \

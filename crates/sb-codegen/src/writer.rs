@@ -10,6 +10,11 @@ pub struct Code {
     pub publishes: bool,
     /// Whether the handler being written only reads the database: it then takes no `write_place`.
     pub reads_only: bool,
+    /// Whether the handler being written writes on some of its paths only: it starts as a read, and takes its `write_place`
+    /// at the first step that writes.
+    pub late_place: bool,
+    /// Whether the handler being written surely holds its `write_place` at this point of its code.
+    pub placed: bool,
     /// The name the connection and the commit of the handler being written are measured under (`<name>__tx_begin`,
     /// `<name>__tx_commit`), in a service that measures.
     pub tx_metric: Option<String>,

@@ -2476,6 +2476,93 @@ mod tests {
     }
 
     #[test]
+    fn a_handler_that_writes_on_some_paths_only_starts_as_a_read_and_takes_its_place_where_it_writes()
+     {
+        use sb_model::{Condition, SqlLock, Step};
+        // `GET /tenant/posts` with a branch before or after its select, whose arm locks rows (which counts as a write).
+        let flow = |edit: &dyn Fn(&mut Vec<Step>)| {
+            let mut p = sample::showcase();
+            let route = p.services[0]
+                .routes
+                .iter_mut()
+                .find(|r| r.name == "list_posts")
+                .unwrap();
+            edit(&mut route.steps);
+            let files = generate(&p).unwrap();
+            let api = file(&files, "services/orders/src/flows/api.rs");
+            let at = api.find("pub async fn list_posts(").unwrap();
+            let end = api[at + 1..]
+                .find("\npub async fn ")
+                .map_or(api.len(), |e| at + 1 + e);
+            api[at..end]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let select = |steps: &[Step]| {
+            steps
+                .iter()
+                .position(|s| matches!(s, Step::Sql { .. }))
+                .unwrap()
+        };
+        let locking = |step: &Step, name: &str| {
+            let mut step = step.clone();
+            if let Step::Sql { id, lock, .. } = &mut step {
+                *id = name.into();
+                *lock = Some(SqlLock::Update);
+            }
+            step
+        };
+        let branch = |id: &str, then: Vec<Step>, otherwise: Vec<Step>| Step::Branch {
+            id: id.into(),
+            condition: Condition::Or { conditions: vec![] },
+            then,
+            otherwise,
+            metric: None,
+        };
+        let starts_as_a_read = "let mut __place: Option<eda_runtime::WritePlace> = None; let mut tx = ctx.db.begin().await?;";
+        let starts_as_a_write =
+            "let __place = eda_runtime::write_place().await?; let mut tx = ctx.db.begin().await?;";
+        // The connection is given back before the place is waited for: a run never waits for one while it holds the other.
+        let takes = "if __place.is_none() { tx.commit().await?; __place = Some(eda_runtime::write_place().await?); \
+                     tx = ctx.db.begin().await?; }";
+
+        let rare = flow(&|steps| {
+            let at = select(steps);
+            let write = locking(&steps[at], "w1");
+            steps.insert(at, branch("b1", vec![write], vec![]));
+        });
+        assert!(rare.contains(starts_as_a_read), "{rare}");
+        assert_eq!(rare.matches(takes).count(), 1, "{rare}");
+        let took = rare.find(takes).unwrap();
+        let wrote = rare.find("&mut *tx").unwrap();
+        assert!(
+            rare.find("// branch").unwrap() < took && took < wrote,
+            "{rare}"
+        );
+        assert!(rare.contains("drop(__place);"), "{rare}");
+
+        // Two writes in a row take one place; a write after the branch takes it when the branch did not.
+        let twice = flow(&|steps| {
+            let at = select(steps);
+            let (a, b) = (locking(&steps[at], "w1"), locking(&steps[at], "w2"));
+            steps.insert(at, branch("b1", vec![a, b], vec![]));
+            let c = locking(&steps[at + 1], "w3");
+            steps.insert(at + 1, branch("b2", vec![c], vec![]));
+        });
+        assert_eq!(twice.matches(takes).count(), 2, "{twice}");
+
+        // Written on every path: the place comes first, as there is no read to let through.
+        let both = flow(&|steps| {
+            let at = select(steps);
+            let (a, b) = (locking(&steps[at], "w1"), locking(&steps[at], "w2"));
+            steps.insert(at, branch("b1", vec![a], vec![b]));
+        });
+        assert!(both.contains(starts_as_a_write), "{both}");
+        assert!(!both.contains("__place.is_none()"), "{both}");
+    }
+
+    #[test]
     fn the_cache_reads_at_once_and_writes_after_the_commit() {
         let files = generate(&sample::showcase()).unwrap();
         let api = file(&files, "services/orders/src/flows/api.rs");
