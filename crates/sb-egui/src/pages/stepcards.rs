@@ -953,7 +953,7 @@ fn hint(kind: &str) -> &'static str {
             "Écrit la trace d’une session (compte, société, durée du jeton) que le service temps réel lit : ses flux vivent tant qu’elle existe"
         }
         "sessionRevoke" => {
-            "Supprime la trace d’une session (déconnexion, jeton de renouvellement révoqué) : ses flux se ferment tout de suite"
+            "Révoque la trace d’une session (déconnexion, jeton de renouvellement révoqué) : ses flux se ferment tout de suite et ne peuvent pas se rouvrir"
         }
         "callRpc" => "Appeler un autre service en gRPC",
         "httpCall" => {

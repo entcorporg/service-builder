@@ -1700,8 +1700,8 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metric: Option<String>,
     },
-    /// Deletes the trace of a session (logout, refresh token revoked): its streams close at once instead of at their next
-    /// deadline. Written once the flow has committed, best effort.
+    /// Revokes the trace of a session (logout, refresh token revoked): its streams close at once instead of at their next
+    /// deadline, and it cannot open another with an access token that has not expired yet. Written once the flow has committed, best effort.
     #[serde(rename_all = "camelCase")]
     SessionRevoke {
         id: String,

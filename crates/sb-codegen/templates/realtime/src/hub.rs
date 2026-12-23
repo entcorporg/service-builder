@@ -132,6 +132,9 @@ pub fn handle(payload: &[u8], registry: &Registry, metrics: &Metrics) {
         Ok(Message::SessionTraced { tenant_id, account_id, session_id }) => {
             registry.session_traced(tenant_id, account_id, session_id);
         }
+        Ok(Message::SessionUntraced { session_id }) => {
+            registry.session_revoked(session_id, chrono::Utc::now().timestamp());
+        }
         Err(refused) => {
             bump(&metrics.events_refused);
             tracing::warn!(error = %refused, "message ignored");

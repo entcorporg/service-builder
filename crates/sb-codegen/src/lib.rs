@@ -2984,7 +2984,7 @@ mod tests {
             "{flat}"
         );
         assert!(
-            flat.contains("live.revoke(\"sess\", order_id.to_string());"),
+            flat.contains("live.revoke(\"live-events\", \"sess\", order_id.to_string());"),
             "{flat}"
         );
         let commit = flat

@@ -1421,7 +1421,11 @@ même canal, le message de contrôle `session.traced` (`{sessionId, accountId, t
 autre entreprise se ferment aussitôt ; `EventSource` rouvre 2 s après (`retry: 2000`) avec le nouveau jeton. Le flux est fermé et non
 rattaché, car ses droits viennent du jeton. Un message pouvant se perdre, ou arriver juste avant qu'un flux s'ouvre avec l'ancien
 jeton, la trace est aussi lue au premier passage du balayeur (15 s au plus) après l'ouverture et après un `resync` : seule une trace qui
-nomme une autre entreprise, et pas plus ancienne que le jeton du flux, ferme alors avant l'échéance.
+nomme une autre entreprise, et pas plus ancienne que le jeton du flux, ou qui dit la session révoquée, ferme alors avant l'échéance.
+**Session révoquée** : `sessionRevoke` remplace la trace par `{"revoked": true}`, pour la durée qu'il lui restait (`SET … XX KEEPTTL`),
+et publie `session.untraced` (`{sessionId}`). Les flux de la session se ferment aussitôt et le service la retient 15 min : une
+réouverture avec un jeton d'accès encore valable reçoit un `401`, après lequel `EventSource` ne réessaie pas. Le message ne porte que la
+session et les flux ne sont pas indexés par session : le service parcourt ses flux à chaque révocation (55 µs mesurées avec 60 000 flux ouverts).
 
 **Pourquoi il n'est pas une copie de `svc-realtime`.** Ce service-là envoie chaque événement à un `broadcast` que *chacun* des flux
 ouverts lit pour décider s'il le concerne : le coût d'un événement est le nombre de flux ouverts. À 50 000 flux et 1 000 événements par
@@ -1508,7 +1512,7 @@ d'émettre. L'étape `liveGrants` (« Droits modifiés ») le publie : `accountI
 `module.view|manage`). Avec `permissions`, les flux ouverts de ce compte dans cette entreprise adoptent les nouveaux droits et le
 navigateur relit son état ; sans, ils se ferment (le compte a quitté l'entreprise). Même tampon, même envoi après le commit.
 
-**La trace de session : `sessionTrace` et `sessionRevoke`.** Le service temps réel ne garde un flux ouvert que tant que `<préfixe>:<session>` = `{accountId, tenantId, exp}` existe dans le serveur clé-valeur. L'étape `sessionTrace` (session, compte, société facultative, durée en secondes = celle du jeton d'accès) l'écrit avec cette durée de vie ; `sessionRevoke` la supprime (déconnexion, jeton de renouvellement révoqué : les flux se ferment tout de suite). Le préfixe vient des réglages du service temps réel (`sessionKeyPrefix`) : les deux côtés ne peuvent pas diverger. Comme `publishLive`, c'est écrit après le commit, au mieux (un échec est journalisé).
+**La trace de session : `sessionTrace` et `sessionRevoke`.** Le service temps réel ne garde un flux ouvert que tant que `<préfixe>:<session>` = `{accountId, tenantId, exp}` existe dans le serveur clé-valeur. L'étape `sessionTrace` (session, compte, société facultative, durée en secondes = celle du jeton d'accès) l'écrit avec cette durée de vie ; `sessionRevoke` la marque révoquée (déconnexion, jeton de renouvellement révoqué : les flux se ferment tout de suite). Le préfixe vient des réglages du service temps réel (`sessionKeyPrefix`) : les deux côtés ne peuvent pas diverger. Comme `publishLive`, c'est écrit après le commit, au mieux (un échec est journalisé).
 
 - **Après le commit, jamais avant.** Le flux garde l'événement dans un tampon (`eda_runtime::live::Live`) et le publie juste après
   `tx.commit()`, y compris pour le commit d'une étape `respond` : un flux qui échoue n'envoie rien, et un navigateur n'apprend jamais un
@@ -1521,7 +1525,7 @@ navigateur relit son état ; sans, ils se ferment (le compte a quitté l'entrepr
   (`eda_runtime::live::check_config`) ; la connexion est faite au premier événement puis gardée. Le client Redis n'est compilé que par
   les services qui ont l'étape (feature `live` du runtime).
 - **Validation** (les règles du service, vues avant l'exécution) : `E_LIVE_SERVICE` (inconnu ou pas temps réel), `E_LIVE_EVENT` (format,
-  64 caractères, et les noms réservés `grants.updated`, `session.traced` et `resync`), `E_LIVE_PERMISSION`, `E_LIVE_AUDIENCE` (aucun destinataire, ou un
+  64 caractères, et les noms réservés `grants.updated`, `session.traced`, `session.untraced` et `resync`), `E_LIVE_PERMISSION`, `E_LIVE_AUDIENCE` (aucun destinataire, ou un
   compte mêlé à une permission, une entreprise ou une liste), `E_LIVE_DATA` (plus de 4 entrées, clé non alphanumérique ou en double), et
   les types des expressions (UUID pour les comptes, l'entreprise et l'onglet d'origine).
 

@@ -86,7 +86,7 @@ impl Event<'_> {
 #[derive(Debug, Default)]
 pub struct Live {
     pending: Vec<(&'static str, String)>,
-    /// The traces of sessions to write or delete (`sessionTrace`, `sessionRevoke`), kept like the events.
+    /// The traces of sessions to write or revoke (`sessionTrace`, `sessionRevoke`), kept like the events.
     traces: Vec<Trace>,
 }
 
@@ -95,8 +95,13 @@ pub struct Live {
 enum Trace {
     /// `told` goes on `channel` right after the trace: the streams of the session open in another company close.
     Write { key: String, json: String, ttl: i64, channel: &'static str, told: String },
-    Delete { key: String },
+    /// The trace is replaced by `REVOKED` and `told` goes on `channel`: the streams of the session close.
+    Revoke { key: String, channel: &'static str, told: String },
 }
+
+/// Left in place of the trace of a revoked session. It says more than a missing trace, which may only be late: a stream
+/// opened with an access token that has not expired yet closes too.
+const REVOKED: &str = r#"{"revoked":true}"#;
 
 impl Live {
     /// Keeps `event` for `channel` until [`Live::flush`].
@@ -129,9 +134,10 @@ impl Live {
         });
     }
 
-    /// Keeps the deletion of the trace of a session until [`Live::flush`].
-    pub fn revoke(&mut self, prefix: &str, session: String) {
-        self.traces.push(Trace::Delete { key: format!("{prefix}:{session}") });
+    /// Keeps the revocation of a session until [`Live::flush`]: its trace says so for the life it had left, and the real-time
+    /// service is told on `channel`, so that its streams close at once.
+    pub fn revoke(&mut self, channel: &'static str, prefix: &str, session: String) {
+        self.traces.push(Trace::Revoke { key: format!("{prefix}:{session}"), channel, told: untraced_message(&session) });
     }
 
     /// Sends what was kept. To be called after the commit; it never fails the flow.
@@ -200,6 +206,11 @@ fn traced_message(session: &str, account: &str, tenant: Option<&str>) -> String 
     Value::Object(m).to_string()
 }
 
+/// The control message `session.untraced`, as the real-time service reads it (`events.rs` of its template).
+fn untraced_message(session: &str) -> String {
+    json!({"type": "session.untraced", "sessionId": session}).to_string()
+}
+
 async fn write_traces(traces: &[Trace]) -> Result<()> {
     let mut connection = CONNECTION
         .get_or_try_init(|| async { ConnectionManager::new(redis::Client::open(url()?)?).await.map_err(anyhow::Error::from) })
@@ -212,7 +223,10 @@ async fn write_traces(traces: &[Trace]) -> Result<()> {
             Trace::Write { key, json, ttl, channel, told } => {
                 pipe.cmd("SET").arg(key).arg(json).arg("EX").arg(*ttl).ignore().cmd("PUBLISH").arg(*channel).arg(told).ignore()
             }
-            Trace::Delete { key } => pipe.cmd("DEL").arg(key).ignore(),
+            // Only over a trace that is there, and for the time it had left: without one, the last token has expired.
+            Trace::Revoke { key, channel, told } => {
+                pipe.cmd("SET").arg(key).arg(REVOKED).arg("XX").arg("KEEPTTL").ignore().cmd("PUBLISH").arg(*channel).arg(told).ignore()
+            }
         };
     }
     pipe.query_async::<()>(&mut connection).await?;
@@ -294,10 +308,17 @@ mod tests {
         let mut live = Live::default();
         live.trace("c", "sess", "s1".into(), "a".into(), None, 900);
         live.trace("c", "sess", "s2".into(), "a".into(), None, 0);
-        live.revoke("sess", "s3".into());
+        live.revoke("c", "sess", "s3".into());
         assert_eq!(live.traces.len(), 2);
         assert!(matches!(&live.traces[0], Trace::Write { key, ttl: 900, .. } if key == "sess:s1"));
-        assert_eq!(live.traces[1], Trace::Delete { key: "sess:s3".into() });
+        assert!(matches!(&live.traces[1], Trace::Revoke { key, channel: "c", .. } if key == "sess:s3"));
+    }
+
+    #[test]
+    fn a_revocation_tells_the_real_time_service_which_session() {
+        let json: Value = serde_json::from_str(&untraced_message("s")).unwrap();
+        assert_eq!(json, json!({"type": "session.untraced", "sessionId": "s"}));
+        assert_eq!(serde_json::from_str::<Value>(REVOKED).unwrap(), json!({"revoked": true}));
     }
 
     #[test]

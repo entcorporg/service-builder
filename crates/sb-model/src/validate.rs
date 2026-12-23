@@ -6919,7 +6919,10 @@ impl<'a> Checker<'a> {
                 format!("{path}/event"),
                 "the event is `domain.action`: two segments or more of lowercase letters and `_`, separated by dots (64 characters at most)",
             );
-        } else if matches!(event, "grants.updated" | "session.traced" | "resync") {
+        } else if matches!(
+            event,
+            "grants.updated" | "session.traced" | "session.untraced" | "resync"
+        ) {
             self.error(
                 "E_LIVE_EVENT",
                 format!("{path}/event"),
@@ -13441,6 +13444,7 @@ mod tests {
             // The names the real-time service keeps for itself.
             ("E_LIVE_EVENT", json!({"event": "grants.updated"})),
             ("E_LIVE_EVENT", json!({"event": "session.traced"})),
+            ("E_LIVE_EVENT", json!({"event": "session.untraced"})),
             ("E_LIVE_PERMISSION", json!({"permission": "orders"})),
             ("E_LIVE_PERMISSION", json!({"permission": "orders.edit"})),
             // An event is never "for everybody".

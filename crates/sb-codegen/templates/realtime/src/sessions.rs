@@ -3,12 +3,11 @@
 //! that token.
 //!
 //! A stream lives longer than the token that opened it: when its deadline comes, the trace is read again instead of the
-//! stream being closed. A revoked session is not renewed (the API refuses its refresh token), so its trace stops moving
-//! and its stream closes at the next deadline, 5 minutes after the revocation at most. It is state with a lifetime, not a
-//! message: a renewal whose message was lost is seen all the same.
+//! stream being closed. A session that is not renewed has a trace that stops moving, and its stream closes at the next
+//! deadline. It is state with a lifetime, not a message: a renewal whose message was lost is seen all the same.
 //!
-//! A change of company does not wait for the deadline: the API also says it on the channel (`session.traced`). As a message
-//! can be lost, or come just before a stream opens with the old token, the trace is read once soon after a stream opens too.
+//! A change of company and a revocation do not wait for the deadline: the API also says them on the channel (`session.traced`,
+//! `session.untraced`), and leaves `{revoked: true}` in place of the trace of a revoked session. As a message can be lost, or come just before a stream opens with the old token, the trace is read once soon after a stream opens too.
 //!
 //! The traces are read in batches (`MGET`) over one connection that is shared and re-established by itself: 50 000
 //! streams renewing every 5 minutes are about 170 keys a second, not 170 connections.
@@ -28,6 +27,25 @@ use crate::{contract::SESSION_PREFIX, events::NO_TENANT};
 
 /// Time allowed to a read, connection included: a store out of reach must not hold the sweeper.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What the API leaves under the key of a session.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+enum Stored {
+    Trace(Trace),
+    /// In place of the trace of a revoked session, for the life its trace had left.
+    Revoked { revoked: bool },
+}
+
+impl Stored {
+    fn state(&self, q: &Query, now: i64) -> State {
+        match self {
+            Stored::Trace(trace) => trace.state(q.account, q.tenant, now),
+            Stored::Revoked { revoked: true } => State::Revoked,
+            Stored::Revoked { revoked: false } => State::Ended,
+        }
+    }
+}
 
 /// The trace written by the API (camelCase JSON).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -61,6 +79,8 @@ pub enum State {
     Active { until: i64 },
     /// Alive, but not in the company of the stream: it changed company. `named`: the trace says which.
     Elsewhere { until: i64, named: bool },
+    /// Revoked: the store says so, unlike a trace that is only missing.
+    Revoked,
     /// No trace, expired, or another account.
     Ended,
 }
@@ -77,7 +97,7 @@ pub struct Query {
 enum Store {
     Server { client: redis::Client, connection: Arc<OnceCell<ConnectionManager>> },
     /// Tests: nothing to reach.
-    Memory(Arc<Mutex<HashMap<Uuid, Trace>>>),
+    Memory(Arc<Mutex<HashMap<Uuid, Stored>>>),
 }
 
 #[derive(Clone)]
@@ -106,7 +126,16 @@ impl Sessions {
         if let Store::Memory(traces) = &self.store
             && let Ok(mut traces) = traces.lock()
         {
-            traces.insert(session, trace);
+            traces.insert(session, Stored::Trace(trace));
+        }
+    }
+
+    /// Revokes a session (tests, on `in_memory`).
+    pub fn revoke(&self, session: Uuid) {
+        if let Store::Memory(traces) = &self.store
+            && let Ok(mut traces) = traces.lock()
+        {
+            traces.insert(session, Stored::Revoked { revoked: true });
         }
     }
 
@@ -120,7 +149,7 @@ impl Sessions {
         if queries.is_empty() {
             return Ok(Vec::new());
         }
-        let traces: Vec<Option<Trace>> = match &self.store {
+        let traces: Vec<Option<Stored>> = match &self.store {
             Store::Memory(traces) => {
                 let traces = traces.lock().map_err(|_| anyhow::anyhow!("traces locked"))?;
                 queries.iter().map(|q| traces.get(&q.session).cloned()).collect()
@@ -136,13 +165,13 @@ impl Sessions {
                     anyhow::Ok(raw)
                 };
                 let raw = tokio::time::timeout(READ_TIMEOUT, read).await??;
-                raw.into_iter().map(|json| json.and_then(|j| serde_json::from_str::<Trace>(&j).ok())).collect()
+                raw.into_iter().map(|json| json.and_then(|j| serde_json::from_str::<Stored>(&j).ok())).collect()
             }
         };
         Ok(queries
             .iter()
             .zip(traces)
-            .map(|(q, trace)| trace.map_or(State::Ended, |t| t.state(q.account, q.tenant, now)))
+            .map(|(q, trace)| trace.map_or(State::Ended, |t| t.state(q, now)))
             .collect())
     }
 }
@@ -166,6 +195,15 @@ mod tests {
         let (account, tenant) = (Uuid::new_v4(), Uuid::new_v4());
         let json = serde_json::json!({"accountId": account, "tenantId": tenant, "exp": 1_700_000_300});
         assert_eq!(serde_json::from_value::<Trace>(json).unwrap(), trace(account, tenant, 1_700_000_300));
+    }
+
+    #[test]
+    fn it_tells_a_revoked_session_from_a_trace() {
+        let (account, tenant) = (Uuid::new_v4(), Uuid::new_v4());
+        let q = Query { session: Uuid::new_v4(), account, tenant };
+        let read = |json: serde_json::Value| serde_json::from_str::<Stored>(&json.to_string()).unwrap().state(&q, 700);
+        assert_eq!(read(serde_json::json!({"revoked": true})), State::Revoked);
+        assert_eq!(read(serde_json::json!({"accountId": account, "tenantId": tenant, "exp": 1_000})), State::Active { until: 1_000 });
     }
 
     #[test]

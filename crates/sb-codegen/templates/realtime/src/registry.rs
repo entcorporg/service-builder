@@ -43,6 +43,11 @@ type PermId = u32;
 /// make the table grow without end.
 const MAX_DISTINCT_PERMISSIONS: usize = 4096;
 
+/// How long a revoked session is remembered: the life of an access token. After that, and beyond `MAX_REVOKED` sessions, a
+/// stream that opens with a longer token is closed at the first visit of the sweeper, which reads the trace.
+const REVOKED_SECS: i64 = 15 * 60;
+const MAX_REVOKED: usize = 100_000;
+
 /// Ids are sequence numbers: hashing them again is a waste.
 #[derive(Default)]
 pub struct IdHasher(u64);
@@ -91,6 +96,8 @@ pub struct Who {
 pub enum Refusal {
     /// The instance holds as many streams as it may.
     Full,
+    /// The session was revoked, though its token has not expired.
+    Revoked,
 }
 
 struct Conn {
@@ -123,6 +130,8 @@ struct Inner {
     by_account: HashMap<Uuid, Ids>,
     by_audience: HashMap<(Uuid, PermId), Ids>,
     perm_ids: HashMap<String, PermId>,
+    /// The sessions revoked lately, and until when each is remembered (unix seconds).
+    revoked: HashMap<Uuid, i64>,
 }
 
 fn pack(index: u32, generation: u32) -> ConnId {
@@ -216,7 +225,7 @@ pub struct Due {
     pub account: Uuid,
     pub tenant: Uuid,
     /// Until when the stream is vouched for. Still ahead: this is the first look at the trace, which only closes the
-    /// stream of a session that is in another company.
+    /// stream of a session that is in another company or revoked.
     pub deadline: i64,
 }
 
@@ -262,10 +271,13 @@ impl Registry {
     }
 
     /// Opens a stream. When the account already has `max_per_account`, its oldest one is closed; when the instance is
-    /// full, the new one is refused.
+    /// full, the new one is refused. So is the one of a session that was revoked.
     pub fn register(self: &Arc<Self>, who: Who) -> Result<Connection, Refusal> {
         let (tx, rx) = mpsc::channel(self.limits.queue);
         let mut g = self.lock();
+        if g.revoked.contains_key(&who.session) {
+            return Err(Refusal::Revoked);
+        }
         let account_count = g.by_account.get(&who.account).map_or(0, HashSet::len);
         let evict = account_count >= self.limits.max_per_account;
         if g.live - usize::from(evict) >= self.limits.max_connections {
@@ -409,6 +421,8 @@ impl Registry {
     /// token of the new company). They are closed and not moved: the rights of a stream come from its token.
     pub fn session_traced(&self, tenant: Uuid, account: Uuid, session: Uuid) {
         let mut g = self.lock();
+        // A token was issued to it: it is not revoked.
+        g.revoked.remove(&session);
         let ids: Vec<ConnId> = g
             .by_account
             .get(&account)
@@ -424,10 +438,34 @@ impl Registry {
         add(&self.metrics.closed_moved, ids.len() as u64);
     }
 
+    /// A session was revoked: its streams close, and it opens no other. The message only names the session, so the slots are
+    /// looked through: a logout is rare next to an event, and an index by session would cost memory for every stream.
+    pub fn session_revoked(&self, session: Uuid, now: i64) {
+        let mut g = self.lock();
+        if g.revoked.len() < MAX_REVOKED {
+            g.revoked.insert(session, now + REVOKED_SECS);
+        }
+        let ids: Vec<ConnId> = g
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.conn.as_ref().is_some_and(|c| c.session == session))
+            .map(|(i, s)| pack(i as u32, s.generation))
+            .collect();
+        for id in &ids {
+            g.remove(*id);
+        }
+        drop(g);
+        add(&self.metrics.closed_revoked, ids.len() as u64);
+    }
+
     /// Heartbeat for the streams of one slice of the slots, and the ones whose session must be checked. A slice is
     /// `slice / slices` of the slots: the sweeper takes one a second, so every stream is visited once per cycle.
     pub fn sweep(&self, slice: usize, slices: usize, now: i64) -> Vec<Due> {
         let mut g = self.lock();
+        if slice == 0 {
+            g.revoked.retain(|_, until| *until > now);
+        }
         let len = g.slots.len();
         let (from, to) = (len * slice / slices, len * (slice + 1) / slices);
         let (mut due, mut stuck) = (Vec::new(), Vec::new());
@@ -515,8 +553,8 @@ impl Registry {
             .collect()
     }
 
-    /// Tells these streams to read their state again (the ones that closed since are skipped). A `session.traced` may have
-    /// been missed too: their traces are read again at the next visit of the sweeper.
+    /// Tells these streams to read their state again (the ones that closed since are skipped). A `session.traced` or
+    /// a `session.untraced` may have been missed too: their traces are read again at the next visit of the sweeper.
     pub fn resync(&self, ids: &[ConnId]) {
         let mut g = self.lock();
         let mut slow = Vec::new();
@@ -823,6 +861,44 @@ mod tests {
         // A renewal in the same company changes nothing.
         r.session_traced(after, account, session);
         assert_eq!(r.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_session_loses_its_streams_and_opens_no_other_until_it_is_forgotten_or_traced_again() {
+        let (r, metrics) = registry(10, 5, 8);
+        let mine = who(Uuid::new_v4(), &["contacts.view"]);
+        let mut tab = r.register(mine.clone()).unwrap();
+        let mut other_tab = r.register(Who { tenant: Uuid::new_v4(), ..mine.clone() }).unwrap();
+        let _other_device = r.register(Who { session: Uuid::new_v4(), ..mine.clone() }).unwrap();
+
+        r.session_revoked(mine.session, 1_000);
+        assert!(tab.next().await.is_none() && other_tab.next().await.is_none());
+        assert_eq!(metrics.closed_revoked.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r.register(mine.clone()).err(), Some(Refusal::Revoked));
+
+        // Remembered as long as its token may live, not for ever.
+        r.sweep(0, 1, 1_000 + REVOKED_SECS - 1);
+        assert_eq!(r.register(mine.clone()).err(), Some(Refusal::Revoked));
+        r.sweep(0, 1, 1_000 + REVOKED_SECS);
+        assert!(r.register(mine.clone()).is_ok());
+        // A session that is traced again has a new token.
+        r.session_revoked(mine.session, 1_000);
+        r.session_traced(mine.tenant, mine.account, mine.session);
+        assert!(r.register(mine).is_ok());
+    }
+
+    /// What a logout costs on a full instance, the lock held: `cargo test --release -- --ignored --nocapture a_logout`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn a_logout_on_a_full_instance() {
+        let (r, _) = registry(60_000, 5, 1);
+        let _open: Vec<_> = (0..60_000).map(|_| r.register(who(Uuid::new_v4(), &[])).unwrap()).collect();
+        let start = std::time::Instant::now();
+        for _ in 0..1_000 {
+            r.session_revoked(Uuid::new_v4(), 0);
+        }
+        println!("{:?} for each logout, 60 000 streams open", start.elapsed() / 1_000);
     }
 
     #[tokio::test]

@@ -16,6 +16,9 @@ pub const GRANTS_UPDATED: &str = "grants.updated";
 /// The control message published each time the API leaves the trace of a session (`sessions`). It names the company the
 /// session is in now: the streams it still has in another one close, and the browser opens another with its new token.
 pub const SESSION_TRACED: &str = "session.traced";
+/// The control message published when the API revokes a session: its streams close, and it cannot open another with an access
+/// token that has not expired yet.
+pub const SESSION_UNTRACED: &str = "session.untraced";
 /// Sent to every open stream after the subscription to the channel was lost and came back: events may have been missed,
 /// so the browser reads its state again. The streams are not closed.
 pub const RESYNC: &str = "resync";
@@ -87,6 +90,9 @@ pub enum Message {
         account_id: Uuid,
         session_id: Uuid,
     },
+    SessionUntraced {
+        session_id: Uuid,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -131,6 +137,12 @@ impl Message {
                     Ok(Message::SessionTraced { tenant_id: envelope.tenant_id.unwrap_or(NO_TENANT), account_id, session_id })
                 }
                 _ => Err(Refused::NoAudience(envelope.kind)),
+            };
+        }
+        if envelope.kind == SESSION_UNTRACED {
+            return match envelope.session_id {
+                Some(session_id) => Ok(Message::SessionUntraced { session_id }),
+                None => Err(Refused::NoAudience(envelope.kind)),
             };
         }
         // The name of the control event is not one an application event can take: the browser would take it for a
@@ -278,6 +290,13 @@ mod tests {
         );
         assert!(parse(json!({"type": "session.traced", "accountId": account})).is_err(), "it needs the session");
         assert!(parse(json!({"type": "session.traced", "sessionId": session})).is_err(), "it needs the account");
+    }
+
+    #[test]
+    fn session_untraced_is_a_control_message() {
+        let session = Uuid::new_v4();
+        assert_eq!(parse(json!({"type": "session.untraced", "sessionId": session})).unwrap(), Message::SessionUntraced { session_id: session });
+        assert!(parse(json!({"type": "session.untraced", "accountId": session})).is_err(), "it needs the session");
     }
 
     #[test]

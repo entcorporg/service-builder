@@ -283,6 +283,11 @@ async fn stream(mut socket: TcpStream, state: AppState, mut request: Request, co
     let who = Who { account: claims.sub, tenant: claims.tid.unwrap_or(NO_TENANT), session: claims.sid, client: request.client, permissions, deadline: claims.exp };
     let mut connection = match state.registry.register(who) {
         Ok(connection) => connection,
+        // Its token has not expired, but the session was revoked. Not a 503: the browser must not try again with it.
+        Err(Refusal::Revoked) => {
+            bump(&state.metrics.rejected_auth);
+            return respond(&mut socket, "401 Unauthorized", &cors, "{\"message\":\"Unauthorized\"}").await;
+        }
         Err(Refusal::Full) => {
             // A wait that differs a little from one refusal to the next, so that the browsers turned away together do not
             // come back together.

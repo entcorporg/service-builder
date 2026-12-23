@@ -3,10 +3,10 @@
 //! Every second it visits `1/CYCLE` of the streams: each gets a heartbeat (a comment line, so that no proxy in the way
 //! closes an idle connection, and so that a dead connection is noticed: its queue fills and it is closed) and those whose
 //! deadline has passed have their session read again, in batches. So a stream is visited every `CYCLE` seconds, which is
-//! also how late a revoked session can be noticed, on top of the 5 minutes of a token.
+//! also how late the end of a session can be noticed, on top of the life of a token.
 //!
 //! The first visit of a stream reads its session as well, before the deadline: a session that is already in another company
-//! (its token was replaced while the stream was opening) must not hold a silent stream until then.
+//! (its token was replaced while the stream was opening), or revoked, must not hold a silent stream until then.
 
 use std::{sync::Arc, time::Duration};
 
@@ -44,8 +44,8 @@ pub fn spawn(registry: Arc<Registry>, sessions: Sessions, metrics: Arc<Metrics>,
 }
 
 /// Reads the sessions of the streams whose deadline passed, and extends, closes or keeps each of them. Those that are read
-/// before their deadline are only closed by a trace that names another company and is not older than their token: a
-/// missing trace proves nothing yet.
+/// before their deadline are only closed by a revocation, or by a trace that names another company and is not older than their
+/// token: a missing trace proves nothing yet.
 pub async fn renew(registry: &Registry, sessions: &Sessions, metrics: &Metrics, due: Vec<Due>, now: i64, grace_secs: i64) {
     for batch in due.chunks(BATCH) {
         let queries: Vec<Query> = batch.iter().map(|d| Query { session: d.session, account: d.account, tenant: d.tenant }).collect();
@@ -55,6 +55,7 @@ pub async fn renew(registry: &Registry, sessions: &Sessions, metrics: &Metrics, 
                 for (d, state) in batch.iter().zip(answers) {
                     let early = d.deadline > now;
                     match state {
+                        State::Revoked => registry.session_revoked(d.session, now),
                         State::Elsewhere { until, named } if !early || (named && until >= d.deadline) => registry.moved(d.id),
                         _ if early => registry.checked(d.id),
                         State::Active { until } => registry.renewed(d.id, until.min(now + MAX_EXTENSION_SECS)),
@@ -131,6 +132,19 @@ mod tests {
         assert!(registry.sweep(0, 1, 500).is_empty());
         registry.resync(&registry.ids());
         assert_eq!(registry.sweep(0, 1, 500).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_session_whose_message_was_missed_closes_at_the_first_visit() {
+        let (registry, sessions, metrics) = setup();
+        let who = Who { account: Uuid::new_v4(), tenant: Uuid::new_v4(), session: Uuid::new_v4(), client: None, permissions: vec![], deadline: 1_000 };
+        let _tabs = [registry.register(who.clone()).unwrap(), registry.register(who.clone()).unwrap()];
+        sessions.revoke(who.session);
+        let due = registry.sweep(0, 1, 500);
+        renew(&registry, &sessions, &metrics, due, 500, 120).await;
+        assert_eq!(registry.len(), 0);
+        assert_eq!(metrics.closed_revoked.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(registry.register(who).is_err(), "it does not come back with the same token");
     }
 
     #[tokio::test]

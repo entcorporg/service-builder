@@ -128,6 +128,24 @@ async fn trace(session: Uuid, account: Uuid, tenant: Uuid, exp: i64, ttl: u64) {
     let _: () = redis::cmd("SET").arg(key).arg(value).arg("EX").arg(ttl).query_async(&mut connection).await.unwrap();
 }
 
+/// What the step `sessionRevoke` leaves in place of the trace.
+async fn revoke(session: Uuid) {
+    let client = redis::Client::open(url()).unwrap();
+    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let key = format!("{SESSION_PREFIX}:{session}");
+    let _: redis::Value =
+        redis::cmd("SET").arg(key).arg(json!({"revoked": true}).to_string()).arg("XX").arg("KEEPTTL").query_async(&mut connection).await.unwrap();
+}
+
+/// The status line of the answer to a stream that is asked for.
+async fn status(addr: std::net::SocketAddr, token: &str) -> String {
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    socket.write_all(format!("GET {PATH} HTTP/1.1\r\nHost: x\r\nCookie: {ACCESS_COOKIE}={token}\r\n\r\n").as_bytes()).await.unwrap();
+    let mut buf = [0u8; 256];
+    let n = tokio::time::timeout(Duration::from_secs(3), socket.read(&mut buf)).await.unwrap().unwrap();
+    String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_string()
+}
+
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -269,6 +287,41 @@ async fn a_change_of_company_whose_message_was_missed_is_seen_in_the_trace_long_
     trace(session, account, Uuid::new_v4(), now() + 900, 900).await;
     let mut late = Stream::open(app.addr, &token(account, Uuid::new_v4(), session, now() + 900, &[])).await;
     assert!(late.closed_within(20).await, "{}", late.text);
+}
+
+#[tokio::test]
+#[ignore = "needs REALTIME_TEST_DRAGONFLY_URL"]
+async fn a_revoked_session_loses_its_streams_at_once_and_cannot_open_another_with_the_token_it_still_has() {
+    let app = start(|_| {}).await;
+    let (account, tenant, session) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    trace(session, account, tenant, now() + 900, 900).await;
+    let t = token(account, tenant, session, now() + 900, &["contacts.view"]);
+    let mut stream = Stream::open(app.addr, &t).await;
+    let mut other_device = Stream::open(app.addr, &token(account, tenant, Uuid::new_v4(), now() + 900, &["contacts.view"])).await;
+
+    // The logout: what the step `sessionRevoke` does.
+    revoke(session).await;
+    publish(json!({"type": "session.untraced", "sessionId": session})).await;
+    assert!(stream.closed().await, "{}", stream.text);
+    assert_eq!(status(app.addr, &t).await, "HTTP/1.1 401 Unauthorized");
+
+    publish(json!({"type": "contact.updated", "tenantId": tenant, "permission": "contacts.view"})).await;
+    assert!(other_device.until("event: contact.updated").await, "{}", other_device.text);
+    assert!(!other_device.text.contains("session.untraced"), "a control message is not shown to the browsers");
+    assert_eq!(app.state.registry.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs REALTIME_TEST_DRAGONFLY_URL"]
+async fn a_revocation_whose_message_was_missed_is_seen_in_the_trace_long_before_the_token_expires() {
+    let app = start(|_| {}).await;
+    let (account, tenant, session) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    trace(session, account, tenant, now() + 900, 900).await;
+    revoke(session).await;
+    let t = token(account, tenant, session, now() + 900, &[]);
+    let mut late = Stream::open(app.addr, &t).await;
+    assert!(late.closed_within(20).await, "{}", late.text);
+    assert_eq!(status(app.addr, &t).await, "HTTP/1.1 401 Unauthorized");
 }
 
 #[tokio::test]

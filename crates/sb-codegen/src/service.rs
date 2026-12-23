@@ -3310,7 +3310,8 @@ fn steps(
                     })?;
                 let id = TypeRef::scalar(FieldType::Uuid);
                 c.line(format!(
-                    "live.revoke({:?}, {}.to_string());",
+                    "live.revoke({:?}, {:?}, {}.to_string());",
+                    target.channel,
                     target.session_key_prefix,
                     crate::expr::receiver(&lower(project, scope, session_id, &id)?)
                 ));
@@ -5714,7 +5715,7 @@ fn describe(step: &Step) -> String {
         Step::PublishLive { event, .. } => format!("push `{event}` to the browsers"),
         Step::LiveGrants { .. } => "tell the browsers their rights changed".into(),
         Step::SessionTrace { .. } => "leave the trace of the session".into(),
-        Step::SessionRevoke { .. } => "delete the trace of the session".into(),
+        Step::SessionRevoke { .. } => "revoke the trace of the session".into(),
         Step::CallRpc {
             service, method, ..
         } => format!("call {service}.{method}"),
