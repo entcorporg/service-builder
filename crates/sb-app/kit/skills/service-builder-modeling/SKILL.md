@@ -140,7 +140,8 @@ Step`, `sb schema SqlExpr`. Not modeled yet: `HAVING`, a table joined to itself.
    A refusal undoes what the flow wrote and published, a `publish` just before the `fail` too: an event that must survive
    goes in the `fail` (`publish: {topic, payload}`), or in the `onFail` of `verifyPassword`, `totpVerify`,
    `recoveryCodeUse` and `passkeyLoginFinish`
-5. **Unique values.** Put a unique index and let the insert fail: a route answers 409 (`DEJA_UTILISE`), or what
+5. **Unique values.** Put a unique index and let the insert fail: a route answers 409 (`DEJA_UTILISE`), also when the
+   insert is in an RPC it calls (`callRpc`), or what
    `onConflict: [{constraint, status, code, message, params}]` of the `sql` step says. Never `count` then `insert`: two requests
    at the same time both pass the `count`. To say what blocks, `fail`, `missing` and `onConflict` take
    `params: [{field, value}]`: sent in the body, quoted by the message as `{field}` (without `params` it is a fixed text)

@@ -554,7 +554,12 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
     `Retry-After` (le temps avant le prochain essai), qui devient un échec du consumer (donc une reprise, puis la DLQ) hors route.
   - **Service appelé arrêté** (`callRpc`, avec ou sans circuit) : un appel qui n'atteint pas le service (gRPC `unavailable`) est
     un `503` avec `Retry-After: 5` et le code `SERVICE_INDISPONIBLE`, le même que pour un refus du circuit ou de la cloison ; le
-    détail reste dans le journal. Toute autre erreur est celle du service appelé et reste un `500`.
+    détail reste dans le journal.
+  - **Écriture refusée par la base du service appelé** : son RPC rend `already exists` (valeur unique déjà prise) ou `failed
+    precondition` (clé étrangère), sans rien de la base, et la route qui l'appelle répond le même **409** que pour sa propre base
+    (`DEJA_UTILISE`, `REFERENCE_EN_CONFLIT`), aussi à travers plusieurs services ; `openapi.json` le dit. Le service appelé va bien :
+    le circuit ne compte pas ce refus. Dans un consumer, c'est un événement **refusé** (trois essais, puis la DLQ), comme une
+    contrainte de sa propre base. Les deux services doivent être réexportés. Toute autre erreur du service appelé reste un `500`.
   - **Appels en chaîne** (A appelle B, dont le RPC appelle C) : quand B n'a pas pu joindre C (ou que son circuit ou sa cloison
     refuse l'appel), son serveur gRPC rend `unavailable` avec la métadonnée `dependency-retry-after` (les secondes à attendre), et
     A répond le même `503`, avec cette attente en `Retry-After`. B a répondu, il va bien : le circuit de A vers B **ne compte pas**
@@ -929,7 +934,7 @@ Le bloc **SQL** est un bloc de logique à part entière. Il lit une table du ser
   **Pas de `count` avant l'insertion** : entre les deux, une autre requête peut passer, et c'est l'index qui tranche ; `insert` +
   `onConflict` suffit, avec une requête de moins (`create_note` de l'exemple `showcase`). Sur une table à suppression douce,
   l'index voit aussi les lignes supprimées : leur valeur reste prise. Un consommateur ou un job garde son comportement (nouvel
-  essai, puis file d'erreurs), un RPC aussi (erreur `internal`) ; pour « insérer ou mettre à jour » sans erreur, c'est l'upsert.
+  essai, puis file d'erreurs) ; un RPC le dit à la route qui l'appelle, qui répond ce 409 (voir *callRpc*) ; pour « insérer ou mettre à jour » sans erreur, c'est l'upsert.
   Une contrainte de contrôle (23514) reste un 500 : le modèle n'en déclare pas, le flux aurait dû refuser la valeur.
 
 **Lectures avancées** (une lecture seulement, `select`) :

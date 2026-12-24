@@ -3409,6 +3409,28 @@ mod tests {
     }
 
     #[test]
+    fn a_write_refused_in_a_called_rpc_is_a_conflict_for_its_caller() {
+        let files = generate(&a_route_that_calls_payments()).unwrap();
+        // The service called says it by its status, without a word of the database.
+        let ctx = file(&files, "services/payments/src/app/ctx.rs");
+        for expected in [
+            "if let Some(refused) = eda_runtime::db::conflict(e)",
+            "tonic::Status::already_exists(refused.message)",
+            "tonic::Status::failed_precondition(refused.message)",
+        ] {
+            assert!(ctx.contains(expected), "{expected} in {ctx}");
+        }
+        // Its caller answers what a route answers when its own database refuses.
+        let ctx = file(&files, "services/orders/src/app/ctx.rs");
+        for expected in [
+            "tonic::Code::AlreadyExists => return eda_runtime::db::already_used().into(),",
+            "tonic::Code::FailedPrecondition => return eda_runtime::db::reference_conflict().into(),",
+        ] {
+            assert!(ctx.contains(expected), "{expected} in {ctx}");
+        }
+    }
+
+    #[test]
     fn a_call_through_a_circuit_names_its_policy_and_one_without_is_left_as_it_was() {
         let files = generate(&sample::showcase()).unwrap();
         let flat = |path: &str| {

@@ -48,16 +48,35 @@ pub fn refusal(error: &anyhow::Error) -> Option<HttpError> {
         .chain()
         .find_map(|e| e.downcast_ref::<sqlx::Error>())?
         .as_database_error()?;
-    let (code, message) = answer_of(&refused.code()?)?;
-    Some(HttpError::conflict(message).with_code(code))
+    answer_of(&refused.code()?).map(|answer| answer())
 }
 
-fn answer_of(sqlstate: &str) -> Option<(&'static str, &'static str)> {
+/// The same for the flow of an RPC, whose own calls can have met the refusal too: it is told to the caller as it came.
+pub fn conflict(error: &anyhow::Error) -> Option<HttpError> {
+    refusal(error).or_else(|| {
+        let told = error.downcast_ref::<HttpError>().filter(|e| e.status == 409)?;
+        match told.code.as_deref()? {
+            ALREADY_USED => Some(already_used()),
+            REFERENCE_CONFLICT => Some(reference_conflict()),
+            _ => None,
+        }
+    })
+}
+
+pub fn already_used() -> HttpError {
+    HttpError::conflict("this value is already used").with_code(ALREADY_USED)
+}
+
+pub fn reference_conflict() -> HttpError {
+    HttpError::conflict("a linked row does not exist, or is still used").with_code(REFERENCE_CONFLICT)
+}
+
+fn answer_of(sqlstate: &str) -> Option<fn() -> HttpError> {
     match sqlstate {
         // unique_violation
-        "23505" => Some((ALREADY_USED, "this value is already used")),
+        "23505" => Some(already_used),
         // foreign_key_violation, and restrict_violation (`ON DELETE RESTRICT` since PostgreSQL 18)
-        "23503" | "23001" => Some((REFERENCE_CONFLICT, "a linked row does not exist, or is still used")),
+        "23503" | "23001" => Some(reference_conflict),
         _ => None,
     }
 }
@@ -116,6 +135,18 @@ mod tests {
             assert!(!answer.message.contains("products"), "{}", answer.message);
             assert_eq!(broken_constraint(&refused(state)), Some("products_sku_uq"));
         }
+    }
+
+    #[test]
+    fn an_rpc_passes_on_the_refusal_of_a_service_it_called() {
+        let code = |e: anyhow::Error| conflict(&e).and_then(|e| e.code);
+        assert_eq!(code(refused("23505").into()).as_deref(), Some(ALREADY_USED));
+        assert_eq!(code(anyhow::Error::from(already_used()).context("copying")).as_deref(), Some(ALREADY_USED));
+        assert_eq!(code(reference_conflict().into()).as_deref(), Some(REFERENCE_CONFLICT));
+        // A refusal the flow words itself is not one of the database.
+        assert_eq!(code(HttpError::conflict("closed").with_code("CLOSED").into()), None);
+        assert_eq!(code(HttpError::conflict("closed").into()), None);
+        assert_eq!(code(anyhow::anyhow!("boom")), None);
     }
 
     #[test]

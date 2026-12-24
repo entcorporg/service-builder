@@ -1138,7 +1138,7 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
         c.close();
         c.blank();
         c.line("/// The error of a call to `service`. One that did not reach it (stopped, restarting) is a 503 the client can try again;");
-        c.line("/// what the service answered itself stays the error it is.");
+        c.line("/// a write its database refused is the 409 it would be here; anything else it answered stays the error it is.");
         c.open("pub fn call_failed(service: &str, status: tonic::Status) -> anyhow::Error");
         if project.names_refused_fields() {
             c.line("// The fields it refused are told as they are: a 400 for a route, `invalid argument` for an RPC.");
@@ -1153,6 +1153,11 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
         c.line("None => error,");
         c.close();
         c.line(".into();");
+        c.close();
+        c.open("match status.code()");
+        c.line("tonic::Code::AlreadyExists => return eda_runtime::db::already_used().into(),");
+        c.line("tonic::Code::FailedPrecondition => return eda_runtime::db::reference_conflict().into(),");
+        c.line("_ => {}");
         c.close();
         c.line("status.into()");
         c.close();
@@ -1170,14 +1175,21 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
         c.close();
         c.blank();
         c.line("/// What an RPC of this service answers for the error of its flow: `unavailable` when the error is passing (its database");
-        c.line("/// or a service it calls is not there), so that a route that calls it says 503 and a consumer waits; any other error is");
-        c.line("/// its own.");
+        c.line("/// or a service it calls is not there), so that a route that calls it says 503 and a consumer waits; `already exists` or");
+        c.line("/// `failed precondition` for a write that breaks a constraint, a 409 for that route; any other error is its own.");
         c.open("pub fn status_of(e: &anyhow::Error) -> tonic::Status");
         if project.names_refused_fields() {
             c.open("if let Some(refused) = e.downcast_ref::<eda_runtime::fields::Refused>()");
             c.line(format!("return {REFUSED_STATUS};"));
             c.close();
         }
+        c.open("if let Some(refused) = eda_runtime::db::conflict(e)");
+        c.open("return if refused.code.as_deref() == Some(eda_runtime::db::ALREADY_USED)");
+        c.line("tonic::Status::already_exists(refused.message)");
+        c.close_open("else");
+        c.line("tonic::Status::failed_precondition(refused.message)");
+        c.close_with(";");
+        c.close();
         c.open("let Some(seconds) = eda_runtime::resilience::passing_wait(e) else");
         c.line("return tonic::Status::internal(format!(\"{e:#}\"));");
         c.close_with(";");

@@ -396,11 +396,14 @@ fn told(status: u16, message: &str, code: Option<&str>, params: &[Assignment]) -
 }
 
 /// What a step can make a route answer with, besides the success: status and what it means.
-fn step_statuses(service: &Service, route: &Route) -> Vec<(u16, String, bool)> {
+fn step_statuses(project: &Project, service: &Service, route: &Route) -> Vec<(u16, String, bool)> {
     let mut out: Vec<(u16, String, bool)> = vec![];
     for step in &route.steps {
         step.walk(&mut |s| {
             for (status, message) in refused_writes(service, s) {
+                add_status(&mut out, status, message, false);
+            }
+            for (status, message) in refused_by_calls(project, s, &mut vec![]) {
                 add_status(&mut out, status, message, false);
             }
             let found: Option<(u16, String, bool)> = match s {
@@ -589,6 +592,37 @@ fn refused_writes(service: &Service, step: &Step) -> Vec<(u16, String)> {
     out
 }
 
+/// The same for the RPC a step calls, and for those this one calls: its caller answers what a write of its own would.
+/// `seen`: the RPCs already read, which may call each other.
+fn refused_by_calls<'a>(
+    project: &'a Project,
+    step: &'a Step,
+    seen: &mut Vec<(&'a str, &'a str)>,
+) -> Vec<(u16, String)> {
+    let Step::CallRpc {
+        service, method, ..
+    } = step
+    else {
+        return vec![];
+    };
+    let called = (service.as_str(), method.as_str());
+    let Some(target) = project.service(service) else {
+        return vec![];
+    };
+    let Some(rpc) = target.rpc(method).filter(|_| !seen.contains(&called)) else {
+        return vec![];
+    };
+    seen.push(called);
+    let mut out = vec![];
+    for step in &rpc.steps {
+        step.walk(&mut |s| {
+            out.extend(refused_writes(target, s));
+            out.extend(refused_by_calls(project, s, seen));
+        });
+    }
+    out
+}
+
 fn operation(
     project: &Project,
     service: &Service,
@@ -749,7 +783,7 @@ fn operation(
             false,
         ));
     }
-    for (status, text, retry) in step_statuses(service, route) {
+    for (status, text, retry) in step_statuses(project, service, route) {
         match errors.iter_mut().find(|(s, _, _)| *s == status) {
             Some((_, t, r)) => {
                 t.push_str("; ");
@@ -975,6 +1009,59 @@ mod tests {
             }
         }
         assert_eq!(responses(&project)["404"]["description"], "No row matches");
+    }
+
+    #[test]
+    fn the_writes_of_a_called_rpc_are_conflicts_of_the_route() {
+        let mut project = sample::orders();
+        let call = |service: &str, method: &str| -> Step {
+            serde_json::from_value(json!({
+                "type": "callRpc", "id": "call", "service": service, "method": method, "request": [],
+            }))
+            .unwrap()
+        };
+        let conflict = |project: &Project| {
+            let doc = openapi(project, &project.services[0]).unwrap();
+            doc["paths"]["/orders/{order_id}"]["get"]["responses"]["409"]["description"].clone()
+        };
+        let table = project.services[0].tables[0].clone();
+        let mut rpc = project.services[0].rpcs[0].clone();
+        rpc.name = "Copy".into();
+        rpc.steps.clear();
+        project.services[1].rpcs.push(rpc);
+        let route = project.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "get_order")
+            .unwrap();
+        route.steps.insert(0, call("Payments", "Copy"));
+        assert!(conflict(&project).is_null());
+
+        // The RPC writes a value that must be unique, in a table of its service.
+        let mut copies = table;
+        copies.name = "copies".into();
+        copies.foreign_keys.clear();
+        let column = copies.columns[1].name.clone();
+        copies.indexes = vec![
+            serde_json::from_value(
+                json!({ "name": "copies_uq", "columns": [column], "unique": true }),
+            )
+            .unwrap(),
+        ];
+        project.services[1].tables.push(copies);
+        let insert: Step = serde_json::from_value(json!({
+            "type": "sql", "id": "copy", "op": "insert", "table": "copies",
+            "values": [{ "field": column, "value": { "kind": "literal", "value": "x" } }],
+        }))
+        .unwrap();
+        let last = project.services[1].rpcs.last_mut().unwrap();
+        last.steps.push(insert);
+        // Two RPCs that call each other end.
+        last.steps.push(call("Payments", "Copy"));
+        assert_eq!(
+            conflict(&project),
+            "The value is already used (code `DEJA_UTILISE`)"
+        );
     }
 
     #[test]
