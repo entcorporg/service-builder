@@ -1741,11 +1741,42 @@ pub struct Consumer {
     /// are in the same transaction.
     #[serde(default)]
     pub idempotent_on: Option<String>,
+    /// How an event whose handling fails is tried again before it goes to `<topic>.dlq`. Left out: about five minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<ConsumerRetry>,
     /// In a `mta`: the mail this event sends, instead of steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mail: Option<MailRule>,
     #[serde(default)]
     pub steps: Vec<Step>,
+}
+
+/// How a consumer tries an event again. While the database or the network is away the event waits however long it takes, and
+/// an event that is refused (a 4xx, a constraint, bytes that cannot be read) leaves after three quick attempts at most: the
+/// attempts counted here are those of the other errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConsumerRetry {
+    /// Attempts before the event goes to the dead-letter topic, the first one included.
+    pub attempts: u32,
+    /// Wait after the first failure, in milliseconds; it doubles on each following one, give or take a fifth.
+    pub backoff_ms: u64,
+    /// The longest wait between two attempts, in milliseconds.
+    pub max_backoff_ms: u64,
+}
+
+pub const MAX_CONSUMER_ATTEMPTS: u32 = 1000;
+pub const MAX_CONSUMER_BACKOFF_MS: u64 = 3_600_000;
+
+/// The same as `Retry::default()` of the runtime.
+impl Default for ConsumerRetry {
+    fn default() -> Self {
+        Self {
+            attempts: 12,
+            backoff_ms: 500,
+            max_backoff_ms: 60_000,
+        }
+    }
 }
 
 impl Service {

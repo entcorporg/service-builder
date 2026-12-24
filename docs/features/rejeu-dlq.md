@@ -4,7 +4,7 @@
 | --- | --- |
 | Branche | `feature/rejeu-dlq` |
 | Famille | Événements |
-| État | Identifiée, non implémentée |
+| État | Commande et mesures livrées (`docs/ARCHITECTURE.md`, « Reprises et files d'erreurs des consumers ») ; reste la vue dans l'application et le retour d'un consumer à une date |
 | Référence open source | [Kafbat UI](https://github.com/kafbat/kafka-ui) |
 | Licence | Apache-2.0 |
 | Langage d'origine | Java (interface en TypeScript) |

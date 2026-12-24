@@ -9,8 +9,8 @@ use eframe::egui::{self, Frame, Margin, RichText, Sense, Stroke, Ui};
 use sb_app::rename;
 use sb_model::names::{is_pascal_ident, is_snake_ident, is_topic_name};
 use sb_model::{
-    BodyFormat, Consumer, FieldType, HttpMethod, Job, MessageKind, Project, Route, Rpc, Service,
-    ServiceKind,
+    BodyFormat, Consumer, ConsumerRetry, FieldType, HttpMethod, Job, MAX_CONSUMER_ATTEMPTS,
+    MAX_CONSUMER_BACKOFF_MS, MessageKind, Project, Route, Rpc, Service, ServiceKind,
 };
 
 use super::canvas::{Sel, select};
@@ -1129,6 +1129,7 @@ fn consumers(app: &mut App, ui: &mut Ui, project: &Project, si: usize) {
                     topic,
                     group_id: None,
                     idempotent_on: None,
+                    retry: None,
                     mail: None,
                     steps: vec![],
                 });
@@ -1223,6 +1224,7 @@ fn consumer_body(
             }
         });
     }
+    consumer_retry(app, ui, sname, ci, c.retry.unwrap_or_default());
     // The steps of the handler, in place, as in the web version.
     steps_title(ui);
     super::stepcards::steps_box(
@@ -1235,6 +1237,59 @@ fn consumer_body(
             nest: vec![],
         },
     );
+}
+
+/// How the consumer tries an event again. The defaults are not written in the project.
+fn consumer_retry(app: &mut App, ui: &mut Ui, sname: &str, ci: usize, retry: ConsumerRetry) {
+    let max_wait = MAX_CONSUMER_BACKOFF_MS as i64;
+    let mut changed = retry;
+    if let Some(v) = field(
+        ui,
+        "Essais avant la file d’erreurs",
+        "Une panne de la base ou du réseau n’est pas comptée : l’événement attend son retour. Un événement refusé part en trois essais au plus.",
+        |ui| {
+            let max = i64::from(MAX_CONSUMER_ATTEMPTS);
+            number(
+                ui,
+                ("cons-attempts", sname, ci),
+                retry.attempts.into(),
+                1,
+                max,
+            )
+        },
+    ) {
+        changed.attempts = v as u32;
+    }
+    if let Some(v) = field(
+        ui,
+        "Première attente (ms)",
+        "Double à chaque échec, à un cinquième près.",
+        |ui| {
+            number(
+                ui,
+                ("cons-backoff", sname, ci),
+                retry.backoff_ms as i64,
+                1,
+                max_wait,
+            )
+        },
+    ) {
+        changed.backoff_ms = v as u64;
+        changed.max_backoff_ms = changed.max_backoff_ms.max(changed.backoff_ms);
+    }
+    if let Some(v) = field(ui, "Attente la plus longue (ms)", "", |ui| {
+        let value = retry.max_backoff_ms as i64;
+        number(ui, ("cons-max-backoff", sname, ci), value, 1, max_wait)
+    }) {
+        changed.max_backoff_ms = (v as u64).max(changed.backoff_ms);
+    }
+    if changed != retry {
+        app.edit(|p| {
+            if let Some(x) = svc_mut(p, sname).and_then(|s| s.consumers.get_mut(ci)) {
+                x.retry = Some(changed).filter(|r| *r != ConsumerRetry::default());
+            }
+        });
+    }
 }
 
 fn jobs(app: &mut App, ui: &mut Ui, svc: &Service, si: usize) {

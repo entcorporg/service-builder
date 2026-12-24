@@ -116,6 +116,7 @@ pub fn add_mail_event(p: &mut Project, si: usize, topic: &str) {
         topic: topic.into(),
         group_id: None,
         idempotent_on: None,
+        retry: None,
         mail: Some(rule),
         steps: vec![],
     });

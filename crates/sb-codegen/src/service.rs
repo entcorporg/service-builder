@@ -320,7 +320,7 @@ fn cargo_toml(project: &Project, service: &Service) -> String {
     if service.uses_pdf() {
         features.push("\"pdf\"");
     }
-    if measures(project, service) {
+    if exports_metrics(project, service) {
         let pushes = project.metrics.exporters.iter().any(|e| {
             matches!(
                 e,
@@ -439,6 +439,12 @@ pub(crate) fn measures(project: &Project, service: &Service) -> bool {
     !project.metrics.exporters.is_empty() && !service.measured_steps().is_empty()
 }
 
+/// Whether the service starts the exporters: it measures steps, or it has consumers, whose dead-letter topics are measured.
+pub(crate) fn exports_metrics(project: &Project, service: &Service) -> bool {
+    measures(project, service)
+        || (!project.metrics.exporters.is_empty() && !service.consumers.is_empty())
+}
+
 /// Where Prometheus scrapes the service when `METRICS_PORT` says nothing else: 9464 and up, one port per service, so
 /// that the services of a project run side by side on one machine.
 pub(crate) fn metrics_port(project: &Project, service: &Service) -> u16 {
@@ -468,8 +474,14 @@ fn main_rs(
     c.blank();
     c.line("#[tokio::main]");
     c.open("async fn main() -> anyhow::Result<()>");
+    if !service.consumers.is_empty() {
+        c.line("// `<service> dlq ...`: the events its consumers gave up on. Nothing else starts then.");
+        c.open("if eda_runtime::dead_letters::command(&transport::kafka::sources()).await?");
+        c.line("return Ok(());");
+        c.close();
+    }
     c.line("eda_runtime::init_tracing();");
-    if measures(project, service) {
+    if exports_metrics(project, service) {
         let mut exporters = project.metrics.exporters.clone();
         exporters.sort();
         exporters.dedup();
@@ -477,7 +489,7 @@ fn main_rs(
             .iter()
             .map(|e| format!("eda_runtime::metrics::Exporter::{e:?}"))
             .collect();
-        c.line("// The measured steps (`metric`): where their numbers go.");
+        c.line("// What is measured (the steps with a `metric`, the dead-letter topics): where the numbers go.");
         c.line(format!(
             "eda_runtime::metrics::init({:?}, &[{}], {});",
             service.name,
@@ -1304,6 +1316,9 @@ fn kafka_rs(project: &Project, service: &Service) -> String {
         c.line("// The events handled are remembered for a week, then forgotten.");
         c.line("eda_runtime::dedup::spawn_purge(ctx.db.clone());");
     }
+    if exports_metrics(project, service) {
+        c.line("eda_runtime::dead_letters::watch(&config.brokers, &sources());");
+    }
     let mut first = true;
     for consumer in &service.consumers {
         let Some(topic) = project.topic(&consumer.topic) else {
@@ -1322,10 +1337,11 @@ fn kafka_rs(project: &Project, service: &Service) -> String {
         c.line("let brokers = config.brokers.clone();");
         c.open("tokio::spawn(async move");
         c.open(format!(
-            "let result = eda_runtime::consume::<pb::{}, _, _>(&brokers, {:?}, topics::{}, move |event|",
+            "let result = eda_runtime::consume::<pb::{}, _, _>(&brokers, {:?}, topics::{}, {}, move |event|",
             topic.message,
             group_id(service, consumer),
-            topic_const(&topic.name)
+            topic_const(&topic.name),
+            retry_expr(consumer)
         ));
         c.line("let ctx = ctx.clone();");
         c.line(format!(
@@ -1343,7 +1359,41 @@ fn kafka_rs(project: &Project, service: &Service) -> String {
         c.close();
     }
     c.close();
+    c.blank();
+    c.line("/// The topics consumed, for the commands and the measures of their dead letters (`eda_runtime::dead_letters`).");
+    c.open("pub fn sources() -> Vec<eda_runtime::dead_letters::Source>");
+    c.line("vec![");
+    for source in dead_letter_sources(project, service) {
+        c.line(format!("    {source},"));
+    }
+    c.line("]");
+    c.close();
     c.finish()
+}
+
+/// `Source::of::<...>(...)` for each consumer of the service.
+pub(crate) fn dead_letter_sources(project: &Project, service: &Service) -> Vec<String> {
+    let source = |c: &sb_model::Consumer| {
+        let topic = project.topic(&c.topic)?;
+        Some(format!(
+            "eda_runtime::dead_letters::Source::of::<pb::{}>(topics::{}, {:?})",
+            topic.message,
+            topic_const(&topic.name),
+            group_id(service, c)
+        ))
+    };
+    service.consumers.iter().filter_map(source).collect()
+}
+
+/// How a consumer tries again: the settings of its `retry`, or those of the runtime.
+pub(crate) fn retry_expr(consumer: &sb_model::Consumer) -> String {
+    match &consumer.retry {
+        Some(r) => format!(
+            "eda_runtime::Retry::new({}, {}, {})",
+            r.attempts, r.backoff_ms, r.max_backoff_ms
+        ),
+        None => "eda_runtime::Retry::default()".into(),
+    }
 }
 
 /// Whether the keys of tokens travel by a topic for this service: it publishes its own, or reads those of another.
@@ -3441,6 +3491,7 @@ fn consumer_flows_rs(
             c.reads_only = false;
             begin(&mut c, service, true);
             c.kept = true;
+            c.idempotent = true;
             // Recorded in this transaction: a handling that fails leaves no trace, and the retry does the work.
             c.open(format!(
                 "if !eda_runtime::dedup::first_time(&mut tx, {:?}, &input.{field}.to_string()).await?",
@@ -3475,6 +3526,7 @@ fn consumer_flows_rs(
             c.close();
         }
         commit(&mut c, service);
+        c.idempotent = false;
         c.line("Ok(())");
         c.close();
         let sql = std::mem::take(&mut c.sql);
@@ -6564,6 +6616,16 @@ fn on_fail_lines(
         publish_lines(c, project, scope, &publish.topic, &publish.payload)?;
         commit_tx(c);
         (c.tx_open, c.paused, c.placed) = (open, paused, placed);
+        if c.idempotent {
+            // The record of the event was committed with it: the event is handled. An error would send to the dead-letter
+            // topic an event that is noted as done, and that a replay would skip.
+            c.line(format!(
+                "tracing::warn!(\"refused, `{}` tells it: {{:#}}\", {default_error});",
+                publish.topic
+            ));
+            c.line("return Ok(());");
+            return Ok(());
+        }
     }
     match &on_fail.fail {
         Some(fail) => {

@@ -467,9 +467,14 @@ fn a_measured_step_is_timed_and_the_service_starts_the_exporters_of_the_project(
         "{main}"
     );
     assert!(text(&files, "services/orders/Cargo.toml").contains("\"metrics-push\""));
-    // The second service measures nothing: it starts nothing and builds nothing more.
-    assert!(!text(&files, &format!("{PAYMENTS}/main.rs")).contains("metrics"));
-    assert!(!text(&files, "services/payments/Cargo.toml").contains("metrics"));
+    // The second service measures no step, but it has a consumer, whose dead-letter topic is measured.
+    assert!(text(&files, &format!("{PAYMENTS}/main.rs")).contains("eda_runtime::metrics::init("));
+    // Without one, it starts nothing and builds nothing more.
+    let mut alone = p.clone();
+    alone.services[1].consumers.clear();
+    let without = generate(&alone).unwrap();
+    assert!(!text(&without, &format!("{PAYMENTS}/main.rs")).contains("metrics"));
+    assert!(!text(&without, "services/payments/Cargo.toml").contains("metrics"));
     assert!(
         text(&files, "runtime/src/lib.rs")
             .contains("#[cfg(feature = \"metrics\")]\npub mod metrics;")

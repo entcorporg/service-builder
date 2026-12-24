@@ -446,6 +446,7 @@ pub fn connect(p: &mut Project, from: Id, to: Id) -> Result<String, String> {
                     topic: topic.clone(),
                     group_id: None,
                     idempotent_on: None,
+                    retry: None,
                     mail: None,
                     steps: vec![],
                 });

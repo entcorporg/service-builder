@@ -517,6 +517,7 @@ pub fn orders() -> Project {
             group_id: None,
             // Kafka delivers at least once: an order is approved once, however many times it arrives.
             idempotent_on: Some("order_id".into()),
+            retry: None,
             mail: None,
             steps: vec![
                 Step::Let {
@@ -592,6 +593,7 @@ pub fn orders() -> Project {
                 topic: "payments.completed".into(),
                 group_id: None,
                 idempotent_on: None,
+                retry: None,
                 mail: None,
                 steps: vec![Step::Log {
                     id: "n1".into(),
@@ -604,7 +606,8 @@ pub fn orders() -> Project {
                 name: "on_payment_failed".into(),
                 topic: "payments.failed".into(),
                 group_id: None,
-                idempotent_on: None,
+                idempotent_on: Some("order_id".into()),
+                retry: None,
                 mail: None,
                 steps: vec![
                     Step::CallRpc {
@@ -4644,6 +4647,7 @@ pub fn add_mailer(p: &mut Project) {
             topic: "accounts.registered".into(),
             group_id: None,
             idempotent_on: None,
+            retry: None,
             mail: Some(MailRule {
                 recipient: "email".into(),
                 optional_recipient: false,

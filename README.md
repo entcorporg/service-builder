@@ -67,7 +67,8 @@ Pour compiler : un toolchain C/C++, `cmake`, `pkg-config` et les en-têtes OpenS
 (`sudo apt install build-essential cmake pkg-config libssl-dev`).
 
 Garanties de livraison : les consumers sont **at-least-once** (l'offset est validé après le handler). Un
-message qui échoue 3 fois, ou qui n'est pas décodable, est écrit sur `<topic>.dlq`. Écrivez des handlers idempotents.
+message attend tant que la base ou le réseau manque ; refusé, illisible ou en échec répété, il est écrit sur `<topic>.dlq`, que
+`<service> dlq list|show|replay|discard` permet de traiter. Écrivez des handlers idempotents (`idempotentOn`).
 
 ## Installer, versions
 

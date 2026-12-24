@@ -511,6 +511,8 @@ async fn park(producer: &Producer, event: &Event, attempts: u32, error: &str, tr
         .await;
     if let Err(e) = &result {
         tracing::error!("outbox: cannot publish to {topic}.dlq: {e:#}; will retry");
+    } else {
+        crate::dead_letters::count_parked(topic, crate::dead_letters::OUTBOX_GROUP);
     }
     result.is_ok()
 }

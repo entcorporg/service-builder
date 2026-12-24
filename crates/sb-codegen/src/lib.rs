@@ -398,6 +398,7 @@ mod tests {
                 "runtime/src/csv.rs",
                 "runtime/src/currencies.rs",
                 "runtime/src/db.rs",
+                "runtime/src/dead_letters.rs",
                 "runtime/src/dedup.rs",
                 "runtime/src/fields.rs",
                 "runtime/src/flags.rs",
@@ -416,6 +417,7 @@ mod tests {
                 "runtime/src/rate_limit.rs",
                 "runtime/src/refresh.rs",
                 "runtime/src/resilience.rs",
+                "runtime/src/retry.rs",
                 "runtime/src/s3.rs",
                 "runtime/src/sequence.rs",
                 "runtime/src/short_id.rs",
@@ -431,6 +433,7 @@ mod tests {
                 "services/notifications/src/app/config.rs",
                 "services/notifications/src/app/ctx.rs",
                 "services/notifications/src/app/mod.rs",
+                "services/notifications/src/app/schema.rs",
                 "services/notifications/src/flows/consumers.rs",
                 "services/notifications/src/flows/mod.rs",
                 "services/notifications/src/main.rs",
@@ -764,6 +767,7 @@ mod tests {
                 .contains("crate::app::schema::apply(&db)")
         );
         // Services without a table, and without an idempotent consumer, get nothing.
+        let files = generate(&without_idempotent_notifications()).unwrap();
         assert!(
             !files
                 .iter()
@@ -1031,6 +1035,7 @@ mod tests {
             topic: "orders.created".into(),
             group_id: None,
             idempotent_on: Some("order_id".into()),
+            retry: None,
             mail: None,
             steps: vec![Step::Branch {
                 id: "rm0".into(),
@@ -1892,6 +1897,15 @@ mod tests {
         assert!(!file(&plain, "services/orders/src/main.rs").contains("scheduler"));
     }
 
+    fn without_idempotent_notifications() -> Project {
+        let mut p = sample::orders();
+        p.services[2]
+            .consumers
+            .iter_mut()
+            .for_each(|c| c.idempotent_on = None);
+        p
+    }
+
     #[test]
     fn an_idempotent_consumer_records_its_events_in_its_transaction() {
         let files = generate(&sample::orders()).unwrap();
@@ -1919,6 +1933,7 @@ mod tests {
                 .contains("eda_runtime::dedup::spawn_purge(ctx.db.clone());")
         );
         // A consumer that does not ask for it keeps its flow as it was.
+        let files = generate(&without_idempotent_notifications()).unwrap();
         let other = file(&files, "services/notifications/src/flows/consumers.rs");
         assert!(!other.contains("dedup"));
         assert!(!file(&files, "services/notifications/src/transport/kafka.rs").contains("dedup"));

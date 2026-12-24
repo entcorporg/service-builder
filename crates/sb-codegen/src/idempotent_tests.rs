@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::generate;
-use sb_model::Project;
+use sb_model::{Project, sample};
 
 /// A service that keeps the name of the articles in its lines, and follows the topic that renames them with these steps.
 fn project(steps: Value) -> Project {
@@ -159,4 +159,73 @@ fn a_consumer_that_is_not_idempotent_has_no_record_to_relax() {
 fn keeps_a_marks_export() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/export-marks");
     crate::write_to_dir(&generate(&project(json!([rename("s1")]))).unwrap(), &dir).unwrap();
+}
+
+#[test]
+fn a_consumer_tries_again_as_it_says_and_the_service_answers_for_its_dead_letters() {
+    let mut p = sample::orders();
+    p.metrics.exporters = vec![sb_model::MetricsExporter::Prometheus];
+    let get = |p: &Project, path: &str| {
+        let files = generate(p).unwrap();
+        files
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap()
+            .content
+            .clone()
+    };
+    let kafka = "services/payments/src/transport/kafka.rs";
+    let code = get(&p, kafka);
+    assert!(
+        code.contains("topics::ORDERS_CREATED, eda_runtime::Retry::default(), move |event|"),
+        "{code}"
+    );
+    assert!(code.contains("eda_runtime::dead_letters::Source::of::<pb::OrderCreated>(topics::ORDERS_CREATED, \"payments-on_order_created\")"), "{code}");
+    p.services[1].consumers[0].retry = Some(sb_model::ConsumerRetry {
+        attempts: 4,
+        backoff_ms: 200,
+        max_backoff_ms: 5_000,
+    });
+    assert!(get(&p, kafka).contains("eda_runtime::Retry::new(4, 200, 5000)"));
+    // It measures no step, but it has a dead-letter topic to measure.
+    let main = get(&p, "services/payments/src/main.rs");
+    let at = |s: &str| main.find(s).unwrap_or_else(|| panic!("{s}\n{main}"));
+    assert!(at("dead_letters::command(") < at("metrics::init("));
+    assert!(get(&p, "services/payments/Cargo.toml").contains("\"metrics\""));
+    // A service without consumers has none of it.
+    assert!(!get(&p, "services/orders/src/main.rs").contains("dead_letters"));
+}
+
+/// What `onFail` publishes is committed with the record of the event: an error after that would park an event noted as done.
+#[test]
+fn a_refusal_told_by_an_event_is_a_handling() {
+    let refuse = |idempotent: bool| {
+        let mut p = sample::orders();
+        let consumer = &mut p.services[1].consumers[0];
+        consumer.idempotent_on = idempotent.then(|| "order_id".into());
+        consumer.steps = vec![
+            serde_json::from_value(serde_json::json!({
+                "type": "verifyPassword", "id": "v", "bind": "ok", "password": {"kind": "path", "path": "input.order_id"},
+                "stored": {"kind": "path", "path": "input.order_id"},
+                "onFail": {
+                    "publish": {"topic": "payments.failed", "payload": []},
+                    "fail": {"status": 409, "message": "no"},
+                },
+            }))
+            .unwrap(),
+        ];
+        let files = generate(&p).unwrap();
+        let path = "services/payments/src/flows/consumers.rs";
+        files
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap()
+            .content
+            .clone()
+    };
+    let code = refuse(true);
+    let after = &code[code.find("PAYMENTS_FAILED").unwrap()..];
+    assert!(!after.contains("return Err("), "{after}");
+    assert!(after.contains("return Ok(());"), "{after}");
+    assert!(refuse(false).contains("return Err(error.into());"));
 }

@@ -186,7 +186,7 @@ flowchart LR
   à installer. Les noms de topics deviennent des constantes (`topics::ORDERS_CREATED`).
 - **Runtime** (`crates/sb-codegen/templates/runtime`) : écrit tel quel dans chaque export. Il contient tout ce qui
   n'a pas à varier : producer idempotent, création des topics au démarrage (avec attente du broker),
-  `consume()` at-least-once avec 3 essais puis DLQ, et l'[outbox](#persistance-et-outbox).
+  `consume()` at-least-once avec [reprises et DLQ](#reprises-et-files-derreurs-des-consumers), et l'[outbox](#persistance-et-outbox).
 - **Un service = un binaire**, organisé par responsabilité :
 
   ```
@@ -1365,6 +1365,66 @@ s'arrête : l'événement est ignoré.
 - Les tests d'intégration du module `eda_runtime::dedup` sont livrés dans le workspace généré ; ils demandent une base :
   `EDA_TEST_DATABASE_URL=postgres://… cargo test -p eda-runtime -- --ignored`.
 
+- Un refus dont l'`onFail` publie un événement est **un traitement** pour un consumer idempotent : l'événement publié et
+  l'enregistrement partent dans le même commit, et le flow rend `Ok`. Rendre l'erreur enverrait en file d'erreurs un événement
+  noté comme traité, que le rejeu sauterait.
+- `W_CONSUMER_NOT_IDEMPOTENT` : un consumer sans `idempotentOn` qui fait autre chose qu'écrire dans le journal.
+
+### Reprises et files d'erreurs des consumers
+
+Ce que devient un événement dont le traitement échoue dépend de l'erreur (`eda_runtime::retry::kind_of`, lu dans toute la chaîne
+de causes) :
+
+| Erreur | Exemples | Ce que fait le consumer |
+| --- | --- | --- |
+| **passagère** | base injoignable ou qui démarre, pas de connexion à temps, verrou mortel, `statement_timeout`, `503`/`504`, service appelé par `callRpc` absent, `httpCall` sans réponse ou `429`/`502`/`503`/`504` | la partition est suspendue, l'événement réessayé **sans limite**, au plus 10 s entre deux essais |
+| **refus** | illisible (un seul essai), `4xx` d'un `fail` ou d'une vérification, contrainte violée, valeur invalide | trois essais au plus en 1,5 s, puis `<topic>.dlq` |
+| **autre** | bogue, erreur interne d'un RPC, `429` d'un quota | `retry.attempts` essais, puis `<topic>.dlq` |
+
+```json
+{ "name": "reserver", "topic": "commande.engagee", "idempotentOn": "event_id",
+  "retry": { "attempts": 12, "backoffMs": 500, "maxBackoffMs": 60000 } }
+```
+
+Ce sont les valeurs par défaut (environ cinq minutes) : l'attente double à chaque échec jusqu'à `maxBackoffMs`, à un cinquième
+près. `retry` ne règle que les deux dernières lignes du tableau et le départ de la première ; les essais passagers ne sont pas
+comptés contre l'événement. Bornes : 1 à 1000 essais, attente d'une heure au plus (`E_CONSUMER_RETRY`).
+
+- **Ordre.** Seule la partition de l'événement attend (`pause`), les autres avancent. Kafka reste interrogé pendant l'attente :
+  le consumer ne sort pas de son groupe, même après `max.poll.interval.ms` (5 min). À un rééquilibrage, l'attente est oubliée et
+  le nouveau détenteur reprend à la position validée, donc à cet événement.
+- **Un événement qui échoue par un bogue retient sa partition** le temps de ses essais. Baisser `attempts` si le débit compte
+  plus que la patience.
+- **En file d'erreurs**, l'événement garde sa clé, ses octets et son `traceparent`, avec les en-têtes `x-origin: consumer`,
+  `x-topic`, `x-partition`, `x-offset`, `x-group`, `x-attempts`, `x-error`, `x-failed-at`. `x-error` donne la nature de l'erreur
+  (`database error 23503 (constraint …)`, `refused: 409 CODE`), **jamais son texte**, qui peut citer l'événement : le texte est
+  dans le journal, sous le même identifiant de trace.
+
+**Mesures** (projet avec un exporteur, voir *Mesures* ; un service qui a un consumer démarre alors `/metrics` même sans étape
+mesurée ; le mailer les ajoute aux siennes) : `sb_dlq_messages_total{topic,group}` compte ce que ce processus a mis en file
+d'erreurs (`group="outbox"` pour ce que l'outbox n'a pas pu publier), `sb_dlq_waiting_messages{topic,group}` ce qui y attend et
+`sb_dlq_oldest_message_age_seconds{topic,group}` l'âge du plus ancien (0 : rien). Les deux dernières sont lues dans Kafka toutes
+les 30 s par chaque réplica : prendre leur `max`, pas leur somme.
+
+**Commande** : le binaire du service, avec `KAFKA_BROKERS`, sans démarrer le service ni toucher sa base.
+
+```sh
+docker compose exec stock /opt/services/stock dlq list
+… dlq show commande.engagee/2/0
+… dlq replay commande.engagee/2/0 --dry-run      # puis sans --dry-run
+… dlq replay --all --group stock-reserver
+… dlq discard commande.engagee/2/0               # réglé sans être rejoué
+```
+
+- L'événement est republié sur son topic d'origine avec `x-replay-group` : **les autres groupes le sautent**. Il faut donc que
+  tous les services qui écoutent ce topic aient été exportés avec cette version ; un consumer plus ancien le traiterait aussi.
+- Rien ne s'efface d'un topic : un événement rejoué ou écarté est réglé par un enregistrement écrit après lui dans la même
+  partition (`x-settled`). Il n'y a ni table ni position à garder.
+- **Rejeu et idempotence** : l'enregistrement de `processed_events` est annulé avec la transaction qui échoue, donc un événement
+  en file d'erreurs n'y est pas et son rejeu le traite. Rejoué deux fois, il ne l'est qu'une.
+- Un événement rejoué passe **après** les suivants de sa clé, déjà traités.
+- La file d'erreurs a la rétention du broker (7 jours par défaut) : un événement plus vieux est perdu. Alerter sur son âge.
+
 ### Service mail (MTA)
 
 Un service peut être **prêt à l'emploi** (`kind: "mta"`, tuile « Service mail » de la palette) : un agent de transfert de
@@ -1397,7 +1457,7 @@ au lieu d'être une erreur), le champ qui **identifie** l'événement, et quoi f
 `topicAndRecipient`, `reject`), éventuellement un champ « entreprise » (l'expéditeur s'affiche `entreprise via <nom>`) et un
 champ `Reply-To`. La clé de déduplication est `topic:identité` ; elle est **unique** dans la file : un événement redélivré par
 Kafka (au moins une fois) ne part qu'une fois, un autre événement du même topic part. Un événement sans adresse ou sans
-identité exigée échoue, est retenté puis **parqué sur `<topic>.dlq`** au lieu de bloquer la partition. L'événement est lu
+identité exigée est refusé, et **parqué sur `<topic>.dlq`** en trois essais au plus au lieu de bloquer la partition. L'événement est lu
 comme le JSON de son schéma (les contrats dérivent `serde` pour ces messages), donc un champ `timestamp` n'y est pas encore
 permis (`E_MTA_EVENT_FIELD`).
 

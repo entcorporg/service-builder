@@ -170,6 +170,7 @@ pub fn generate(project: &Project, service: &Service) -> Result<Vec<GeneratedFil
             "src/core/consumer.rs" => content
                 .replace("::TOPICS::", &topics_const(project, service))
                 .replace("::SPAWN::", &spawn_consumers(project, service))
+                .replace("::SOURCES::", &dead_letter_sources(project, service))
                 .replace("::TESTS::", &field_tests(project, service)),
             "src/seed.rs" => content.replace("::SEED::", &seed(service)),
             "src/mail_failure.rs" => content.replace("::TOPIC::", &mail_failure(project, service)),
@@ -279,16 +280,24 @@ fn topics_const(project: &Project, service: &Service) -> String {
     )
 }
 
+fn dead_letter_sources(project: &Project, service: &Service) -> String {
+    crate::service::dead_letter_sources(project, service)
+        .iter()
+        .map(|source| format!("        {source},\n"))
+        .collect()
+}
+
 fn spawn_consumers(project: &Project, service: &Service) -> String {
     let mut out = String::new();
     for (c, topic, _) in consumers(project, service) {
         let konst = topic_const(&topic.name);
         out.push_str(&format!(
-            "    // `{topic_name}` ({message}): un mail par événement\n    {{\n        let (brokers, db) = (brokers.to_string(), db.clone());\n        tasks.push(tokio::spawn(async move {{\n            let result = eda_runtime::consume::<pb::{message}, _, _>(&brokers, {group:?}, topics::{konst}, move |event| {{\n                let db = db.clone();\n                async move {{ enqueue_event(&db, topics::{konst}, &event).await }}\n            }})\n            .await;\n            if let Err(e) = result {{\n                tracing::error!(\"consumer {name} stopped: {{e:#}}\");\n            }}\n        }}));\n    }}\n",
+            "    // `{topic_name}` ({message}): un mail par événement\n    {{\n        let (brokers, db) = (brokers.to_string(), db.clone());\n        tasks.push(tokio::spawn(async move {{\n            let result = eda_runtime::consume::<pb::{message}, _, _>(&brokers, {group:?}, topics::{konst}, {retry}, move |event| {{\n                let db = db.clone();\n                async move {{ enqueue_event(&db, topics::{konst}, &event).await }}\n            }})\n            .await;\n            if let Err(e) = result {{\n                tracing::error!(\"consumer {name} stopped: {{e:#}}\");\n            }}\n        }}));\n    }}\n",
             topic_name = topic.name,
             message = topic.message,
             group = crate::service::group_id(service, c),
             name = c.name,
+            retry = crate::service::retry_expr(c),
         ));
     }
     out

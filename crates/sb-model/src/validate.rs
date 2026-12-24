@@ -1110,6 +1110,19 @@ impl<'a> Checker<'a> {
                         format!("`{g}` is not a valid consumer group id"),
                     );
                 }
+                if let Some(r) = &c.retry
+                    && !((1..=MAX_CONSUMER_ATTEMPTS).contains(&r.attempts)
+                        && (1..=r.max_backoff_ms).contains(&r.backoff_ms)
+                        && r.max_backoff_ms <= MAX_CONSUMER_BACKOFF_MS)
+                {
+                    self.error(
+                        "E_CONSUMER_RETRY",
+                        format!("{cp}/retry"),
+                        format!(
+                            "a consumer makes 1 to {MAX_CONSUMER_ATTEMPTS} attempts, and waits from `backoffMs` (at least 1) to `maxBackoffMs` (at most {MAX_CONSUMER_BACKOFF_MS}, an hour)"
+                        ),
+                    );
+                }
                 let Some(topic) = p.topic(&c.topic) else {
                     self.error(
                         "E_UNKNOWN_TOPIC",
@@ -1140,6 +1153,15 @@ impl<'a> Checker<'a> {
                 }
                 if let Some(field) = &c.idempotent_on {
                     self.idempotent_field(&format!("{cp}/idempotentOn"), &topic.message, field);
+                } else if c.steps.iter().any(|s| !matches!(s, Step::Log { .. })) {
+                    self.warn(
+                        "W_CONSUMER_NOT_IDEMPOTENT",
+                        format!("{cp}/idempotentOn"),
+                        format!(
+                            "consumer `{}` has no `idempotentOn`: Kafka can deliver an event twice, and an event replayed from `{}.dlq` is handled whatever was done before; name the field that identifies the event",
+                            c.name, topic.name
+                        ),
+                    );
                 }
                 let env = Env {
                     service: s,
@@ -11693,6 +11715,54 @@ mod tests {
         svc.routes.clear();
         svc.consumers.clear();
         assert!(!validate(&p).iter().any(|d| d.code == "W_EMPTY_SERVICE"));
+    }
+
+    #[test]
+    fn a_consumer_that_acts_and_names_no_identity_is_warned_about() {
+        let mut p = sample::orders();
+        p.services[1].consumers[0].idempotent_on = None;
+        let found: Vec<_> = validate(&p).into_iter().map(|d| (d.code, d.path)).collect();
+        assert_eq!(
+            found,
+            [(
+                "W_CONSUMER_NOT_IDEMPOTENT".to_string(),
+                "/services/1/consumers/0/idempotentOn".to_string()
+            )]
+        );
+        // One that only writes to the log has nothing to do twice.
+        p.services[1].consumers[0].steps = vec![Step::Log {
+            id: "l1".into(),
+            level: LogLevel::Info,
+            message: "seen".into(),
+            metric: None,
+        }];
+        assert!(
+            !validate(&p)
+                .iter()
+                .any(|d| d.code == "W_CONSUMER_NOT_IDEMPOTENT")
+        );
+    }
+
+    #[test]
+    fn the_retry_of_a_consumer_is_bounded() {
+        let with = |retry: &str| {
+            let mut p = sample::orders();
+            p.services[1].consumers[0].retry = Some(serde_json::from_str(retry).unwrap());
+            errors(&p).contains(&"E_CONSUMER_RETRY".to_string())
+        };
+        assert!(!with("{}"));
+        assert!(!with(
+            r#"{"attempts":1,"backoffMs":100,"maxBackoffMs":100}"#
+        ));
+        for bad in [
+            r#"{"attempts":0}"#,
+            r#"{"attempts":1001}"#,
+            r#"{"backoffMs":0}"#,
+            r#"{"backoffMs":60001}"#,
+            r#"{"maxBackoffMs":3600001}"#,
+        ] {
+            assert!(with(bad), "{bad}");
+        }
     }
 
     #[test]

@@ -160,6 +160,7 @@ pub fn render() -> (&'static str, Vec<u8>) {
     TextEncoder::new()
         .encode(&prometheus::gather(), &mut buffer)
         .unwrap_or_default();
+    buffer.extend_from_slice(eda_runtime::dead_letters::prometheus().as_bytes());
     ("text/plain; version=0.0.4; charset=utf-8", buffer)
 }
 

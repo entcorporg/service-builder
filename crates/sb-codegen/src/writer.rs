@@ -21,6 +21,8 @@ pub struct Code {
     /// Whether the handler being written may have written, or locked, at this point of its code: its transaction stays open
     /// from there to its commit.
     pub kept: bool,
+    /// Whether the handler being written records its event with its effects (`idempotentOn`).
+    pub idempotent: bool,
     /// Whether the handler being written notes in `__changed` what its run leaves behind, the record of its event apart: an
     /// idempotent consumer, one of whose runs at least may leave nothing.
     pub notes_changes: bool,

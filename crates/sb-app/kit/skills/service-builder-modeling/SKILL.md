@@ -31,7 +31,7 @@ A `standard` service holds:
 | `rpcs` | gRPC methods, `request` and `response` being `proto` messages, called by other services (`callRpc`) |
 | `routes` | HTTP endpoints for the front: `method`, `path`, `request`/`response` (`api` messages), `status` |
 | `tables` | The service's own database: columns, primary key, `uniques`, `indexes`, `foreignKeys`, optional `tenantColumn` and `softDelete` |
-| `consumers` | React to a topic; `idempotentOn` names the field a redelivery is recognised by |
+| `consumers` | React to a topic; `idempotentOn` names the field a redelivery is recognised by. Database or network away: the event waits, without limit. Refused (`fail` 4xx, constraint): `<topic>.dlq` after 3 quick attempts. Other errors: `retry` `{attempts: 12, backoffMs: 500, maxBackoffMs: 60000}` (the defaults). `<service binary> dlq list\|show\|replay\|discard` deals with what is in the dead-letter topic |
 | `jobs` | Run every `everySecs` seconds |
 | `fragments` | Named step sequences shared by the handlers of the service (`include`) |
 

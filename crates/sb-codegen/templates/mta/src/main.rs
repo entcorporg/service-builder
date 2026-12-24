@@ -18,6 +18,11 @@ async fn main() -> Result<()> {
 
     dotenvy::from_path(concat!(env!("CARGO_MANIFEST_DIR"), "/.env")).ok();
 
+    // `mta dlq ...` : les événements abandonnés. Rien d'autre ne démarre alors.
+    if eda_runtime::dead_letters::command(&consumer::sources()).await? {
+        return Ok(());
+    }
+
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()

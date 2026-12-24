@@ -8,6 +8,7 @@ pub mod crypto;
 pub mod csv;
 pub mod currencies;
 pub mod db;
+pub mod dead_letters;
 pub mod dedup;
 pub mod fields;
 #[cfg(feature = "http-client")]
@@ -39,6 +40,7 @@ pub mod sequence;
 #[cfg(feature = "short-id")]
 pub mod short_id;
 pub mod resilience;
+pub mod retry;
 #[cfg(feature = "s3")]
 pub mod s3;
 #[cfg(feature = "time-zones")]
@@ -52,6 +54,7 @@ pub mod webauthn;
 pub mod webhook;
 
 pub use outbox::{WritePlace, connect as connect_database, write_place};
+pub use retry::Retry;
 
 pub mod http {
     //! What a flow returns to pick the status of an HTTP answer:
@@ -66,6 +69,8 @@ pub mod http {
         pub retry_after: Option<u64>,
         /// A stable machine code (`STOCK_INSUFFISANT`) the client can branch on.
         pub code: Option<String>,
+        /// What it depends on was not there: a consumer waits for it (see `retry`) instead of giving up on its event.
+        pub passing: bool,
     }
 
     impl HttpError {
@@ -75,7 +80,13 @@ pub mod http {
                 message: message.into(),
                 retry_after: None,
                 code: None,
+                passing: false,
             }
+        }
+
+        pub fn passing(mut self) -> Self {
+            self.passing = true;
+            self
         }
 
         pub fn with_code(mut self, code: impl Into<String>) -> Self {
@@ -416,21 +427,22 @@ pub mod http {
     }
 }
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
-use rdkafka::message::{Header, Headers as _, Message as _, OwnedHeaders};
+use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer, ConsumerContext, Rebalance, StreamConsumer};
+use rdkafka::message::{Header, Message as _, OwnedHeaders, OwnedMessage};
+use rdkafka::{Offset, TopicPartitionList};
+use tokio::time::Instant;
 use tracing::Instrument as _;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::types::RDKafkaErrorCode;
-
-/// Attempts a handler gets before the record is parked on the dead-letter topic.
-const MAX_ATTEMPTS: u32 = 3;
 
 pub fn init_tracing() {
     use tracing_subscriber::EnvFilter;
@@ -534,7 +546,22 @@ impl Producer {
         payload: &[u8],
         headers: &[(&str, &str)],
     ) -> Result<()> {
+        self.publish_to(topic, None, key, payload, headers).await
+    }
+
+    /// Like [`Producer::publish_bytes_with_headers`], to a partition chosen here rather than by the key.
+    pub(crate) async fn publish_to(
+        &self,
+        topic: &str,
+        partition: Option<i32>,
+        key: Option<&[u8]>,
+        payload: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<()> {
         let mut record: FutureRecord<'_, [u8], [u8]> = FutureRecord::to(topic).payload(payload);
+        if let Some(partition) = partition {
+            record = record.partition(partition);
+        }
         if let Some(key) = key {
             record = record.key(key);
         }
@@ -556,10 +583,13 @@ impl Producer {
 
 /// Consumes `topic` forever, decoding each record as `M` and calling `handler`.
 ///
-/// Delivery is at-least-once: the offset is committed after the handler succeeded, or
-/// after the record was parked on `<topic>.dlq` once `MAX_ATTEMPTS` attempts failed
-/// (or when it cannot be decoded). If the dead-letter publish itself fails it is retried
-/// until it succeeds. Make handlers idempotent.
+/// Delivery is at-least-once: the offset is committed after the handler succeeded, or after the record was parked on
+/// `<topic>.dlq` (see [`dead_letters`]). If the dead-letter publish itself fails it is retried until it succeeds. Make
+/// handlers idempotent.
+///
+/// A record whose handler fails is tried again as `retry` says, for as long as what is wrong is not the record itself
+/// ([`retry::Kind`]). Meanwhile its partition is paused, so that its events stay in order; the others go on, and Kafka is
+/// still polled: however long the wait, the consumer keeps its place in the group.
 ///
 /// Each record is handled in the trace its `traceparent` header names (a new one without it): the logs of the handler
 /// carry its `trace_id`, and so do the events it queues. A parked record keeps the header.
@@ -567,91 +597,187 @@ pub async fn consume<M, F, Fut>(
     brokers: &str,
     group_id: &str,
     topic: &str,
+    retry: Retry,
     handler: F,
 ) -> Result<()>
 where
-    M: prost::Message + Default + Clone,
+    M: prost::Message + Default,
     F: Fn(M) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let consumer: StreamConsumer = ClientConfig::new()
+    let consumer: StreamConsumer<Partitions> = ClientConfig::new()
         .set("bootstrap.servers", brokers)
         .set("group.id", group_id)
         .set("enable.auto.commit", "false")
         .set("auto.offset.reset", "earliest")
-        .create()
+        .create_with_context(Partitions::default())
         .context("cannot create Kafka consumer")?;
     consumer.subscribe(&[topic])?;
+    dead_letters::register(topic, group_id);
     let dlq = Producer::new(brokers)?;
-    let dlq_topic = format!("{topic}.dlq");
     tracing::info!("consuming {topic} as group {group_id}");
 
+    // The records that wait for their next attempt, one per paused partition.
+    let mut held: HashMap<i32, Held> = HashMap::new();
+    let mut handed_out = consumer.context().changes();
     loop {
-        let record = match consumer.recv().await {
-            Ok(record) => record,
-            Err(e) => {
+        let due = held.values().map(|h| h.due).min();
+        let received = tokio::select! {
+            // First what is due: a busy topic would keep it waiting.
+            biased;
+            () = until(due) => None,
+            record = consumer.recv() => Some(record.map(|r| r.detach())),
+        };
+        // The partitions were handed out again: whoever has them now starts from the committed offset, so from the records
+        // held here.
+        let changes = consumer.context().changes();
+        if changes != handed_out {
+            handed_out = changes;
+            held.clear();
+        }
+        let mut work = match received {
+            Some(Err(e)) => {
                 tracing::error!("Kafka error on {topic}: {e}");
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
+            Some(Ok(record)) => {
+                if let Some(waiting) = held.get_mut(&record.partition()) {
+                    // Paused, yet it was already on its way: it is asked again once the one before is done.
+                    waiting.skipped = true;
+                    continue;
+                }
+                Held::new(record)
+            }
+            None => {
+                let next = held.iter().min_by_key(|(_, h)| h.due).map(|(p, _)| *p);
+                let Some(work) = next.and_then(|p| held.remove(&p)) else {
+                    continue;
+                };
+                work
+            }
         };
-        let payload = record.payload().unwrap_or_default();
-        let parent = record
-            .headers()
-            .and_then(|headers| headers.iter().find(|h| h.key == trace::HEADER))
-            .and_then(|h| h.value)
-            .and_then(|v| std::str::from_utf8(v).ok());
-        let trace = trace::Trace::incoming(parent);
-        let traceparent = trace.traceparent();
-
-        async {
-            let outcome = match M::decode(payload) {
-                Err(e) => Err(anyhow::anyhow!("cannot decode record: {e}")),
-                Ok(event) => run_with_retries(&handler, event).await,
-            };
+        let record = &work.record;
+        let for_another = dead_letters::header(record, dead_letters::REPLAY_GROUP).is_some_and(|g| g != group_id);
+        if !for_another {
+            let trace = &work.trace;
+            let outcome = async {
+                let event = M::decode(record.payload().unwrap_or_default())?;
+                handler(event).await
+            }
+            .instrument(trace.span())
+            .await;
             if let Err(e) = outcome {
-                tracing::error!(
-                    "giving up on record {topic}[{}]@{}: {e:#}; parking it on {dlq_topic}",
-                    record.partition(),
-                    record.offset()
-                );
+                let kind = retry::kind_of(&e);
+                work.tries.failed(kind);
+                let at = format!("{topic}[{}]@{}", record.partition(), record.offset());
+                let tries = work.tries.total;
+                // An event that cannot be read never will be.
+                let wait = if e.is::<prost::DecodeError>() { None } else { retry.wait(kind, work.tries) };
+                if let Some(wait) = wait {
+                    trace.span().in_scope(|| {
+                        tracing::warn!("{group_id}: {at} failed (attempt {tries}, {kind:?}): {e:#}; trying again in {wait:?}");
+                    });
+                    if !work.paused {
+                        consumer.pause(&position(record, Offset::Invalid)?)?;
+                        work.paused = true;
+                    }
+                    work.due = Instant::now() + wait;
+                    held.insert(work.record.partition(), work);
+                    continue;
+                }
+                trace.span().in_scope(|| {
+                    tracing::error!("{group_id}: giving up on {at} after {tries} attempts: {e:#}; parking it on {topic}.dlq");
+                });
                 // Never drop a record silently: keep trying until the dead-letter topic accepts it.
-                // This blocks the partition, which is the safe choice for at-least-once delivery.
-                let headers = [(trace::HEADER, traceparent.as_str())];
-                while let Err(e) = dlq
-                    .publish_bytes_with_headers(&dlq_topic, record.key(), payload, &headers)
-                    .await
+                // This blocks the consumer, which is the safe choice for at-least-once delivery.
+                let summary = retry::summary(&e);
+                while let Err(e) =
+                    dead_letters::park(&dlq, record, group_id, tries, &summary, &trace.traceparent()).await
                 {
-                    tracing::error!("cannot publish to {dlq_topic}: {e:#}; retrying");
+                    tracing::error!("cannot publish to {topic}.dlq: {e:#}; retrying");
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
         }
-        .instrument(trace.span())
-        .await;
         // A failed commit only means the record may be redelivered, which at-least-once allows.
-        if let Err(e) = consumer.commit_message(&record, CommitMode::Async) {
+        let after = position(record, Offset::Offset(record.offset() + 1))?;
+        if let Err(e) = consumer.commit(&after, CommitMode::Async) {
             tracing::warn!("cannot commit offset on {topic}: {e}");
+        }
+        if work.paused {
+            if work.skipped {
+                consumer.seek(topic, record.partition(), Offset::Offset(record.offset() + 1), Duration::from_secs(10))?;
+            }
+            consumer.resume(&after)?;
         }
     }
 }
 
-async fn run_with_retries<M, F, Fut>(handler: &F, event: M) -> Result<()>
-where
-    M: Clone,
-    F: Fn(M) -> Fut,
-    Fut: Future<Output = Result<()>>,
-{
-    let mut attempt = 1;
-    loop {
-        match handler(event.clone()).await {
-            Ok(()) => return Ok(()),
-            Err(e) if attempt < MAX_ATTEMPTS => {
-                tracing::warn!("handler failed (attempt {attempt}/{MAX_ATTEMPTS}): {e:#}");
-                tokio::time::sleep(Duration::from_millis(250 * 2u64.pow(attempt))).await;
-                attempt += 1;
-            }
-            Err(e) => return Err(e),
+/// A record and its attempts.
+struct Held {
+    record: OwnedMessage,
+    trace: trace::Trace,
+    tries: retry::Tries,
+    due: Instant,
+    /// Its partition is paused, until it is dealt with.
+    paused: bool,
+    /// A record that follows it was received meanwhile, and left out.
+    skipped: bool,
+}
+
+impl Held {
+    fn new(record: OwnedMessage) -> Self {
+        let trace = trace::Trace::incoming(dead_letters::header(&record, trace::HEADER));
+        Self {
+            record,
+            trace,
+            tries: retry::Tries::default(),
+            due: Instant::now(),
+            paused: false,
+            skipped: false,
+        }
+    }
+}
+
+async fn until(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn position(record: &OwnedMessage, offset: Offset) -> Result<TopicPartitionList> {
+    let mut list = TopicPartitionList::new();
+    list.add_partition_offset(record.topic(), record.partition(), offset)?;
+    Ok(list)
+}
+
+/// Counts how many times the partitions of a consumer were handed out or taken back.
+#[derive(Default)]
+struct Partitions {
+    changes: AtomicU64,
+}
+
+impl Partitions {
+    fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
+}
+
+impl rdkafka::ClientContext for Partitions {}
+
+impl ConsumerContext for Partitions {
+    fn pre_rebalance(&self, _: &BaseConsumer<Self>, _: &Rebalance<'_>) {
+        self.changes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn post_rebalance(&self, consumer: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
+        // A partition that was paused before it was taken back must not come back paused: nothing would resume it.
+        if let Rebalance::Assign(partitions) = rebalance
+            && let Err(e) = consumer.resume(partitions)
+        {
+            tracing::error!("cannot resume the partitions received: {e}");
         }
     }
 }

@@ -11,6 +11,8 @@ use crate::writer::Code;
 const RUNTIME_LIB: &str = include_str!("../templates/runtime/lib.rs");
 const RUNTIME_OUTBOX: &str = include_str!("../templates/runtime/outbox.rs");
 const RUNTIME_DB: &str = include_str!("../templates/runtime/db.rs");
+const RUNTIME_DEAD_LETTERS: &str = include_str!("../templates/runtime/dead_letters.rs");
+const RUNTIME_RETRY: &str = include_str!("../templates/runtime/retry.rs");
 const RUNTIME_DEDUP: &str = include_str!("../templates/runtime/dedup.rs");
 const RUNTIME_JWT: &str = include_str!("../templates/runtime/jwt.rs");
 const RUNTIME_LOGIC: &str = include_str!("../templates/runtime/logic.rs");
@@ -70,7 +72,9 @@ pub fn files(project: &Project) -> Vec<GeneratedFile> {
         GeneratedFile::new("runtime/src/db.rs", RUNTIME_DB),
         GeneratedFile::new("runtime/src/crypto.rs", RUNTIME_CRYPTO),
         GeneratedFile::new("runtime/src/csv.rs", RUNTIME_CSV),
+        GeneratedFile::new("runtime/src/dead_letters.rs", RUNTIME_DEAD_LETTERS),
         GeneratedFile::new("runtime/src/dedup.rs", RUNTIME_DEDUP),
+        GeneratedFile::new("runtime/src/retry.rs", RUNTIME_RETRY),
         GeneratedFile::new("runtime/src/jobs.rs", RUNTIME_JOBS),
         GeneratedFile::new("runtime/src/jwt.rs", RUNTIME_JWT),
         GeneratedFile::new("runtime/src/logic.rs", RUNTIME_LOGIC),
@@ -552,7 +556,9 @@ fn readme(project: &Project) -> String {
     s.push_str(
         "\n## Notes\n\n\
          - Events are protobuf messages (see `contracts/proto`). Field numbers are stable across regenerations.\n\
-         - Consumers are at-least-once: a record that keeps failing is parked on `<topic>.dlq`. Make handlers idempotent.\n\
+         - Consumers are at-least-once: make handlers idempotent. While the database or the network is away, an event waits and its \
+         partition with it; one that is refused, or keeps failing, is parked on `<topic>.dlq`. `<service> dlq list`, `show`, \
+         `replay` and `discard` (the binary of the service that consumes it, with `KAFKA_BROKERS`) deal with those.\n\
          - Every service owns a PostgreSQL database (created on start-up). A flow runs in one transaction, `tx`, opened by its first step that needs it: the events it \
          publishes are written to the service's `outbox` table in that transaction, then relayed to Kafka (woken right after the commit). \
          An event that still cannot be published after `OUTBOX_MAX_ATTEMPTS` attempts is parked on `<topic>.dlq` and kept in the table \

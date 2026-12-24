@@ -128,7 +128,10 @@ impl Answer {
         if self.ok() {
             Ok(self)
         } else {
-            Err(HttpError::new(status, message).into())
+            let error = HttpError::new(status, message);
+            // Nobody answered, or the service said it could not for now.
+            let passing = matches!(self.status, 0 | 429 | 502 | 503 | 504);
+            Err(if passing { error.passing() } else { error }.into())
         }
     }
 

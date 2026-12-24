@@ -15,6 +15,8 @@
 //!   `LOKI_URL` + `/loki/api/v1/push` every `LOKI_PUSH_EVERY_MS` (2000); `LOKI_TENANT` is sent as `X-Scope-OrgID` and
 //!   `LOKI_AUTH` as `Authorization`. Lines wait in memory (10 000 at most, the oldest leave first).
 //!
+//! The dead-letter topics of the consumers leave with them (see [`crate::dead_letters`]).
+//!
 //! Measuring never fails a flow: an exporter that cannot send says so in the log and tries again.
 
 use std::collections::BTreeMap;
@@ -204,6 +206,7 @@ pub fn prometheus() -> String {
             series.count()
         ));
     }
+    out.push_str(&crate::dead_letters::prometheus());
     out
 }
 
@@ -234,25 +237,27 @@ pub fn otlp() -> serde_json::Value {
             "explicitBounds": BOUNDS,
         }));
     }
+    let mut metrics = vec![
+        json!({
+            "name": "sb.step.runs",
+            "description": "Runs of the measured steps, by outcome.",
+            "unit": "{run}",
+            "sum": { "aggregationTemporality": 2, "isMonotonic": true, "dataPoints": runs },
+        }),
+        json!({
+            "name": "sb.step.duration",
+            "description": "How long the measured steps took.",
+            "unit": "s",
+            "histogram": { "aggregationTemporality": 2, "dataPoints": durations },
+        }),
+    ];
+    metrics.extend(crate::dead_letters::otlp(&start, &now));
     json!({
         "resourceMetrics": [{
             "resource": { "attributes": [text("service.name", &state.service)] },
             "scopeMetrics": [{
                 "scope": { "name": "eda-runtime" },
-                "metrics": [
-                    {
-                        "name": "sb.step.runs",
-                        "description": "Runs of the measured steps, by outcome.",
-                        "unit": "{run}",
-                        "sum": { "aggregationTemporality": 2, "isMonotonic": true, "dataPoints": runs },
-                    },
-                    {
-                        "name": "sb.step.duration",
-                        "description": "How long the measured steps took.",
-                        "unit": "s",
-                        "histogram": { "aggregationTemporality": 2, "dataPoints": durations },
-                    },
-                ],
+                "metrics": metrics,
             }],
         }],
     })
