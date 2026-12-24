@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 
 use sb_model::names::route_params;
 use sb_model::{
-    BodyFormat, Field, FieldType, KnownList, Project, RequestSource, Route, Rule, Service, SqlOp,
-    Step,
+    Assignment, BodyFormat, Field, FieldType, KnownList, Project, RequestSource, Route, Rule,
+    Service, SqlOp, Step,
 };
 use serde_json::{Map, Value, json};
 
@@ -62,6 +62,9 @@ pub fn openapi(project: &Project, service: &Service) -> Option<Value> {
     if project.names_refused_fields() {
         all.insert(error_name.clone(), refused_fields(all[&error_name].clone()));
     }
+    if crate::service::tells_params(service) {
+        all.entry(error_name).and_modify(refusal_params);
+    }
     components.insert("schemas".into(), Value::Object(all.into_iter().collect()));
     let mut doc = json!({
         "openapi": "3.1.0",
@@ -81,6 +84,15 @@ pub fn openapi(project: &Project, service: &Service) -> Option<Value> {
             json!([{ "url": format!("http://localhost:{port}"), "description": "Local" }]);
     }
     Some(doc)
+}
+
+/// The schema of an error, with the values a refusal gives.
+fn refusal_params(error: &mut Value) {
+    error["properties"]["params"] = json!({
+        "type": "object",
+        "description": "The values that say what is refused, by name: `{ \"numero\": \"F-12\" }`. The answers that carry some name them in their description.",
+        "additionalProperties": { "type": ["string", "number", "boolean", "null"] },
+    });
 }
 
 /// The schema of an error, with the fields a 400 names.
@@ -367,10 +379,20 @@ fn nullable(schema: Value) -> Value {
 
 /// The text of an error answer, followed by its machine code when it has one.
 fn with_code(message: &str, code: Option<&str>) -> String {
-    match code {
-        Some(code) => format!("{message} (code `{code}`)"),
-        None => message.to_string(),
+    told(400, message, code, &[])
+}
+
+/// The same, with the names of the values the body carries (a 5xx sends none: its answer is generic).
+fn told(status: u16, message: &str, code: Option<&str>, params: &[Assignment]) -> String {
+    let mut notes: Vec<String> = code.iter().map(|c| format!("code `{c}`")).collect();
+    if !params.is_empty() && status < 500 {
+        let names: Vec<String> = params.iter().map(|a| format!("`{}`", a.field)).collect();
+        notes.push(format!("params {}", names.join(", ")));
     }
+    if notes.is_empty() {
+        return message.to_string();
+    }
+    format!("{message} ({})", notes.join(", "))
 }
 
 /// What a step can make a route answer with, besides the success: status and what it means.
@@ -386,11 +408,12 @@ fn step_statuses(service: &Service, route: &Route) -> Vec<(u16, String, bool)> {
                     status,
                     message,
                     code,
+                    params,
                     retry_after,
                     ..
                 } => Some((
                     *status,
-                    with_code(message, code.as_deref()),
+                    told(*status, message, code.as_deref(), params),
                     retry_after.is_some(),
                 )),
                 Step::RequirePermission {
@@ -477,7 +500,8 @@ fn step_statuses(service: &Service, route: &Route) -> Vec<(u16, String, bool)> {
                     ..
                 } if *op == SqlOp::Select || !columns.is_empty() => match (missing, op) {
                     (Some(m), _) => {
-                        Some((m.status, with_code(&m.message, m.code.as_deref()), false))
+                        let text = told(m.status, &m.message, m.code.as_deref(), &m.params);
+                        Some((m.status, text, false))
                     }
                     // An insert always gives its row back.
                     (None, SqlOp::Select | SqlOp::Update | SqlOp::Delete) => {
@@ -530,7 +554,10 @@ fn refused_writes(service: &Service, step: &Step) -> Vec<(u16, String)> {
     };
     let mut out: Vec<(u16, String)> = on_conflict
         .iter()
-        .map(|a| (a.status, with_code(&a.message, a.code.as_deref())))
+        .map(|a| {
+            let text = told(a.status, &a.message, a.code.as_deref(), &a.params);
+            (a.status, text)
+        })
         .collect();
     let written = |c: &String| values.iter().any(|v| v.field == *c);
     // The tenant is part of the key without being named.
@@ -919,6 +946,7 @@ mod tests {
                     status: 409,
                     message: "already handled".into(),
                     code: Some("NOT_EDITABLE".into()),
+                    params: vec![],
                 });
             }
             (route.path.clone(), route.method.as_str().to_lowercase())

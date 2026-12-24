@@ -71,6 +71,8 @@ pub mod http {
         pub retry_after: Option<u64>,
         /// A stable machine code (`STOCK_INSUFFISANT`) the client can branch on.
         pub code: Option<String>,
+        /// The values that say what is refused (the number of a document, what is left in stock), in the body of a 4xx.
+        pub params: serde_json::Map<String, serde_json::Value>,
         /// What it depends on was not there: a consumer waits for it (see `retry`) instead of giving up on its event.
         pub passing: bool,
     }
@@ -82,6 +84,7 @@ pub mod http {
                 message: message.into(),
                 retry_after: None,
                 code: None,
+                params: serde_json::Map::new(),
                 passing: false,
             }
         }
@@ -94,6 +97,19 @@ pub mod http {
         pub fn with_code(mut self, code: impl Into<String>) -> Self {
             self.code = Some(code.into());
             self
+        }
+
+        /// One more value in the body. One that has no JSON form is left out.
+        pub fn with_param(mut self, name: &str, value: impl serde::Serialize) -> Self {
+            if let Ok(value) = serde_json::to_value(value) {
+                self.params.insert(name.to_string(), value);
+            }
+            self
+        }
+
+        /// The refusal `make` writes, or the error it met while it computed the values.
+        pub fn told(make: impl FnOnce() -> anyhow::Result<Self>) -> anyhow::Error {
+            make().map_or_else(|e| e, Into::into)
         }
 
         pub fn with_retry_after(mut self, seconds: u64) -> Self {
@@ -131,6 +147,16 @@ pub mod http {
             assert_eq!(HttpError::conflict("x").code, None);
             let e = HttpError::conflict("x").with_code("STOCK_INSUFFISANT");
             assert_eq!((e.status, e.code.as_deref()), (409, Some("STOCK_INSUFFISANT")));
+        }
+
+        #[test]
+        fn a_refusal_carries_its_values() {
+            let e = HttpError::conflict("x").with_param("numero", "F-12").with_param("reste", 3_i64).with_param("lot", None::<String>);
+            assert_eq!(serde_json::Value::from(e.params), serde_json::json!({ "numero": "F-12", "reste": 3, "lot": null }));
+            let refused = HttpError::told(|| Ok(HttpError::conflict("x")));
+            assert_eq!(refused.downcast_ref::<HttpError>().unwrap().status, 409);
+            // Not the refusal: the reason it could not be written.
+            assert!(HttpError::told(|| anyhow::bail!("overflow")).downcast_ref::<HttpError>().is_none());
         }
     }
 

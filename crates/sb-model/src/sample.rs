@@ -323,6 +323,7 @@ pub fn orders() -> Project {
                             status: 400,
                             message: "the amount must be positive".into(),
                             code: None,
+                            params: vec![],
                             retry_after: None,
                             metric: None,
                         }],
@@ -734,6 +735,7 @@ pub fn add_single_use_token(p: &mut Project) {
                     status: 400,
                     message: "invalid or expired token".into(),
                     code: None,
+                    params: vec![],
                 }),
                 joins: vec![],
                 column_as: Default::default(),
@@ -1468,6 +1470,7 @@ pub fn add_login(p: &mut Project) {
                     status: 401,
                     message: "invalid credentials".into(),
                     code: None,
+                    params: vec![],
                     retry_after: None,
                     metric: None,
                 }],
@@ -1836,6 +1839,7 @@ pub fn add_totp(p: &mut Project) {
             status: 401,
             message: "invalid code".into(),
             code: None,
+            params: vec![],
         })
     };
     p.services[0].routes.push(route(
@@ -3301,6 +3305,7 @@ pub fn add_notes(p: &mut Project) {
                     status: 403,
                     message: "this account has no tenant".into(),
                     code: None,
+                    params: vec![],
                     retry_after: None,
                     metric: None,
                 }],
@@ -3342,6 +3347,7 @@ pub fn add_notes(p: &mut Project) {
             status: 404,
             message: "no such note".into(),
             code: None,
+            params: vec![],
         }),
         joins: vec![],
         column_as: Default::default(),
@@ -3407,6 +3413,7 @@ pub fn add_notes(p: &mut Project) {
             status: 409,
             message: "a note already has this slug".into(),
             code: Some("SLUG_DEJA_UTILISE".into()),
+            params: vec![],
         });
     }
     let mut steps = tenant("n1", "n2", "n3");
@@ -3633,6 +3640,7 @@ pub fn add_sql_reads(p: &mut Project) {
                 status: 403,
                 message: "this account has no tenant".into(),
                 code: None,
+                params: vec![],
                 retry_after: None,
                 metric: None,
             }],
@@ -4083,6 +4091,7 @@ pub fn add_nested_reads(p: &mut Project) {
                     status: 403,
                     message: "this account has no tenant".into(),
                     code: None,
+                    params: vec![],
                     retry_after: None,
                     metric: None,
                 }],
@@ -4455,6 +4464,7 @@ pub fn add_nested_reads(p: &mut Project) {
             status: 404,
             message: "no such purchase order".into(),
             code: Some("PURCHASE_ORDER_NOT_FOUND".into()),
+            params: vec![],
         });
     }
     let mut order_lines = sql_read("d6", SqlOp::Select, "purchase_order_lines", "lines");
@@ -4924,6 +4934,7 @@ pub fn add_basket_lines(p: &mut Project) {
                 status: 400,
                 message: "an order has at least one line".into(),
                 code: None,
+                params: vec![],
                 retry_after: None,
                 metric: None,
             }],
@@ -4972,6 +4983,7 @@ pub fn add_basket_lines(p: &mut Project) {
                         status: 400,
                         message: "a line needs a sku and a quantity from 1 to 1000".into(),
                         code: None,
+                        params: vec![],
                         retry_after: None,
                         metric: None,
                     }],
@@ -5678,6 +5690,7 @@ pub fn add_http_calls(p: &mut Project) {
                     status: 502,
                     message: "the SMS provider refused the message".into(),
                     code: None,
+                    params: vec![],
                     retry_after: None,
                     metric: None,
                 }],

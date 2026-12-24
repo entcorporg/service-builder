@@ -3182,7 +3182,7 @@ pub enum Step {
         metric: Option<String>,
     },
     /// Ends an HTTP route early with an error status (400..=599) and `{ "error": message }`.
-    /// The message is a fixed text: a 5xx answers a generic one and keeps this in the logs.
+    /// The message is a fixed text, unless `params` gives it values. A 5xx answers a generic one and keeps this in the logs.
     #[serde(rename_all = "camelCase")]
     Fail {
         id: String,
@@ -3192,6 +3192,11 @@ pub enum Step {
         /// (`error` repeats the message, for the clients that read the plain form).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
+        /// The values that say what is refused, by snake_case name: `{ "field": "numero", "value": <expression> }`. The body
+        /// carries them (`"params": { "numero": "F-12" }`), and the message quotes them with `{numero}` (`{{` for a brace).
+        /// Without any, the message is sent as it is written, braces included. Plain values only. A 5xx does not send them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        params: Vec<Assignment>,
         /// 429 and 503: seconds written in the `Retry-After` header.
         #[serde(default)]
         retry_after: Option<Expr>,
@@ -3251,7 +3256,7 @@ pub enum Step {
 }
 
 /// What a route answers when a step that expects one row finds none: a token that is unknown, expired or
-/// already used, an account that does not exist. The message is fixed text, like the one of `Fail`.
+/// already used, an account that does not exist. The message is fixed text or quotes `params`, like the one of `Fail`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlMissing {
@@ -3260,10 +3265,13 @@ pub struct SqlMissing {
     /// A stable machine code, like the one of `Fail`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// The values the answer carries, like the ones of `Fail`. They read what the flow knows before this step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<Assignment>,
 }
 
-/// What a route answers when a write would break a constraint of the database. The message is fixed text, like the one of
-/// `Fail`.
+/// What a route answers when a write would break a constraint of the database. The message is fixed text or quotes
+/// `params`, like the one of `Fail`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SqlOnConflict {
@@ -3276,6 +3284,9 @@ pub struct SqlOnConflict {
     /// A stable machine code, like the one of `Fail`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    /// The values the answer carries, like the ones of `Fail`. They read what the flow knows before this step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<Assignment>,
 }
 
 fn conflict_status() -> u16 {
@@ -4194,6 +4205,22 @@ impl Step {
             | Step::ForEach { id, .. }
             | Step::Include { id, .. }
             | Step::Code { id, .. } => id,
+        }
+    }
+
+    /// Whether one of the refusals this step writes itself carries values (`params`).
+    pub fn tells_params(&self) -> bool {
+        match self {
+            Step::Fail { params, .. } => !params.is_empty(),
+            Step::Sql {
+                missing,
+                on_conflict,
+                ..
+            } => {
+                missing.iter().any(|m| !m.params.is_empty())
+                    || on_conflict.iter().any(|a| !a.params.is_empty())
+            }
+            _ => false,
         }
     }
 

@@ -2847,6 +2847,14 @@ impl<'a> Checker<'a> {
         else {
             return;
         };
+        // What a refusal says is known before the statement runs: nothing of what the step binds.
+        if let Some(m) = missing {
+            self.refusal_params(scope, &m.message, &m.params, &format!("{path}/missing"));
+        }
+        for (i, a) in on_conflict.iter().enumerate() {
+            let at = format!("{path}/onConflict/{i}");
+            self.refusal_params(scope, &a.message, &a.params, &at);
+        }
         let Some(t) = env.service.table(table) else {
             self.error(
                 "E_UNKNOWN_TABLE",
@@ -3101,6 +3109,67 @@ impl<'a> Checker<'a> {
                 );
             }
             self.check_error_code(a.code.as_deref(), &format!("{ap}/code"));
+        }
+    }
+
+    /// The values a refusal carries, and the ones its message quotes: `{numero}` names one of them. Without any the message is a
+    /// fixed text, so a hole that reads the flow is probably a mistake.
+    fn refusal_params(&mut self, scope: &Scope, message: &str, params: &[Assignment], path: &str) {
+        let at = format!("{path}/message");
+        let parts = parse_template(message);
+        if params.is_empty() {
+            let read = parts.into_iter().flatten().find_map(|part| match part {
+                TemplatePart::Path(p) => resolve_path(self.project, scope, &p).ok().map(|_| p),
+                TemplatePart::Text(_) => None,
+            });
+            if let Some(p) = read {
+                self.warn(
+                    "W_FAIL_MESSAGE_FIXED",
+                    at,
+                    format!("`{{{p}}}` is sent as it is written: name the value in `params`, and quote that name"),
+                );
+            }
+            return;
+        }
+        self.plain_values(scope, params, &format!("{path}/params"), "params");
+        let mut types = HashMap::new();
+        for (i, a) in params.iter().enumerate() {
+            let ty = crate::typing::expr_type(self.project, scope, &a.value, None);
+            if matches!(ty, Ok(None)) && !matches!(a.value, Expr::Raw { .. }) {
+                self.error(
+                    "E_FAIL_PARAMS",
+                    format!("{path}/params/{i}/value"),
+                    format!("`{}` has no value to give", a.field),
+                );
+            }
+            types.insert(a.field.as_str(), ty.ok().flatten());
+        }
+        let parts = match parts {
+            Ok(parts) => parts,
+            Err(e) => {
+                self.error("E_FAIL_PARAMS", at, e);
+                return;
+            }
+        };
+        for part in parts {
+            let TemplatePart::Path(name) = part else {
+                continue;
+            };
+            match types.get(name.as_str()) {
+                None => self.error(
+                    "E_FAIL_PARAMS",
+                    &at,
+                    format!("`{{{name}}}` is not one of the `params` of this answer"),
+                ),
+                Some(Some(ty)) if !ty.is_simple_scalar() => self.error(
+                    "E_FAIL_PARAMS",
+                    &at,
+                    format!(
+                        "`{name}` is a {ty}: only a plain value that is always there goes in a text"
+                    ),
+                ),
+                Some(_) => {}
+            }
         }
     }
 
@@ -5729,10 +5798,12 @@ impl<'a> Checker<'a> {
                 status,
                 message,
                 code,
+                params,
                 retry_after,
                 ..
             } => {
                 self.check_error_code(code.as_deref(), &format!("{path}/code"));
+                self.refusal_params(scope, message, params, path);
                 if !matches!(env.handler, Handler::Route { .. }) {
                     self.error(
                         "E_FAIL_OUTSIDE_ROUTE",
@@ -9531,6 +9602,7 @@ mod tests {
             status,
             message: "too many attempts".into(),
             code: None,
+            params: vec![],
             retry_after,
             metric: None,
         }
@@ -11678,6 +11750,7 @@ mod tests {
             status: 409,
             message: "taken".into(),
             code: Some("DEJA_PRIS".into()),
+            params: vec![],
         };
         let with = |op: SqlOp, answers: Vec<SqlOnConflict>| {
             let mut p = with_notes();

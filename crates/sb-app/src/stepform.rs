@@ -928,6 +928,7 @@ mod tests {
             status: 409,
             message: "plus de stock".into(),
             code: Some("STOCK_INSUFFISANT".into()),
+            params: vec![],
             retry_after: None,
             metric: None,
         };

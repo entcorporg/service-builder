@@ -18,7 +18,7 @@ use sb_model::names::{shouty, snake, topic_const};
 use sb_model::transaction::{
     always_returns, gives_back, has_raw, only_reads, opens_here, slow_steps, writes_itself,
 };
-use sb_model::typing::{Literal, Scope, TypeRef, resolve_path};
+use sb_model::typing::{Literal, Scope, TemplatePart, TypeRef, parse_template, resolve_path};
 use sb_model::{Assignment, OnFail, PdfAlign, PdfFormat, PdfSeparatorKind, Weakness};
 use sb_model::{
     BodyFormat, CSV_MAX_BODY_BYTES, Column, ColumnType, CsvMode, DEFAULT_HTTP_PORT, Expr,
@@ -1560,8 +1560,13 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     c.line("//! HTTP API of the service, for the front (JSON): the router, and what the handlers share. Each handler, in the file of");
     c.line("//! its route (the folders of its path), translates and delegates to the flow of the same place under `flows::api`.");
     c.blank();
-    c.line("use std::collections::HashMap;");
-    c.blank();
+    // The path parameters, and the body of an error that only holds texts.
+    let maps = service.routes.iter().any(|r| r.path.contains('{'))
+        || !(project.names_refused_fields() || tells_params(service));
+    if maps {
+        c.line("use std::collections::HashMap;");
+        c.blank();
+    }
     c.line("use axum::{");
     if service
         .routes
@@ -2162,11 +2167,19 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     if named {
         c.line("/// A request whose fields are refused is a 400 that names each of them in `\"fields\"` (see `eda_runtime::fields`).");
     }
+    // The values of a refusal are only read where a flow gives some: the other services keep their output.
+    let told = tells_params(service);
+    if told {
+        c.line("/// The values a refusal of the flow gives are in `\"params\"`.");
+    }
     c.open("struct ApiError");
     c.line("status: StatusCode,");
     c.line("message: String,");
     c.line("retry_after: Option<u64>,");
     c.line("code: Option<String>,");
+    if told {
+        c.line("params: serde_json::Map<String, serde_json::Value>,");
+    }
     if named {
         c.line("fields: Vec<eda_runtime::fields::Field>,");
     }
@@ -2174,7 +2187,15 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     c.blank();
     c.open("impl ApiError");
     c.open("fn new(status: StatusCode, message: impl Into<String>) -> Self");
-    let no_fields = if named { ", fields: vec![]" } else { "" };
+    let fields = if named { ", fields: vec![]" } else { "" };
+    let (no_fields, kept) = if told {
+        (
+            format!(", params: Default::default(){fields}"),
+            format!(", params: e.params.clone(){fields}"),
+        )
+    } else {
+        (fields.to_string(), fields.to_string())
+    };
     c.line(format!(
         "Self {{ status, message: message.into(), retry_after: None, code: None{no_fields} }}"
     ));
@@ -2189,6 +2210,9 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
         c.line("message: refused.to_string(),");
         c.line("retry_after: None,");
         c.line("code: Some(refused.code().to_string()),");
+        if told {
+            c.line("params: Default::default(),");
+        }
         c.line("fields: refused.fields().to_vec(),");
         c.close();
         c.close();
@@ -2217,7 +2241,7 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     });
     c.line(format!("return Self {{ status, message, retry_after: e.retry_after, code: e.code.clone(){no_fields} }};"));
     c.close();
-    c.line(format!("Self {{ status, message: e.message.clone(), retry_after: e.retry_after, code: e.code.clone(){no_fields} }}"));
+    c.line(format!("Self {{ status, message: e.message.clone(), retry_after: e.retry_after, code: e.code.clone(){kept} }}"));
     c.close();
     c.open("None =>");
     c.open("if let Some(e) = eda_runtime::db::refusal(&error)");
@@ -2235,16 +2259,23 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     c.blank();
     c.open("impl IntoResponse for ApiError");
     c.open("fn into_response(self) -> Response");
-    if named {
+    if named || told {
         c.line("let mut body = serde_json::Map::new();");
         c.line("body.insert(\"error\".into(), self.message.clone().into());");
         c.open("if let Some(code) = self.code");
         c.line("body.insert(\"code\".into(), code.into());");
         c.line("body.insert(\"message\".into(), self.message.into());");
         c.close();
-        c.open("if !self.fields.is_empty()");
-        c.line("body.insert(\"fields\".into(), serde_json::json!(self.fields));");
-        c.close();
+        if told {
+            c.open("if !self.params.is_empty()");
+            c.line("body.insert(\"params\".into(), self.params.into());");
+            c.close();
+        }
+        if named {
+            c.open("if !self.fields.is_empty()");
+            c.line("body.insert(\"fields\".into(), serde_json::json!(self.fields));");
+            c.close();
+        }
     } else {
         c.line("let mut body = HashMap::from([(\"error\", self.message.clone())]);");
         c.open("if let Some(code) = self.code");
@@ -2260,6 +2291,15 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     c.close();
     c.close();
     (c.finish(), handlers)
+}
+
+/// Whether a route of the service refuses with values of its own.
+pub(crate) fn tells_params(service: &Service) -> bool {
+    let mut found = false;
+    for step in service.routes.iter().flat_map(|r| &r.steps) {
+        step.walk(&mut |s| found |= s.tells_params());
+    }
+    found
 }
 
 // ---- flows/ ----------------------------------------------------------------------------
@@ -5365,13 +5405,13 @@ fn steps(
                 status,
                 message,
                 code,
+                params,
                 retry_after,
                 ..
             } => {
                 // The transaction is dropped with the early return: nothing the flow wrote is kept.
-                c.line(format!(
-                    "let error = eda_runtime::http::HttpError::new({status}, {message:?});"
-                ));
+                let error = told_error(project, scope, *status, message, params)?;
+                c.line(format!("let error = {error};"));
                 if let Some(code) = code {
                     c.line(format!("let error = error.with_code({code:?});"));
                 }
@@ -6147,7 +6187,7 @@ fn sql_step(
     };
 
     // How the statement ends: a constraint the author answers for is told apart, any other error goes up as it is.
-    let ran = refused_write(t, on_conflict);
+    let ran = refused_write(project, scope, t, on_conflict)?;
 
     // Nothing to read back: run it.
     if *op != SqlOp::Select && columns.is_empty() {
@@ -6167,7 +6207,10 @@ fn sql_step(
     })?;
     // What the route answers when one row was expected and none came back.
     let missing_error = match missing {
-        Some(m) => http_error(m.status, &m.message, m.code.as_deref()),
+        Some(m) => {
+            let code = m.code.as_deref();
+            http_error(project, scope, m.status, &m.message, code, &m.params)?
+        }
         None => format!("eda_runtime::http::HttpError::not_found(\"{table}: no row matches\")"),
     };
     let fill = |target: &str, fields: Vec<&str>| {
@@ -6331,9 +6374,14 @@ fn sql_step(
 }
 
 /// What follows the `.await` of a statement: `?`, after the answers of the constraints the author names.
-fn refused_write(t: &sb_model::Table, on_conflict: &[sb_model::SqlOnConflict]) -> String {
+fn refused_write(
+    project: &Project,
+    scope: &Scope,
+    t: &sb_model::Table,
+    on_conflict: &[sb_model::SqlOnConflict],
+) -> Result<String, CodegenError> {
     if on_conflict.is_empty() {
-        return "?".to_string();
+        return Ok("?".to_string());
     }
     let mut out = ".map_err(|e| match eda_runtime::db::broken_constraint(&e) {\n".to_string();
     for a in on_conflict {
@@ -6345,19 +6393,92 @@ fn refused_write(t: &sb_model::Table, on_conflict: &[sb_model::SqlOnConflict]) -
         out.push_str(&format!(
             "    Some({}) => anyhow::Error::from({}),\n",
             names.join(" | "),
-            http_error(a.status, &a.message, a.code.as_deref())
+            http_error(
+                project,
+                scope,
+                a.status,
+                &a.message,
+                a.code.as_deref(),
+                &a.params
+            )?
         ));
     }
     out.push_str("    _ => e.into(),\n})?");
-    out
+    Ok(out)
 }
 
-/// The expression of an error that picks the status of the answer.
-fn http_error(status: u16, message: &str, code: Option<&str>) -> String {
+/// The expression of an error that picks the status of the answer, for the closure of a statement that is refused or finds
+/// nothing: its values are only computed there.
+fn http_error(
+    project: &Project,
+    scope: &Scope,
+    status: u16,
+    message: &str,
+    code: Option<&str>,
+    params: &[Assignment],
+) -> Result<String, CodegenError> {
     let code = code
         .map(|code| format!(".with_code({code:?})"))
         .unwrap_or_default();
-    format!("eda_runtime::http::HttpError::new({status}, {message:?}){code}")
+    let error = told_error(project, scope, status, message, params)?;
+    Ok(if params.is_empty() {
+        format!("{error}{code}")
+    } else {
+        // A value may fail to be computed (`?`): the closure of the statement cannot carry that.
+        format!("eda_runtime::http::HttpError::told(|| {{ let error = {error}; Ok(error{code}) }})")
+    })
+}
+
+/// The expression of an error, with the values it carries and its message quotes.
+fn told_error(
+    project: &Project,
+    scope: &Scope,
+    status: u16,
+    message: &str,
+    params: &[Assignment],
+) -> Result<String, CodegenError> {
+    if params.is_empty() {
+        return Ok(format!(
+            "eda_runtime::http::HttpError::new({status}, {message:?})"
+        ));
+    }
+    let mut lets = String::new();
+    let mut with = String::new();
+    for (i, a) in params.iter().enumerate() {
+        let ty = sb_model::typing::expr_type(project, scope, &a.value, None)
+            .map_err(CodegenError::Internal)?;
+        let value = match (ty, &a.value) {
+            (Some(ty), value) => lower(project, scope, value, &ty)?,
+            (None, Expr::Raw { code }) => code.trim().to_string(),
+            (None, _) => {
+                let why = format!("`{}` has no value to give", a.field);
+                return Err(CodegenError::Internal(why));
+            }
+        };
+        lets.push_str(&format!("    let __param_{i} = {value};\n"));
+        with.push_str(&format!(".with_param({:?}, &__param_{i})", a.field));
+    }
+    let mut fmt = String::new();
+    let mut args = String::new();
+    for part in parse_template(message).map_err(CodegenError::Internal)? {
+        match part {
+            TemplatePart::Text(t) => {
+                let escaped = format!("{t:?}");
+                let inner = &escaped[1..escaped.len() - 1];
+                fmt.push_str(&inner.replace('{', "{{").replace('}', "}}"));
+            }
+            TemplatePart::Path(name) => {
+                let i = params.iter().position(|a| a.field == name).ok_or_else(|| {
+                    CodegenError::Internal(format!("`{name}` is not one of the params"))
+                })?;
+                fmt.push_str("{}");
+                args.push_str(&format!(", __param_{i}"));
+            }
+        }
+    }
+    Ok(format!(
+        "{{\n{lets}    eda_runtime::http::HttpError::new({status}, format!(\"{fmt}\"{args})){with}\n}}"
+    ))
 }
 
 /// What a step leaves behind once its handler has committed, the steps inside it apart: they say it themselves.

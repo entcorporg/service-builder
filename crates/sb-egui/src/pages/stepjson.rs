@@ -128,8 +128,8 @@ pub fn structured(
         ("sql", "thenBy") => then_by(ui, id, &query?, text),
         ("sql", "cursor") => cursor(app, ui, id, &query?, &v, text, vars),
         ("sql", "where") => conditions(app, ui, id, query.as_ref(), text, vars),
-        ("sql", "missing") => missing(ui, id, text),
-        ("sql", "onConflict") => on_conflict(app, ui, id, service, step, text),
+        ("sql", "missing") => missing(app, ui, id, text, vars),
+        ("sql", "onConflict") => on_conflict(app, ui, id, service, step, text, vars),
         ("sql", "computed") => {
             let cols = query?.choices();
             super::stepshape::computed(app, ui, id, &cols, text, vars, "un champ calculé")
@@ -192,6 +192,7 @@ pub fn structured(
                 "data" => "une donnée",
                 "headers" => "un en-tête",
                 "query" => "un paramètre",
+                "params" => "une valeur",
                 "body" => "un champ du corps",
                 "lines" => "une ligne",
                 _ => "un champ",
@@ -711,7 +712,7 @@ pub(super) fn conditions(
 }
 
 /// One row expected and none found: answer something else than the 404 of the table.
-fn missing(ui: &mut Ui, id: egui::Id, text: &str) -> Option<String> {
+fn missing(app: &mut App, ui: &mut Ui, id: egui::Id, text: &str, vars: &[Var]) -> Option<String> {
     let current: Option<SqlMissing> = serde_json::from_str(text).ok().flatten();
     let mut out = None;
     let mut on = current.is_some();
@@ -727,6 +728,7 @@ fn missing(ui: &mut Ui, id: egui::Id, text: &str) -> Option<String> {
                 status: 400,
                 message: "invalid request".into(),
                 code: None,
+                params: vec![],
             }))
         } else {
             "null".into()
@@ -788,18 +790,39 @@ fn missing(ui: &mut Ui, id: egui::Id, text: &str) -> Option<String> {
                     .color(Color32::from_rgb(0xe8, 0x6a, 0x6a)),
             );
         }
+        if let Some(params) = refusal_params(app, ui, id.with("params"), &m.params, vars) {
+            out = Some(push(&Some(SqlMissing {
+                params,
+                ..m.clone()
+            })));
+        }
     }
     out
 }
 
+/// The values an answer carries: its message quotes them by name.
+fn refusal_params(
+    app: &mut App,
+    ui: &mut Ui,
+    id: egui::Id,
+    params: &[Assignment],
+    vars: &[Var],
+) -> Option<Vec<Assignment>> {
+    small(ui, "Valeurs jointes (le message les reprend par {nom})");
+    let text = assignments_text(params);
+    pairs(app, ui, id, "une valeur", &text, vars).map(|t| assignments_of(&t))
+}
+
 /// The constraints a write can break, each with its answer. The ones left out answer the 409 of every route.
+#[allow(clippy::too_many_arguments)]
 fn on_conflict(
-    app: &App,
+    app: &mut App,
     ui: &mut Ui,
     id: egui::Id,
     service: usize,
     step: &Step,
     text: &str,
+    vars: &[Var],
 ) -> Option<String> {
     let names: Vec<String> = {
         let p = app.project();
@@ -882,6 +905,11 @@ fn on_conflict(
                             .color(Color32::from_rgb(0xe8, 0x6a, 0x6a)),
                     );
                 }
+                let pid = id.with(("params", i));
+                if let Some(params) = refusal_params(app, ui, pid, &a.params, vars) {
+                    list[i].params = params;
+                    changed = true;
+                }
             });
     }
     if let Some(i) = remove {
@@ -901,6 +929,7 @@ fn on_conflict(
             status: 409,
             message: "already used".into(),
             code: None,
+            params: vec![],
         });
         changed = true;
     }

@@ -32,6 +32,8 @@ pub mod pods;
 mod proto;
 pub mod rawcheck;
 mod realtime;
+#[cfg(test)]
+mod refusal_tests;
 /// The CSV module of the generated runtime, compiled here too so that its own tests run with the generator's.
 #[cfg(test)]
 #[allow(dead_code)]
@@ -1298,6 +1300,7 @@ mod tests {
                 status: 429,
                 message: "slow down".into(),
                 code: None,
+                params: vec![],
                 retry_after: Some(Expr::Literal { value: 30.into() }),
                 metric: None,
             },
@@ -1320,6 +1323,7 @@ mod tests {
                 status: 409,
                 message: "stock would go negative".into(),
                 code: Some("STOCK_INSUFFISANT".into()),
+                params: vec![],
                 retry_after: None,
                 metric: None,
             },
@@ -1335,6 +1339,7 @@ mod tests {
                         status: 404,
                         message: "no such row".into(),
                         code: Some("ROW_ABSENTE".into()),
+                        params: vec![],
                     };
                 }
             }
@@ -1418,6 +1423,7 @@ mod tests {
                         status: 422,
                         message: "same id".into(),
                         code: None,
+                        params: vec![],
                     }];
                 }
             }

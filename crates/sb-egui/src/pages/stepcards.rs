@@ -334,6 +334,7 @@ fn field_name(key: &str) -> String {
         "message" => "Message",
         "status" => "Statut",
         "retryAfter" => "Réessayer après (s)",
+        "params" => "Valeurs jointes (le message les reprend par {nom})",
         "name" => "Nom",
         "optional" => "Optionnel",
         "repeated" => "Liste",

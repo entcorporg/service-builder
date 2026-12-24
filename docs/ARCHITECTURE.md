@@ -280,11 +280,20 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
 - **Erreurs** : `{ "error": "..." }`. Avec un `code` (étape `fail`, `missing` ou `onConflict` d'un `sql` ; lettres, chiffres, `_`, ex.
   `STOCK_INSUFFISANT`, `E_ERROR_CODE` sinon) le corps devient `{ "error", "code", "message" }` (`error` et `message` portent le même
   texte, `error` reste pour la compatibilité) ; sans `code`, rien ne change. L'étape **Refuser** (`fail`) arrête la route avec un statut d'erreur (400 à 599) et
-  un message fixe ; elle compte comme une réponse (pas d'avertissement `W_NO_RESPOND`), et ce que la route avait écrit en
+  un message ; elle compte comme une réponse (pas d'avertissement `W_NO_RESPOND`), et ce que la route avait écrit en
   base ou publié est annulé avec la transaction. `retryAfter` (secondes, un champ ou un littéral) pose l'en-tête
   `Retry-After` et ne va qu'avec 429 et 503 (`E_FAIL_RETRY_AFTER`). Pour un statut 5xx, le message reste dans les
   journaux et le client reçoit un texte générique. Validation : statut d'erreur (`E_FAIL_STATUS`), message non vide
-  (`E_FAIL_MESSAGE`), routes seulement (`E_FAIL_OUTSIDE_ROUTE`). Dans une étape *Code Rust*, on choisit le statut avec
+  (`E_FAIL_MESSAGE`), routes seulement (`E_FAIL_OUTSIDE_ROUTE`).
+  **Dire ce qui bloque** : `params` (sur `fail`, `missing` et `onConflict`) nomme des valeurs du flux, en snake_case, et le
+  message les reprend par leur nom : `"message": "le document {numero} est déjà en cours", "params": [{ "field": "numero",
+  "value": { "kind": "path", "path": "doc.number" } }]` répond `{ "error", "code", "message", "params": { "numero": "F-12" } }`.
+  Ce sont des valeurs simples (texte, nombre, oui/non, uuid ; `E_PLAIN_FIELD`, `E_PLAIN_VALUE`), une opération comprise ; une
+  valeur optionnelle absente vaut `null`, et ne va pas dans le message. `missing` et `onConflict` lisent ce que le flux sait
+  avant l'étape. `E_FAIL_PARAMS` refuse un nom que `params` ne donne pas (`{{` et `}}` pour une accolade). Sans `params`, le
+  message part tel quel, accolades comprises : `W_FAIL_MESSAGE_FIXED` prévient quand il cite une valeur du flux. Un 5xx
+  n'envoie pas `params` (son message, valeurs comprises, va dans les journaux). L'OpenAPI nomme les valeurs de chaque réponse
+  et ajoute `params` au schéma d'erreur du service. Dans une étape *Code Rust*, on choisit le statut avec
   `return Err(eda_runtime::http::HttpError::not_found("...").into())` ; toute autre erreur donne un 500 dont le détail
   reste dans les journaux.
 - **Réponse** : l'étape *Répondre* d'une route peut choisir son **statut** de succès (200, 201 ou 202, sinon celui de la
@@ -907,7 +916,7 @@ Le bloc **SQL** est un bloc de logique à part entière. Il lit une table du ser
   (23503, 23001 : la ligne liée n'existe pas, ou celle qu'on supprime est encore utilisée). C'est vrai de toute écriture d'une
   route, étape *Code Rust* comprise. `onConflict` sur un *Insérer*, *Modifier*, *Supprimer* ou *upsert* donne sa propre réponse à
   une contrainte : `"onConflict": [{ "constraint": "products_sku_uq", "status": 409, "code": "SKU_DEJA_UTILISE", "message": "…" }]`
-  (`status` vaut 409 s'il est omis). `constraint` est une contrainte unique, un index unique ou une clé étrangère de la table, ou
+  (`status` vaut 409 s'il est omis ; `params` joint des valeurs, voir *Dire ce qui bloque*). `constraint` est une contrainte unique, un index unique ou une clé étrangère de la table, ou
   `<table>_pkey` pour sa clé primaire ; pour une modification ou une suppression, aussi la clé étrangère d'une autre table qui
   pointe sur elle. Un nom que l'étape ne peut pas violer est refusé (`E_SQL_ON_CONFLICT_CONSTRAINT`) ; de même un doublon, un
   statut ou un message invalide (`E_SQL_ON_CONFLICT_DUPLICATE`, `_STATUS`, `_MESSAGE`) et une étape hors d'une route

@@ -415,7 +415,12 @@ fn steps(base: &str, list: &[Step], out: &mut Vec<Diagnostic>) {
                 }
             }
             Step::RequirePermission { claims, .. } => expr(claims, &format!("{path}/claims"), out),
-            Step::Fail { retry_after, .. } => {
+            Step::Fail {
+                params,
+                retry_after,
+                ..
+            } => {
+                assignments(params, &format!("{path}/params"), out);
                 if let Some(wait) = retry_after {
                     expr(wait, &format!("{path}/retryAfter"), out);
                 }
@@ -426,8 +431,16 @@ fn steps(base: &str, list: &[Step], out: &mut Vec<Diagnostic>) {
                 cursor,
                 limit_from,
                 offset,
+                missing,
+                on_conflict,
                 ..
             } => {
+                if let Some(m) = missing {
+                    assignments(&m.params, &format!("{path}/missing/params"), out);
+                }
+                for (j, a) in on_conflict.iter().enumerate() {
+                    assignments(&a.params, &format!("{path}/onConflict/{j}/params"), out);
+                }
                 for (j, c) in conditions.iter().enumerate() {
                     expr(&c.value, &format!("{path}/where/{j}/value"), out);
                 }
