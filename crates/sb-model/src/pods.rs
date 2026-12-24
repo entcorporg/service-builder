@@ -136,7 +136,7 @@ pub struct TraefikConfig {
     /// Requests one client may send at once above the average.
     pub rate_burst: u32,
     pub hosts: TraefikHosts,
-    /// The frontends served through the proxy: dev servers running on the host.
+    /// The frontends served through the proxy: dev servers running on the host, or built and served by the stack (`upstream`).
     pub frontends: Vec<Frontend>,
 }
 
@@ -224,7 +224,8 @@ impl Default for TraefikHosts {
     }
 }
 
-/// A frontend behind the proxy: a dev server on the host (Vite, for instance, listening on every interface).
+/// A frontend behind the proxy: a dev server on the host (Vite, for instance, listening on every interface), or a service of
+/// the stack that serves its build (`upstream`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Frontend {
@@ -234,8 +235,47 @@ pub struct Frontend {
     /// Its sub-domain. Empty: the domain itself.
     #[serde(default)]
     pub host: String,
-    /// The port its dev server listens on, on the host.
+    /// The port its dev server listens on, on the host. Not used when `upstream` is set, and can then be left out.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub port: u16,
+    /// The address of a service of the stack that serves the built frontend (`http://frontend:8080`), written as it is in the
+    /// configuration of the proxy. The service itself is yours to add, in a compose file of your own. Empty: the dev server on
+    /// `port`, which hands its sources to whoever reaches it: for development only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream: String,
+}
+
+fn is_zero(port: &u16) -> bool {
+    *port == 0
+}
+
+/// The name of the host inside the containers.
+const DOCKER_HOST: &str = "host.docker.internal";
+
+impl Frontend {
+    /// Where the proxy finds it.
+    pub fn url(&self) -> String {
+        match self.upstream.as_str() {
+            "" => format!("http://{DOCKER_HOST}:{}", self.port),
+            address => address.to_string(),
+        }
+    }
+
+    /// Whether it runs on the host, outside of the stack.
+    pub fn on_host(&self) -> bool {
+        split_upstream(&self.url()).is_some_and(|(host, _)| host.eq_ignore_ascii_case(DOCKER_HOST))
+    }
+}
+
+/// The host and the port of an `http://host[:port]` address.
+fn split_upstream(text: &str) -> Option<(&str, Option<&str>)> {
+    let rest = text
+        .strip_prefix("http://")
+        .or_else(|| text.strip_prefix("https://"))?;
+    Some(match rest.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (rest, None),
+    })
 }
 
 /// A memory amount of compose: a number and an optional unit (`b`, `k`, `m`, `g`).
@@ -324,6 +364,28 @@ pub fn allowed_network_problem(text: &str) -> Option<&'static str> {
             .to_ipv4_mapped()
             .map(|_| "an IPv4 address is written as one, not mapped into IPv6"),
     }
+}
+
+/// Why an address cannot be the upstream of a frontend, if it cannot.
+pub fn upstream_problem(text: &str) -> Option<&'static str> {
+    const SHAPE: &str = "it is written `http://service:port` (or `https://`), without a path, like `http://frontend:8080`";
+    let Some((host, port)) = split_upstream(text) else {
+        return Some(SHAPE);
+    };
+    // The name of a service of compose may have upper case letters and `_`.
+    let named = host.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    let numbered = port.is_none_or(|p| {
+        p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|p| p != 0)
+    });
+    if !named || !numbered {
+        return Some(SHAPE);
+    }
+    (host.eq_ignore_ascii_case("localhost") || host.starts_with("127.") || host == "0.0.0.0").then_some(
+        "inside the stack, that address is the container of the proxy itself: name the service that serves the frontend",
+    )
 }
 
 #[cfg(test)]
@@ -500,6 +562,7 @@ mod tests {
             name: name.into(),
             host: host.into(),
             port: 5173,
+            upstream: "http://frontend:8080".into(),
         };
         p.pods.traefik.frontends = vec![
             front("admin", "admin"),
@@ -514,5 +577,77 @@ mod tests {
                 "E_PODS_HOST_DUPLICATE",
             ]
         );
+    }
+
+    #[test]
+    fn a_public_frontend_is_served_by_the_stack_and_not_by_a_dev_server() {
+        let mut p = crate::sample::orders();
+        p.pods.traefik.enabled = true;
+        // The port is all a dev server needs; an address of the stack goes without one.
+        p.pods.traefik.frontends = serde_json::from_value(serde_json::json!([
+            { "name": "app", "host": "app", "port": 5173 },
+            { "name": "site", "upstream": "http://frontend:8080" },
+        ]))
+        .unwrap();
+        assert!(codes(&p).is_empty(), "{:?}", codes(&p));
+        let json = serde_json::to_value(&p.pods.traefik.frontends).unwrap();
+        assert!(json[0].get("upstream").is_none() && json[1].get("port").is_none());
+
+        // With a domain, anyone can read what the dev server serves.
+        p.pods.traefik.domain = "example.com".into();
+        p.pods.traefik.acme_email = "ops@example.com".into();
+        let found: Vec<_> = crate::validate(&p)
+            .into_iter()
+            .filter(|d| d.path.starts_with("/pods"))
+            .map(|d| (d.code, d.path))
+            .collect();
+        let dev = (
+            "W_PODS_FRONTEND_DEV".to_string(),
+            "/pods/traefik/frontends/0/upstream".to_string(),
+        );
+        assert_eq!(found, [dev]);
+        p.pods.traefik.frontends[0].upstream = "http://host.docker.internal:5173".into();
+        assert_eq!(codes(&p), ["W_PODS_FRONTEND_DEV"]);
+        p.pods.traefik.frontends[0].upstream = "http://front_app".into();
+        assert!(codes(&p).is_empty());
+
+        // Neither a port nor an address, then an address without its scheme.
+        p.pods.traefik.domain.clear();
+        p.pods.traefik.frontends[1].upstream.clear();
+        assert_eq!(codes(&p), ["E_PODS_PORT"]);
+        p.pods.traefik.frontends[1].upstream = "frontend:8080".into();
+        assert_eq!(codes(&p), ["E_PODS_FRONTEND_UPSTREAM"]);
+    }
+
+    #[test]
+    fn an_upstream_is_an_address_the_proxy_can_reach() {
+        for ok in [
+            "http://frontend:8080",
+            "http://frontend",
+            "https://web.internal:8443",
+            "http://10.0.0.4:80",
+        ] {
+            assert_eq!(upstream_problem(ok), None, "{ok}");
+        }
+        for bad in [
+            "",
+            "frontend:8080",
+            "ftp://frontend",
+            "http://",
+            "http://:80",
+            "http://frontend:0",
+            "http://frontend:+80",
+            "http://frontend:80800",
+            "http://frontend:",
+            "http://frontend/app",
+            "http://user@frontend",
+            "http://a\"b",
+            "http://a\nb",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://0.0.0.0:5173",
+        ] {
+            assert!(upstream_problem(bad).is_some(), "{bad}");
+        }
     }
 }

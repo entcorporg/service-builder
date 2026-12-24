@@ -1898,7 +1898,7 @@ lui). `docker compose up -d` fait le reste. Trois couches :
   « Les variables » plus bas), Adminer et Kafka UI, Garage (`garage`, actif par défaut, sans effet
   tant qu'aucun service n'a d'étape objet), et **Traefik** : domaine, e-mail ACME, ports, tableau de bord,
   interfaces ouvertes et leur protection, limite de débit, un sous-domaine par hôte, et les **frontends** (nom, sous-domaine,
-  port du serveur de développement sur l'hôte). Validé comme le reste
+  port du serveur de développement sur l'hôte, ou `upstream`, l'adresse du service de la pile qui sert le build). Validé comme le reste
   (`E_PODS_*`, pointeurs `/pods/...`, affichés sous le champ fautif) : tout ce qui finit dans un YAML y est vérifié.
 - **Les fichiers** (`sb-codegen/src/pods.rs`, purs et testés) :
   - `docker-compose.yml` : l'infrastructure (Kafka, PostgreSQL, Mailpit, DragonflyDB) avec ses ports sur `127.0.0.1` (aucun
@@ -1956,6 +1956,13 @@ lui seul est alors servi une fois par frontend sous `/<nom du frontend>`, que Tr
 = le nom du frontend, par-dessus ce qu'a envoyé le client. Avec des frontends, Traefik
 répond au CORS (origines des frontends, avec identifiants) et les services démarrent avec `CORS_ORIGINS` vide pour que
 l'en-tête ne parte pas deux fois. Les chemins `/.well-known/...` sont servis sans préfixe.
+
+Un frontend est soit un serveur de développement sur l'hôte (`port`, joint en `host.docker.internal`), soit un service de la
+pile qui sert son build : `"upstream": "http://frontend:8080"`, écrit tel quel dans `services.yaml` (`port` est alors inutile).
+Ce service n'est pas généré : il se déclare dans un fichier compose à soi, sur le réseau du projet. Le conteneur de Traefik ne
+connaît l'hôte (`extra_hosts`) que si un frontend s'y trouve. `localhost` est refusé (`E_PODS_FRONTEND_UPSTREAM`) : ce serait le
+conteneur de Traefik. Avec un domaine, un frontend servi depuis l'hôte est signalé (`W_PODS_FRONTEND_DEV`) : un serveur de
+développement donne ses sources, et des fichiers de la machine, à qui les demande.
 
 **Garage (stockage objet des services générés).** Dès qu'un service a une étape objet (`objectPut`, `objectGet`, `objectDelete`,
 `objectPresignGet`, `objectPresignPut`) et que `pods.garage` est actif, la stack contient un Garage à un seul nœud

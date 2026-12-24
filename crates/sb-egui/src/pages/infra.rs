@@ -522,14 +522,19 @@ fn traefik(app: &mut App, ui: &mut Ui, p: &Project) {
     widgets::section_title(ui, "Frontends");
     ui.label(
         widgets::faint(
-            "Des serveurs de développement sur l'hôte (Vite…), qui doivent écouter sur toutes les interfaces. \
+            "Un serveur de développement sur l'hôte (Vite…), qui doit écouter sur toutes les interfaces, ou le \
+             service de la pile qui sert le frontend construit : le seul à rendre public. \
              Chacun appelle l'API sous son préfixe, que Traefik retire avant de joindre le service.",
         )
         .size(11.0),
     );
     for (i, f) in t.frontends.iter().enumerate() {
         let at = format!("/pods/traefik/frontends/{i}");
-        let summary = format!("{}  →  :{}", t.url(&f.host), f.port);
+        let target = match f.upstream.as_str() {
+            "" => format!(":{}", f.port),
+            address => address.to_string(),
+        };
+        let summary = format!("{}  →  {target}", t.url(&f.host));
         common::card(
             app,
             ui,
@@ -560,6 +565,7 @@ fn traefik(app: &mut App, ui: &mut Ui, p: &Project) {
             .frontends
             .iter()
             .map(|f| f.port)
+            .filter(|port| *port != 0)
             .max()
             .map_or(5173, |p| p.saturating_add(1));
         app.open
@@ -569,6 +575,7 @@ fn traefik(app: &mut App, ui: &mut Ui, p: &Project) {
                 host: name.clone(),
                 name,
                 port,
+                upstream: String::new(),
             })
         });
     }
@@ -576,7 +583,7 @@ fn traefik(app: &mut App, ui: &mut Ui, p: &Project) {
 
 fn frontend(app: &mut App, ui: &mut Ui, i: usize, f: &Frontend, at: &str) {
     type Set = fn(&mut Frontend, String);
-    let fields: [(&str, &str, &str, &str, &str, Set); 2] = [
+    let fields: [(&str, &str, &str, &str, &str, Set); 3] = [
         ("Nom", "", "admin", "name", &f.name, |f, v| {
             f.name = v.to_lowercase()
         }),
@@ -587,6 +594,14 @@ fn frontend(app: &mut App, ui: &mut Ui, i: usize, f: &Frontend, at: &str) {
             "host",
             &f.host,
             |f, v| f.host = v.to_lowercase(),
+        ),
+        (
+            "Adresse dans la pile",
+            "Le service qui sert le frontend construit. Vide : le serveur de développement, sur un port de l'hôte.",
+            "http://frontend:8080",
+            "upstream",
+            &f.upstream,
+            |f, v| f.upstream = v.trim().to_string(),
         ),
     ];
     for (label, hint, placeholder, key, value, set) in fields {
@@ -602,6 +617,9 @@ fn frontend(app: &mut App, ui: &mut Ui, i: usize, f: &Frontend, at: &str) {
                 }
             });
         }
+    }
+    if !f.upstream.is_empty() {
+        return;
     }
     let pointer = format!("{at}/port");
     let new = row(

@@ -527,11 +527,33 @@ impl<'a> Checker<'a> {
                 );
             }
             hosts.push((format!("{at}/host"), f.host.clone()));
-            if f.port == 0 {
+            if f.upstream.is_empty() {
+                if f.port == 0 {
+                    self.error(
+                        "E_PODS_PORT",
+                        format!("{at}/port"),
+                        "the port of the dev server of the frontend is missing (or, for a built frontend, the address of the service of the stack that serves it, in upstream)",
+                    );
+                }
+            } else if let Some(problem) = upstream_problem(&f.upstream) {
                 self.error(
-                    "E_PODS_PORT",
-                    format!("{at}/port"),
-                    "the port of the dev server of the frontend is missing",
+                    "E_PODS_FRONTEND_UPSTREAM",
+                    format!("{at}/upstream"),
+                    format!(
+                        "`{}` is not an address the proxy can reach: {problem}",
+                        f.upstream
+                    ),
+                );
+            }
+            // A domain is what makes the frontend public: without one it is on `*.localhost`.
+            if t.tls() && f.on_host() {
+                self.warn(
+                    "W_PODS_FRONTEND_DEV",
+                    format!("{at}/upstream"),
+                    format!(
+                        "`{}` is public and served from the host: a dev server (Vite…) hands its sources and files of the machine to anyone. Build the frontend, serve it from a service of the stack and give its address in upstream, like `http://frontend:8080`",
+                        t.fqdn(&f.host)
+                    ),
                 );
             }
         }

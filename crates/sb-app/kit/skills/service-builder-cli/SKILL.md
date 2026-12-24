@@ -82,6 +82,10 @@ Only the proxy listens on every interface. The dashboard of Traefik, Adminer, Ka
 `adminAllow` (addresses). Each service gets the variables of `pods.envFile` it reads, and no other: run compose with the
 `--env-file` that `sb infra` prints.
 
+A frontend of `pods.traefik.frontends` is a dev server on the host (`port`), for development only: it hands its sources to
+anyone. A public one is built and served by a service of the stack, added in a compose file of your own; give its address:
+`{ "name": "app", "host": "app", "upstream": "http://frontend:8080" }`.
+
 The generated code is an output: change the project and generate again, never edit the export by hand.
 
 ## Versions

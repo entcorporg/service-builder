@@ -715,7 +715,7 @@ fn compose(project: &Project, env: &EnvFile) -> String {
         y.line(2, "<<: *limits");
         y.line(2, "image: traefik:v3");
         y.memory(2, "128m");
-        if !t.frontends.is_empty() {
+        if t.frontends.iter().any(Frontend::on_host) {
             y.comment(2, "The frontends are dev servers on the host.");
             y.line(2, "extra_hosts:");
             y.line(3, "- \"host.docker.internal:host-gateway\"");
@@ -1025,20 +1025,29 @@ fn traefik_services(project: &Project) -> String {
     let t = &project.pods.traefik;
     let mut y = Yaml::default();
     y.out.push_str(HEADER);
+    let on_host = t.frontends.iter().all(Frontend::on_host);
     y.comment(
         0,
-        "Upstreams: the frontends on the host, and the services by their name in the stack.",
+        if on_host {
+            "Upstreams: the frontends on the host, and the services by their name in the stack."
+        } else {
+            "Upstreams: the frontends and the services, by their name in the stack or on the host."
+        },
     );
     y.line(0, "http:");
     y.line(1, "services:");
     let mut any = false;
     for f in &t.frontends {
-        y.comment(2, &format!("Frontend {}: its dev server (port {}) on the host; it must listen on every interface.", f.name, f.port));
-        upstream(
-            &mut y,
-            &format!("frontend-{}", f.name),
-            &format!("http://host.docker.internal:{}", f.port),
-        );
+        let what = if f.upstream.is_empty() {
+            format!(
+                "its dev server (port {}) on the host; it must listen on every interface.",
+                f.port
+            )
+        } else {
+            "at the address the project gives (upstream).".to_string()
+        };
+        y.comment(2, &format!("Frontend {}: {what}", f.name));
+        upstream(&mut y, &format!("frontend-{}", f.name), &f.url());
         any = true;
     }
     for (name, port, _, _) in admin_uis(project).into_iter().filter(|u| t.opens(u.3)) {
@@ -1590,6 +1599,7 @@ mod tests {
             name: name.into(),
             host: host.into(),
             port,
+            upstream: String::new(),
         }
     }
 
@@ -1952,6 +1962,38 @@ mod tests {
         ] {
             assert!(middlewares.contains(word), "{word}\n{middlewares}");
         }
+    }
+
+    #[test]
+    fn a_frontend_of_the_stack_is_reached_at_the_address_it_gives() {
+        let mut p = sample::orders();
+        let t = &mut p.pods.traefik;
+        t.enabled = true;
+        t.frontends = vec![frontend("app", "app", 5173), frontend("site", "", 5174)];
+        t.frontends[0].upstream = "http://frontend:8080".into();
+        let mixed = files(&p);
+        let services = file(&mixed, "traefik/dynamic/services.yaml");
+        for word in [
+            "- url: \"http://frontend:8080\"",
+            "- url: \"http://host.docker.internal:5174\"",
+        ] {
+            assert!(services.contains(word), "{word}\n{services}");
+        }
+        assert!(!services.contains("5173"), "{services}");
+        assert!(file(&mixed, COMPOSE_FILE).contains("host.docker.internal:host-gateway"));
+
+        // Nothing left on the host: the proxy has no way to it. The routes and the CORS stay.
+        p.pods.traefik.frontends.pop();
+        let built = files(&p);
+        for path in [COMPOSE_FILE, "traefik/dynamic/services.yaml"] {
+            let text = file(&built, path);
+            assert!(!text.contains("host.docker.internal"), "{text}");
+        }
+        let routers = file(&built, "traefik/dynamic/routers.yaml");
+        assert!(
+            routers.contains("service: frontend-app") && routers.contains("- cors-api"),
+            "{routers}"
+        );
     }
 
     #[test]
