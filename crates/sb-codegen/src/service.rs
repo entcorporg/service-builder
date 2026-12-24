@@ -573,6 +573,18 @@ fn config_rs(project: &Project, service: &Service, publishes: bool) -> String {
     c.blank();
     c.open("impl Config");
     c.open("pub fn from_env() -> anyhow::Result<Self>");
+    let db_env = format!("{}_DATABASE_URL", shouty(&service.name));
+    let mut addresses = vec![db_env.clone()];
+    if !used_topics(project, service).is_empty() {
+        addresses.push("KAFKA_BROKERS".into());
+    }
+    addresses.extend(
+        called_services(project, service)
+            .iter()
+            .map(|name| format!("{}_URL", shouty(name))),
+    );
+    c.line("// In production no address falls back on localhost: a service that misses one does not start.");
+    c.line(format!("eda_runtime::check_addresses(&{addresses:?})?;"));
     let secrets = webhook_secrets(service);
     if !secrets.is_empty() {
         c.line("// The secrets of the signed webhooks: a service that cannot verify them does not start.");
@@ -661,7 +673,6 @@ fn config_rs(project: &Project, service: &Service, publishes: bool) -> String {
     }
     c.open("Ok(Self");
     c.line("brokers: eda_runtime::env_or(\"KAFKA_BROKERS\", \"localhost:9092\"),");
-    let db_env = format!("{}_DATABASE_URL", shouty(&service.name));
     c.line(format!(
         "database_url: eda_runtime::env_or({db_env:?}, \"postgres://postgres:postgres@localhost:5432/{}\"),",
         snake(&service.name)

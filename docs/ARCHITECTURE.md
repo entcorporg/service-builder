@@ -222,7 +222,10 @@ flowchart LR
   `grpc.rs` sans RPC, pas de `http/` sans route, pas de `kafka.rs` sans consumer, pas de `outbox.rs` si le service ne publie rien,
   pas de `sql/` sans requête).
 - Les adresses se règlent par variables d'environnement : `KAFKA_BROKERS`, `<SERVICE>_PORT`, `<SERVICE>_HTTP_PORT`,
-  `<SERVICE>_URL`, `<SERVICE>_DATABASE_URL`, `OUTBOX_MAX_ATTEMPTS`, `CORS_ORIGINS`.
+  `<SERVICE>_URL`, `<SERVICE>_DATABASE_URL`, `OUTBOX_MAX_ATTEMPTS`, `CORS_ORIGINS`. Sans elles, les adresses sont celles de la
+  machine (`localhost`), sauf avec `APP_ENV=production` : un service (mail compris) refuse alors de démarrer, avant toute
+  connexion, tant que `<SERVICE>_DATABASE_URL`, `KAFKA_BROKERS` (s'il publie ou consomme) ou la `<SERVICE>_URL` d'un service
+  qu'il appelle par `callRpc` est absente ou vide, et l'erreur les nomme toutes (`eda_runtime::check_addresses`).
 
 ### API HTTP
 

@@ -497,6 +497,7 @@ pub async fn command(sources: &[Source]) -> Result<bool> {
         return Ok(false);
     }
     let request = parse(&args[1..])?;
+    crate::check_addresses(&["KAFKA_BROKERS"])?;
     run(&crate::env_or("KAFKA_BROKERS", "localhost:9092"), sources, &request, &mut |line| println!("{line}")).await?;
     Ok(true)
 }

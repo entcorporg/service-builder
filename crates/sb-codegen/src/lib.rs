@@ -550,6 +550,37 @@ mod tests {
         assert!(ctx.contains("ORDERS_URL"));
     }
 
+    /// In production no address falls back on localhost: they are all checked first, before anything is connected to.
+    #[test]
+    fn the_addresses_a_service_needs_are_checked_before_anything_else() {
+        let checked = |p: &Project, path: &str| {
+            let files = generate(p).unwrap();
+            let config = file(&files, path).to_string();
+            let start = config.split("fn from_env()").nth(1).unwrap();
+            let line = start.lines().find(|l| l.contains("eda_runtime::"));
+            line.unwrap().trim().to_string()
+        };
+        let mut p = sample::orders();
+        assert_eq!(
+            checked(&p, "services/notifications/src/app/config.rs"),
+            "eda_runtime::check_addresses(&[\"NOTIFICATIONS_DATABASE_URL\", \"KAFKA_BROKERS\", \"ORDERS_URL\"])?;"
+        );
+        assert_eq!(
+            checked(&with_mailer(), "services/mailer/src/core/config.rs"),
+            "eda_runtime::check_addresses(&[\"MAILER_DATABASE_URL\", \"KAFKA_BROKERS\"])?;"
+        );
+        // A service that has nothing to do with Kafka starts without its address.
+        let mut alone = p.service("Notifications").unwrap().clone();
+        alone.name = "Alone".into();
+        alone.port = 50099;
+        alone.consumers.clear();
+        p.services.push(alone);
+        assert_eq!(
+            checked(&p, "services/alone/src/app/config.rs"),
+            "eda_runtime::check_addresses(&[\"ALONE_DATABASE_URL\"])?;"
+        );
+    }
+
     /// A request is followed by its trace: read where it comes in, sent where it goes out.
     #[test]
     fn every_way_in_and_out_carries_the_trace_of_the_request() {

@@ -574,7 +574,8 @@ fn readme(project: &Project) -> String {
          refuses is a 409 (`DEJA_UTILISE` for a value already used, `REFERENCE_EN_CONFLIT` for a foreign key), any other error is a 500 \
          whose details only go to the logs. Browsers may call the API from the origins of `CORS_ORIGINS` (`*` by default, set it in production).\n\
          - Environment: `KAFKA_BROKERS`, `<SERVICE>_PORT` (gRPC), `<SERVICE>_HTTP_PORT`, `CORS_ORIGINS`, `<SERVICE>_URL` (address used to call \
-         another service), `<SERVICE>_DATABASE_URL`, `DATABASE_MAX_CONNECTIONS` (the connections of the pool of an instance, 10 by default; \
+         another service), `<SERVICE>_DATABASE_URL` (with `APP_ENV=production` a service does not start while its database, Kafka or a \
+         service it calls has no address; anywhere else the default is on `localhost`), `DATABASE_MAX_CONNECTIONS` (the connections of the pool of an instance, 10 by default; \
          PostgreSQL accepts 100 in all unless told otherwise), `DATABASE_READ_RESERVED_CONNECTIONS` (those of them that the handlers \
          that write leave to the ones that only read, so that a slow commit does not hold the reads: a quarter by default, 0 for none; a handler that writes on some paths only \
          counts as a read until it writes), \

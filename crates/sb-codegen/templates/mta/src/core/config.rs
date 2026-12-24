@@ -18,7 +18,7 @@ pub struct Config {
     pub database_url: String,
 
     // ── Event bus (Kafka) ─────────────────────────────────────────────────────
-    /// `KAFKA_BROKERS` (défaut `localhost:9092`).
+    /// `KAFKA_BROKERS` (défaut `localhost:9092`, obligatoire si `APP_ENV=production`).
     pub brokers: String,
 
     // ── Expéditeur ────────────────────────────────────────────────────────────
@@ -135,6 +135,9 @@ impl Config {
     }
 
     pub fn from_env() -> Result<Self> {
+        // En production, aucune adresse ne retombe sur localhost : le service ne démarre pas s'il en manque une.
+        eda_runtime::check_addresses(&["::DATABASE_ENV::", "KAFKA_BROKERS"])?;
+
         // ── Clé privée DKIM : chemin de fichier OU valeur PEM directe ──────────
         let dkim_private_key_pem = if let Ok(path) = env::var("DKIM_PRIVATE_KEY_PATH") {
             std::fs::read_to_string(&path)

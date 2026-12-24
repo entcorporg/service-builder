@@ -458,6 +458,46 @@ pub fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// The addresses a service cannot do without (its database, Kafka, the services it calls): with `APP_ENV=production`, it
+/// does not start while one of them is missing or empty, and the error names them all. Anywhere else they have a default
+/// on this machine.
+pub fn check_addresses(names: &[&str]) -> Result<()> {
+    if std::env::var("APP_ENV").is_ok_and(|e| e == "production") {
+        all_set(names, |name| std::env::var(name).ok())?;
+    }
+    Ok(())
+}
+
+fn all_set(names: &[&str], value: impl Fn(&str) -> Option<String>) -> Result<()> {
+    let missing: Vec<&str> =
+        names.iter().copied().filter(|name| value(name).is_none_or(|v| v.trim().is_empty())).collect();
+    match missing.as_slice() {
+        [] => Ok(()),
+        [name] => bail!("{name} is required in production"),
+        _ => bail!("{} are required in production", missing.join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::all_set;
+
+    #[test]
+    fn every_missing_or_empty_address_is_named() {
+        let value = |name: &str| match name {
+            "SET" => Some("kafka:9092".to_string()),
+            "EMPTY" => Some(" ".to_string()),
+            _ => None,
+        };
+        assert!(all_set(&["SET"], value).is_ok());
+        assert_eq!(all_set(&["SET", "EMPTY"], value).unwrap_err().to_string(), "EMPTY is required in production");
+        assert_eq!(
+            all_set(&["ABSENT", "SET", "EMPTY"], value).unwrap_err().to_string(),
+            "ABSENT, EMPTY are required in production"
+        );
+    }
+}
+
 /// Random UUID v4 as a string, handy for generating identifiers in flows.
 pub fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
