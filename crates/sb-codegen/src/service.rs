@@ -2432,6 +2432,24 @@ fn ready_to_write(c: &mut Code, service: &Service) {
     }
 }
 
+/// The transaction the event of a `fail` is committed in: the one of the flow while it holds nothing else, a new one after
+/// its rollback once the flow may have written. Never two connections at once.
+fn ready_to_tell(c: &mut Code, service: &Service) {
+    if !c.tx_open || c.paused || !c.kept {
+        ready_to_write(c, service);
+        return;
+    }
+    c.line("// What the flow wrote is undone, and its connection given back: the event is committed alone.");
+    c.line("tx.rollback().await?;");
+    if c.late_place && !c.placed {
+        c.open("if __place.is_none()");
+        c.line("__place = Some(eda_runtime::write_place().await?);");
+        c.close();
+        c.placed = true;
+    }
+    tx_line(c, "begin", "tx = ctx.db.begin().await?;");
+}
+
 /// A statement that opens or commits the transaction, timed (the wait for a connection of the pool, the commit) where the
 /// service measures. A failure drops the run, which counts it `stopped`.
 fn tx_line(c: &mut Code, what: &str, statement: &str) {
@@ -5072,15 +5090,31 @@ fn steps(
                 credential,
                 app_url,
                 bind,
+                on_fail,
                 ..
             } => {
                 let text = TypeRef::scalar(FieldType::String);
                 let state_id = lower(project, scope, state_id, &text)?;
                 let credential = lower(project, scope, credential, &text)?;
                 let app_url = lower_app_url(project, scope, app_url)?;
-                c.line(format!(
-                    "let {bind}: String = eda_runtime::webauthn::login_finish(&mut tx, {state_id_ref}, {credential_ref}, {app_url}).await?;", state_id_ref = crate::expr::by_ref(&state_id), credential_ref = crate::expr::by_ref(&credential)
-                ));
+                let call = format!(
+                    "eda_runtime::webauthn::login_finish(&mut tx, {state_id_ref}, {credential_ref}, {app_url}).await",
+                    state_id_ref = crate::expr::by_ref(&state_id),
+                    credential_ref = crate::expr::by_ref(&credential)
+                );
+                match on_fail {
+                    None => {
+                        c.line(format!("let {bind}: String = {call}?;"));
+                    }
+                    Some(on_fail) => {
+                        c.line(format!("let {bind}: String = match {call} {{"));
+                        c.line("Ok(account) => account,");
+                        c.open("Err(refusal) =>");
+                        refused_lines(c, project, service, scope, on_fail)?;
+                        c.close();
+                        c.line("};");
+                    }
+                }
                 scope.bind(bind.clone(), text);
             }
             Step::PdfDocument {
@@ -5407,9 +5441,15 @@ fn steps(
                 code,
                 params,
                 retry_after,
+                publish,
                 ..
             } => {
                 // The transaction is dropped with the early return: nothing the flow wrote is kept.
+                let before = (c.tx_open, c.paused, c.placed, c.publishes);
+                if let Some(publish) = publish {
+                    ready_to_tell(c, service);
+                    publish_lines(c, project, scope, &publish.topic, &publish.payload)?;
+                }
                 let error = told_error(project, scope, *status, message, params)?;
                 c.line(format!("let error = {error};"));
                 if let Some(code) = code {
@@ -5420,6 +5460,11 @@ fn steps(
                     c.line(format!(
                         "let error = error.with_retry_after(u64::try_from({seconds}).unwrap_or(0));"
                     ));
+                }
+                if publish.is_some() {
+                    // The event alone: what waits for the browsers and for the cache is dropped with the refusal.
+                    commit_tx(c);
+                    (c.tx_open, c.paused, c.placed, c.publishes) = before;
                 }
                 c.line(if c.tail {
                     "Err(error.into())"
@@ -6787,12 +6832,23 @@ fn refusing_call(
         return Ok(());
     };
     c.open(format!("if let Err(refusal) = {call}"));
+    refused_lines(c, project, service, scope, on_fail)?;
+    c.close();
+    Ok(())
+}
+
+/// The block of a `refusal` a runtime check returned (see [`refusing_call`]).
+fn refused_lines(
+    c: &mut Code,
+    project: &Project,
+    service: &Service,
+    scope: &Scope,
+    on_fail: &OnFail,
+) -> Result<(), CodegenError> {
     c.line("if refusal.downcast_ref::<eda_runtime::http::HttpError>().is_none() {");
     c.line("return Err(refusal);");
     c.line("}");
-    on_fail_lines(c, project, service, scope, on_fail, "refusal")?;
-    c.close();
-    Ok(())
+    on_fail_lines(c, project, service, scope, on_fail, "refusal")
 }
 
 /// The name of a query in the `sql/` file of its flow: what it does, on which table, at which step (`SELECT_ORDERS_S2`).

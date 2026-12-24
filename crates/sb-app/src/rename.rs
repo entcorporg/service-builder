@@ -268,10 +268,17 @@ pub fn topic(p: &mut Project, from: &str, to: &str) {
             }
             // The audit event of a refusing check.
             let field = match kind(o) {
-                "verifyPassword" | "totpVerify" | "recoveryCodeUse" => Some("onFail"),
+                "verifyPassword" | "totpVerify" | "recoveryCodeUse" | "passkeyLoginFinish" => {
+                    Some("onFail")
+                }
                 "refreshRotate" => Some("onReplay"),
                 _ => None,
             };
+            if kind(o) == "fail"
+                && let Some(Value::Object(publish)) = o.get_mut("publish")
+            {
+                set_if(publish, "topic", from, to);
+            }
             if let Some(field) = field
                 && let Some(Value::Object(publish)) = o
                     .get_mut(field)

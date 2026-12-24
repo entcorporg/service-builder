@@ -930,6 +930,7 @@ mod tests {
             code: Some("STOCK_INSUFFISANT".into()),
             params: vec![],
             retry_after: None,
+            publish: None,
             metric: None,
         };
         let mut texts: Vec<String> = to_texts(&step).into_iter().map(|(_, t)| t).collect();

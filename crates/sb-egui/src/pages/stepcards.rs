@@ -382,6 +382,8 @@ fn field_name(key: &str) -> String {
         "ttlMs" => "Durée de vie (ms, plus de 0 et moins d’un mois)",
         "schema" => "Schéma",
         "onReplay" => "Si le jeton est rejoué (JSON : publish, fail)",
+        "onFail" => "Si le contrôle refuse",
+        "publish" => "Trace du refus",
         "keyId" => "Identifiant de la clé",
         "weakness" => "Signaler un mot de passe faible",
         "inputs" => "Textes du compte (e-mail, nom)",

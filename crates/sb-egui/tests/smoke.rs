@@ -342,9 +342,10 @@ fn the_fields_that_shape_a_step_are_drawn() {
                 json!({"failures": 3, "windowSecs": 10, "openSecs": 20}),
             )],
             "checkQuota" => vec![("period", json!("day"))],
-            "verifyPassword" | "totpVerify" | "recoveryCodeUse" => {
+            "verifyPassword" | "totpVerify" | "recoveryCodeUse" | "passkeyLoginFinish" => {
                 vec![("onFail", on_fail.clone())]
             }
+            "fail" => vec![("publish", on_fail["publish"].clone())],
             "refreshRotate" => vec![("onReplay", on_fail.clone())],
             "passwordStrength" => vec![("inputs", json!([{"kind": "path", "path": ""}]))],
             "verifyJwt" => vec![(
@@ -371,6 +372,8 @@ fn the_fields_that_shape_a_step_are_drawn() {
         "verifyPassword.onFail",
         "totpVerify.onFail",
         "recoveryCodeUse.onFail",
+        "passkeyLoginFinish.onFail",
+        "fail.publish",
         "refreshRotate.onReplay",
         "passwordStrength.inputs",
         "verifyJwt.otherIssuer",

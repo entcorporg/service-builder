@@ -335,22 +335,29 @@ pub fn build(project: &Project, diagnostics: &[Diagnostic]) -> Graph {
             .chain(svc.jobs.iter().map(|j| &j.steps));
         for steps in handlers {
             for step in steps {
-                step.walk(&mut |s| match s {
-                    Step::Publish { topic, .. } if !topic.is_empty() => {
-                        published.insert(topic);
+                step.walk(&mut |s| {
+                    if let Some(fail) = s.fail_publish()
+                        && !fail.topic.is_empty()
+                    {
+                        published.insert(&fail.topic);
                     }
-                    Step::CallRpc {
-                        service, method, ..
-                    } if !service.is_empty() => {
-                        called.entry(service).or_default().insert(method);
+                    match s {
+                        Step::Publish { topic, .. } if !topic.is_empty() => {
+                            published.insert(topic);
+                        }
+                        Step::CallRpc {
+                            service, method, ..
+                        } if !service.is_empty() => {
+                            called.entry(service).or_default().insert(method);
+                        }
+                        Step::HttpCall {
+                            service: Some(service),
+                            ..
+                        } => {
+                            called.entry(service).or_default().insert("HTTP");
+                        }
+                        _ => {}
                     }
-                    Step::HttpCall {
-                        service: Some(service),
-                        ..
-                    } => {
-                        called.entry(service).or_default().insert("HTTP");
-                    }
-                    _ => {}
                 });
             }
         }

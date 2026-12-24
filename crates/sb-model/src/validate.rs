@@ -4735,9 +4735,11 @@ impl<'a> Checker<'a> {
                 credential,
                 app_url,
                 bind,
+                on_fail,
                 ..
             } => {
                 self.passkey_in_route(env, path);
+                self.check_on_fail(env, path, "onFail", on_fail, scope);
                 self.check_var_name(bind, &format!("{path}/bind"));
                 let text = TypeRef::scalar(FieldType::String);
                 self.check_expr(scope, state_id, Some(&text), &format!("{path}/stateId"));
@@ -5800,6 +5802,7 @@ impl<'a> Checker<'a> {
                 code,
                 params,
                 retry_after,
+                publish,
                 ..
             } => {
                 self.check_error_code(code.as_deref(), &format!("{path}/code"));
@@ -5835,6 +5838,10 @@ impl<'a> Checker<'a> {
                     }
                     let seconds = TypeRef::scalar(FieldType::Int64);
                     self.check_expr(scope, wait, Some(&seconds), &format!("{path}/retryAfter"));
+                }
+                if let Some(publish) = publish {
+                    let at = format!("{path}/publish");
+                    self.check_publish(env, &at, &publish.topic, &publish.payload, scope);
                 }
                 // Nothing runs after it, like a Respond.
                 true
@@ -7895,13 +7902,16 @@ impl<'a> Checker<'a> {
     fn graph_warnings(&mut self) {
         self.foreign_tables();
         let p = self.project;
-        // (service, topic) pairs with a Publish step.
+        // (service, topic) pairs with a step that publishes, the event of a refusal included.
         let mut published: BTreeSet<(&str, &str)> = BTreeSet::new();
         for s in &p.services {
             for step in s.handler_steps() {
                 step.walk(&mut |st| {
                     if let Step::Publish { topic, .. } = st {
                         published.insert((s.name.as_str(), topic.as_str()));
+                    }
+                    if let Some(fail) = st.fail_publish() {
+                        published.insert((s.name.as_str(), fail.topic.as_str()));
                     }
                 });
             }
@@ -9604,6 +9614,7 @@ mod tests {
             code: None,
             params: vec![],
             retry_after,
+            publish: None,
             metric: None,
         }
     }

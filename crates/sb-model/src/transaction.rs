@@ -26,7 +26,6 @@ pub fn needs_tx(step: &Step) -> bool {
         | Step::VerifyJwt { .. }
         | Step::RateLimit { .. }
         | Step::RequirePermission { .. }
-        | Step::Fail { .. }
         | Step::PasswordStrength { .. }
         | Step::HashPassword { .. }
         | Step::Sha256 { .. }
@@ -63,6 +62,12 @@ pub fn needs_tx(step: &Step) -> bool {
             weakness,
             ..
         } => has_raw(password) || has_raw(stored) || has_raw(weakness),
+        // The same for the event of a refusal.
+        Step::Fail {
+            params,
+            retry_after,
+            ..
+        } => has_raw(params) || has_raw(retry_after),
         _ => true,
     }
 }
@@ -88,6 +93,7 @@ pub fn only_reads(step: &Step) -> bool {
         Step::VerifyPassword { on_fail, .. } => {
             on_fail.as_ref().is_none_or(|f| f.publish.is_none()) && !has_raw(step)
         }
+        Step::Fail { publish, .. } => publish.is_none() && !has_raw(step),
         // What is sent to the browsers and to the cache waits for the commit in memory; an RPC writes in the database of
         // the other service.
         Step::AuditRead { .. }
@@ -104,14 +110,26 @@ pub fn only_reads(step: &Step) -> bool {
 }
 
 /// Whether a place to write must be held before this step. A branch leaves it to its arms, unless its condition is Rust of
-/// the project's own; a loop that writes takes it before its first turn; a password check only writes to refuse, and takes
-/// it there.
+/// the project's own; a loop that writes takes it before its first turn; a password check only writes to refuse, and so does
+/// a refusal that publishes: both take it there, in a loop too.
 pub fn writes_itself(step: &Step) -> bool {
     match step {
         Step::Branch { condition, .. } => has_raw(condition),
-        Step::VerifyPassword { .. } => needs_tx(step),
+        Step::ForEach { list, steps, .. } => has_raw(list) || steps.iter().any(writes_inside),
+        Step::VerifyPassword { .. } | Step::Fail { .. } => needs_tx(step),
         _ => !only_reads(step),
     }
+}
+
+/// Whether a step writes, or one inside it, otherwise than to refuse.
+fn writes_inside(step: &Step) -> bool {
+    writes_itself(step)
+        || match step {
+            Step::Branch {
+                then, otherwise, ..
+            } => then.iter().chain(otherwise).any(writes_inside),
+            _ => false,
+        }
 }
 
 /// Whether the transaction must be open before this step, when it is not. A branch can leave it to its arms when each arm that

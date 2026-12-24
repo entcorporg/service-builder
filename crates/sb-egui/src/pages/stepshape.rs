@@ -416,20 +416,17 @@ pub fn pdf_columns(
 
 // ---- what a refusing check publishes and answers ----
 
-/// Two boxes: an event for the audit trail, and an answer of its own. Returns `""` when neither is ticked.
-pub fn on_fail(
+/// The event of a refusal, behind a box: the new one when it changed (`Some(None)`: the box is no longer ticked).
+fn event(
     app: &mut App,
     ui: &mut Ui,
     id: egui::Id,
     service: usize,
-    text: &str,
+    current: &Option<FailPublish>,
+    label: &str,
     vars: &[Var],
-) -> Option<String> {
-    let current: OnFail = serde_json::from_str(text).unwrap_or(OnFail {
-        publish: None,
-        fail: None,
-    });
-    let mut next = current.clone();
+) -> Option<Option<FailPublish>> {
+    let mut next = None;
     let project = app.project();
     // The topics this service may publish on, else all of them.
     let sname = project
@@ -447,24 +444,20 @@ pub fn on_fail(
         topics = project.topics.iter().map(|t| t.name.clone()).collect();
     }
 
-    if let Some(on) = widgets::check(
-        ui,
-        current.publish.is_some(),
-        "Publier un événement quand le contrôle refuse",
-    ) {
-        next.publish = on.then(|| FailPublish {
+    if let Some(on) = widgets::check(ui, current.is_some(), label) {
+        next = Some(on.then(|| FailPublish {
             topic: topics.first().cloned().unwrap_or_default(),
             payload: vec![],
-        });
+        }));
     }
-    if let Some(p) = &current.publish {
+    if let Some(p) = current {
         nested(ui, "", |ui| {
             let w = ui.available_width();
             if let Some(v) = pick(ui, id.with("topic"), &p.topic, &topics, w) {
-                next.publish = Some(FailPublish {
+                next = Some(Some(FailPublish {
                     topic: v,
                     payload: vec![],
-                });
+                }));
             }
             if let Some(topic) = project.topic(&p.topic) {
                 small(ui, "Contenu de l’événement");
@@ -478,13 +471,56 @@ pub fn on_fail(
                 ) {
                     let mut payload = p.payload.clone();
                     change(&mut payload);
-                    next.publish = Some(FailPublish {
+                    next = Some(Some(FailPublish {
                         topic: p.topic.clone(),
                         payload,
-                    });
+                    }));
                 }
             }
         });
+    }
+    next
+}
+
+/// The event a `fail` leaves behind. Returns `""` when the box is not ticked.
+pub fn refusal_event(
+    app: &mut App,
+    ui: &mut Ui,
+    id: egui::Id,
+    service: usize,
+    text: &str,
+    vars: &[Var],
+) -> Option<String> {
+    let current: Option<FailPublish> = serde_json::from_str(text).ok();
+    let label = "Publier un événement, gardé malgré le refus";
+    let next = event(app, ui, id, service, &current, label, vars)?;
+    Some(next.map(|n| push(&n)).unwrap_or_default())
+}
+
+/// Two boxes: an event for the audit trail, and an answer of its own. Returns `""` when neither is ticked.
+pub fn on_fail(
+    app: &mut App,
+    ui: &mut Ui,
+    id: egui::Id,
+    service: usize,
+    text: &str,
+    vars: &[Var],
+) -> Option<String> {
+    let current: OnFail = serde_json::from_str(text).unwrap_or(OnFail {
+        publish: None,
+        fail: None,
+    });
+    let mut next = current.clone();
+    if let Some(publish) = event(
+        app,
+        ui,
+        id,
+        service,
+        &current.publish,
+        "Publier un événement quand le contrôle refuse",
+        vars,
+    ) {
+        next.publish = publish;
     }
 
     if let Some(on) = widgets::check(

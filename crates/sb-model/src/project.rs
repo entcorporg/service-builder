@@ -2801,6 +2801,10 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_url: Option<Expr>,
         bind: String,
+        /// What a refusal does before it answers: publish an event (committed, with the challenge spent) and/or answer
+        /// something else than the 401. The account is not known then: `bind` cannot be read here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_fail: Option<OnFail>,
         /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metric: Option<String>,
@@ -3183,6 +3187,7 @@ pub enum Step {
     },
     /// Ends an HTTP route early with an error status (400..=599) and `{ "error": message }`.
     /// The message is a fixed text, unless `params` gives it values. A 5xx answers a generic one and keeps this in the logs.
+    /// What the flow wrote and published is undone: the trace of a refusal goes in the `publish` of this step.
     #[serde(rename_all = "camelCase")]
     Fail {
         id: String,
@@ -3200,6 +3205,10 @@ pub enum Step {
         /// 429 and 503: seconds written in the `Retry-After` header.
         #[serde(default)]
         retry_after: Option<Expr>,
+        /// An event that outlives the refusal (an audit trail): same shape as a `publish` step. It is committed before the
+        /// answer, alone: what the flow wrote or published earlier is undone all the same.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        publish: Option<FailPublish>,
         /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metric: Option<String>,
@@ -3954,14 +3963,16 @@ impl Step {
         }
     }
 
-    /// The event a step publishes besides `Publish`: the audit event of an `onFail`.
+    /// The event a step publishes besides `Publish`: the audit event of an `onFail`, or of a `fail`.
     pub fn fail_publish(&self) -> Option<&FailPublish> {
         match self {
             Step::VerifyPassword { on_fail, .. }
             | Step::TotpVerify { on_fail, .. }
-            | Step::RecoveryCodeUse { on_fail, .. } => {
+            | Step::RecoveryCodeUse { on_fail, .. }
+            | Step::PasskeyLoginFinish { on_fail, .. } => {
                 on_fail.as_ref().and_then(|o| o.publish.as_ref())
             }
+            Step::Fail { publish, .. } => publish.as_ref(),
             Step::RefreshRotate { on_replay, .. } => {
                 on_replay.as_ref().and_then(|o| o.publish.as_ref())
             }

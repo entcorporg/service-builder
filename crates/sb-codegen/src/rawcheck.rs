@@ -74,11 +74,12 @@ fn steps(base: &str, list: &[Step], out: &mut Vec<Diagnostic>) {
     for (i, step) in list.iter().enumerate() {
         let path = format!("{base}/{i}");
         if let Some(fail) = step.fail_publish() {
-            assignments(
-                &fail.payload,
-                &format!("{path}/onFail/publish/payload"),
-                out,
-            );
+            let field = match step {
+                Step::Fail { .. } => "publish",
+                Step::RefreshRotate { .. } => "onReplay/publish",
+                _ => "onFail/publish",
+            };
+            assignments(&fail.payload, &format!("{path}/{field}/payload"), out);
         }
         match step {
             Step::Log { .. } | Step::Include { .. } => {}

@@ -1302,6 +1302,7 @@ mod tests {
                 code: None,
                 params: vec![],
                 retry_after: Some(Expr::Literal { value: 30.into() }),
+                publish: None,
                 metric: None,
             },
         );
@@ -1325,6 +1326,7 @@ mod tests {
                 code: Some("STOCK_INSUFFISANT".into()),
                 params: vec![],
                 retry_after: None,
+                publish: None,
                 metric: None,
             },
         );
@@ -2576,7 +2578,7 @@ mod tests {
             flat.contains("eda_runtime::webauthn::login_discoverable_start(&mut tx, None).await?"),
             "{flat}"
         );
-        assert!(flat.contains("let account: String = eda_runtime::webauthn::login_finish(&mut tx, &input.state_id, &input.credential, None).await?;"), "{flat}");
+        assert!(flat.contains("let account: String = match eda_runtime::webauthn::login_finish(&mut tx, &input.state_id, &input.credential, None).await {"), "{flat}");
         // The runtime module is built with its feature, which only this service turns on.
         assert!(
             file(&files, "services/orders/Cargo.toml")

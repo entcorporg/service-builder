@@ -96,6 +96,14 @@ fn verify(id: &str) -> Value {
     })
 }
 
+/// A refusal that leaves an event, with Rust in it.
+fn refuse(id: &str) -> Value {
+    json!({
+        "type": "fail", "id": id, "status": 403, "code": "SUSPENDU", "message": "no",
+        "publish": verify("v")["onFail"]["publish"]
+    })
+}
+
 fn call(id: &str) -> Value {
     json!({
         "type": "callRpc", "id": id, "service": "Other", "method": "Ping",
@@ -138,6 +146,7 @@ fn story(steps: &Value) -> Vec<&'static str> {
         ("write_place().await?", "place"),
         ("ctx.db.begin()", "begin"),
         ("tx.commit()", "commit"),
+        ("tx.rollback()", "rollback"),
         ("crypto::hash_password(", "hash"),
         ("crypto::verify_password(", "verify"),
         (".ping(", "call"),
@@ -267,6 +276,145 @@ fn a_refused_password_opens_a_transaction_for_its_event_and_a_right_one_goes_on_
 }
 
 #[test]
+fn a_refusal_commits_its_event_alone_and_never_holds_two_connections() {
+    let refused = |id: &str| branch(id, json!([refuse("f1")]), json!([]));
+    // Only read so far: what was read is given back before the wait for a place, as for any write.
+    let steps = json!([select("s1", "rows"), refused("b1"), respond()]);
+    assert_eq!(
+        story(&steps),
+        [
+            "begin", "read", "commit", "place", "begin", "event", "commit", // refused
+            "commit"
+        ],
+    );
+    let api = flow(&steps);
+    let (event, answer) = (
+        api.find("outbox::enqueue").unwrap(),
+        api.find("return Err(error.into())").unwrap(),
+    );
+    assert!(
+        event < answer && api[event..answer].contains("outbox::wake()"),
+        "{api}"
+    );
+    assert!(!api[answer..].contains("outbox::wake()"), "{api}");
+    // The place is held from the start when every path writes: the transaction of the flow does.
+    assert_eq!(
+        story(&json!([
+            select("s1", "rows"),
+            refused("b1"),
+            update("s2"),
+            respond()
+        ])),
+        [
+            "place", "begin", "read", "event", "commit", "write", "commit"
+        ],
+    );
+    // Something is written: undone first, then the event in a transaction of its own.
+    assert_eq!(
+        story(&json!([update("s1"), refused("b1"), respond()])),
+        [
+            "place", "begin", "write", "rollback", "begin", "event", "commit", "commit"
+        ],
+    );
+    // No transaction yet, or given back during a slow step.
+    assert_eq!(
+        story(&json!([refused("b1"), respond()])),
+        ["place", "begin", "event", "commit"],
+    );
+    assert_eq!(
+        story(&json!([
+            select("s1", "rows"),
+            hash("h1", "h"),
+            refused("b1"),
+            respond()
+        ])),
+        [
+            "begin", "read", "commit", "hash", "place", "begin", "event", "commit"
+        ],
+    );
+    // In a loop, a refusal is no reason to take a place before the first turn.
+    assert_eq!(
+        story(&json!([
+            select("s1", "rows"),
+            hash("h1", "h"),
+            each("e1", json!([refused("b1")])),
+            respond()
+        ])),
+        [
+            "begin", "read", "commit", "hash", "place", "begin", "event", "commit"
+        ],
+    );
+    // Without an event, nothing changes: the refusal drops the transaction.
+    let mut plain = refuse("f1");
+    plain.as_object_mut().unwrap().remove("publish");
+    assert_eq!(
+        story(&json!([
+            select("s1", "rows"),
+            branch("b1", json!([plain]), json!([])),
+            respond()
+        ])),
+        ["begin", "read", "commit"],
+    );
+}
+
+#[test]
+fn the_event_of_a_refusal_is_checked_like_a_publish_and_counts_as_one() {
+    let mut p = project(&json!([
+        branch("b1", json!([refuse("f1")]), json!([])),
+        respond()
+    ]));
+    let codes = |p: &Project| -> Vec<String> {
+        let found = sb_model::validate(p);
+        found
+            .into_iter()
+            .map(|d| format!("{} {}", d.code, d.path))
+            .collect()
+    };
+    // The service is a producer that publishes: only by refusing.
+    assert_eq!(codes(&p), ["W_TOPIC_NO_CONSUMER /topics/0"]);
+    let files = generate(&p).unwrap();
+    let relay = |f: &str| f.starts_with("services/auth/") && f.ends_with("outbox.rs");
+    assert!(files.iter().any(|f| relay(&f.path)));
+    p.topics[0].producers.clear();
+    let at = "/services/0/routes/0/steps/0/then/0/publish/topic";
+    assert!(
+        codes(&p).contains(&format!("E_NOT_PRODUCER {at}")),
+        "{:?}",
+        codes(&p)
+    );
+}
+
+#[test]
+fn a_refused_passkey_can_leave_an_event_and_answer_its_own_way() {
+    let mut login = json!({
+        "type": "passkeyLoginFinish", "id": "k1", "stateId": path("input.email"), "credential": path("input.password"),
+        "bind": "account"
+    });
+    let plain = flow(&json!([login, respond()]));
+    assert!(
+        plain.contains("let account: String = eda_runtime::webauthn::login_finish("),
+        "{plain}"
+    );
+    login["onFail"] = verify("v")["onFail"].clone();
+    let steps = json!([login, respond()]);
+    assert_eq!(
+        story(&steps),
+        ["place", "begin", "event", "commit", "commit"]
+    );
+    let api = flow(&steps);
+    // A failure of the database is not a refusal: it goes up as it is.
+    let order = [
+        "match eda_runtime::webauthn::login_finish(",
+        "is_none() { return Err(refusal); }",
+        "outbox::enqueue",
+        "tx.commit()",
+        "HttpError::new(401, \"no\")",
+    ]
+    .map(|code| api.find(code).unwrap_or_else(|| panic!("{code}: {api}")));
+    assert!(order.is_sorted(), "{api}");
+}
+
+#[test]
 fn a_slow_step_in_an_arm_or_a_loop_leaves_the_transaction_as_the_rest_expects_it() {
     // Only the arm that waits pays for it, and what follows finds the transaction open.
     assert_eq!(
@@ -362,6 +510,48 @@ fn keeps_a_pauses_export() {
             select("s1", "rows"),
             hash("h1", "h"),
             branch("b1", json!([update("s2")]), json!([update("s3")])),
+            respond()
+        ]),
+        // What `fail` leaves behind: from a read, from a write, from nothing, after a pause, in a loop, once an arm may have
+        // written.
+        json!([
+            select("s1", "rows"),
+            branch("b1", json!([refuse("f1")]), json!([])),
+            respond()
+        ]),
+        json!([
+            update("s1"),
+            branch("b1", json!([refuse("f1")]), json!([])),
+            respond()
+        ]),
+        json!([refuse("f1")]),
+        json!([
+            select("s1", "rows"),
+            hash("h1", "h"),
+            branch("b1", json!([refuse("f1")]), json!([])),
+            update("s2"),
+            respond()
+        ]),
+        json!([
+            select("s1", "rows"),
+            hash("h1", "h"),
+            each(
+                "e1",
+                json!([branch("b1", json!([refuse("f1")]), json!([]))])
+            ),
+            respond()
+        ]),
+        json!([
+            select("s1", "rows"),
+            branch("b1", json!([]), json!([update("s2")])),
+            each("e1", json!([refuse("f1")])),
+            respond()
+        ]),
+        json!([
+            {
+                "type": "passkeyLoginFinish", "id": "k1", "stateId": path("input.email"),
+                "credential": path("input.password"), "bind": "account", "onFail": verify("v")["onFail"]
+            },
             respond()
         ]),
     ];

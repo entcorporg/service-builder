@@ -285,6 +285,11 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   `Retry-After` et ne va qu'avec 429 et 503 (`E_FAIL_RETRY_AFTER`). Pour un statut 5xx, le message reste dans les
   journaux et le client reçoit un texte générique. Validation : statut d'erreur (`E_FAIL_STATUS`), message non vide
   (`E_FAIL_MESSAGE`), routes seulement (`E_FAIL_OUTSIDE_ROUTE`).
+  **Garder une trace du refus** : un `publish` placé avant un `fail` est annulé avec le reste ; l'événement se met dans le
+  `publish { topic, payload }` du `fail` lui-même (vérifié comme l'étape *Publier*). Il est validé avant la réponse, **seul** : dans
+  la transaction du flux si rien n'a pu y être écrit, sinon dans une autre, ouverte après l'annulation de la première (jamais
+  deux connexions à la fois). Ce que le flux avait écrit, publié, mis en cache ou envoyé aux navigateurs reste annulé. Si
+  l'événement ne peut pas être enregistré, la route répond l'erreur de la base, pas le refus, comme avec `onFail`.
   **Dire ce qui bloque** : `params` (sur `fail`, `missing` et `onConflict`) nomme des valeurs du flux, en snake_case, et le
   message les reprend par leur nom : `"message": "le document {numero} est déjà en cours", "params": [{ "field": "numero",
   "value": { "kind": "path", "path": "doc.number" } }]` répond `{ "error", "code", "message", "params": { "numero": "F-12" } }`.
@@ -1148,7 +1153,10 @@ workspace généré (avec ses propres tests : `cargo test -p eda-runtime`), et v
     d'enregistrement n'est consommé que par le compte pour lequel il a été émis. La clé d'un appareil (`credential_id`,
     unique dans toute la table `webauthn_credentials`) ne peut être que sur un compte. La fin d'enregistrement refuse en
     `400 invalid passkey`, la fin de connexion en `401 invalid passkey` (même réponse faux, rejoué, expiré ou mal formé) ;
-    elle donne le compte du défi, auquel on signe un jeton, et tient à jour le compteur de signature.
+    elle donne le compte du défi, auquel on signe un jeton, et tient à jour le compteur de signature. `onFail { publish?, fail? }`
+    sur `passkeyLoginFinish` garde une trace du refus et choisit la réponse, comme sur `totpVerify`. L'événement est validé avec la
+    consommation du défi : une réponse refusée ne se retente pas sur le même défi (sans `publish`, le refus annule sa
+    consommation). Le compte n'est pas connu à ce moment-là : `bind` ne s'y lit pas.
   - Un compte sans passkey reçoit un 401 au début de connexion, ce qui révèle qu'il n'en a pas : à protéger par un
     `rateLimit` (la vitrine : 10 par 15 minutes).
   - **Connexion sans identifiant (passkey « découvrable »)** : `passkeyLoginStart` **sans `account`**. Le défi ne nomme
@@ -1764,7 +1772,7 @@ verrou, chaque instruction voyait déjà ce qui est validé quand elle s'exécut
 Dès qu'un bloc a **écrit, verrouillé (`lock`) ou exécuté du Rust brut**, la transaction reste ouverte jusqu'au bout :
 l'écriture, l'outbox et l'`audit` sont validés ensemble. Une étape lente placée là garde sa connexion et ses verrous, et
 `sb validate` le signale (`W_SLOW_STEP_AFTER_WRITE`, `W_HTTP_CALL_AFTER_WRITE`) : la mettre avant la première écriture. Le refus
-d'un `verifyPassword` qui publie (`onFail`) ouvre sa transaction pour son événement. Un consumer `idempotentOn` écrit sa marque
+d'un `verifyPassword` qui publie (`onFail`) et un `fail` avec `publish` ouvrent leur transaction pour leur événement. Un consumer `idempotentOn` écrit sa marque
 d'abord : il garde sa transaction. Les règles sont dans `sb_model::transaction`, partagées par le générateur et la validation.
 Mesuré sur un service de connexion (4 hachages à la fois, 10 connexions), 200 connexions simultanées vers des adresses au
 hasard : le p99 d'un renouvellement de session (connexion TCP établie) passe de 1 386 ms à 11 et 34 ms sur deux essais, et les

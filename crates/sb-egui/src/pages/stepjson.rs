@@ -80,7 +80,10 @@ pub fn has_editor(kind: &str, key: &str, spec_kind: &Kind, table: bool) -> bool 
         }
         ("callRpc" | "httpCall", "circuit") => true,
         ("checkQuota", "period") => true,
-        ("verifyPassword" | "totpVerify" | "recoveryCodeUse", "onFail") => true,
+        ("verifyPassword" | "totpVerify" | "recoveryCodeUse" | "passkeyLoginFinish", "onFail") => {
+            true
+        }
+        ("fail", "publish") => true,
         ("refreshRotate", "onReplay") => true,
         ("passwordStrength", "inputs") => true,
         ("verifyJwt", "otherIssuer") => true,
@@ -161,10 +164,11 @@ pub fn structured(
         }
         ("callRpc" | "httpCall", "circuit") => super::stepshape::circuit(ui, id, text),
         ("checkQuota", "period") => super::stepshape::period(ui, id, text),
-        ("verifyPassword" | "totpVerify" | "recoveryCodeUse", "onFail")
+        ("verifyPassword" | "totpVerify" | "recoveryCodeUse" | "passkeyLoginFinish", "onFail")
         | ("refreshRotate", "onReplay") => {
             super::stepshape::on_fail(app, ui, id, service, text, vars)
         }
+        ("fail", "publish") => super::stepshape::refusal_event(app, ui, id, service, text, vars),
         ("passwordStrength", "inputs") => {
             super::stepshape::values(app, ui, id, text, vars, "+ Ajouter un texte")
         }
