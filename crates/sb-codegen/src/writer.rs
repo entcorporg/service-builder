@@ -15,6 +15,12 @@ pub struct Code {
     pub late_place: bool,
     /// Whether the handler being written surely holds its `write_place` at this point of its code.
     pub placed: bool,
+    /// Whether the transaction the handler being written had opened is given back at this point of its code: it had only read,
+    /// and the next step that needs it opens another one in the same variable.
+    pub paused: bool,
+    /// Whether the handler being written may have written, or locked, at this point of its code: its transaction stays open
+    /// from there to its commit.
+    pub kept: bool,
     /// Whether the handler being written notes in `__changed` what its run leaves behind, the record of its event apart: an
     /// idempotent consumer, one of whose runs at least may leave nothing.
     pub notes_changes: bool,

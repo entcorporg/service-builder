@@ -2112,7 +2112,8 @@ pub enum Step {
         /// At most this many of these running at the same time in an instance: the work costs memory (argon2 takes 19 MiB
         /// per hash) or processor, and a burst of requests would otherwise take all of it at once. The next ones **wait their
         /// turn** (the work is local and always ends, so a queue is worth it, unlike the bulkhead of a call to a service that may
-        /// be down); one that has waited `LIMIT_WAIT_MS` (10 seconds by default) is a `503` with a `Retry-After`. Left out, the
+        /// be down); one that has waited `LIMIT_WAIT_MS` (10 seconds by default), or finds `LIMIT_MAX_WAITING` of them (32 per
+        /// place by default) waiting already, is a `503` with a `Retry-After`. Left out, the
         /// step is not limited.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_concurrent: Option<u32>,

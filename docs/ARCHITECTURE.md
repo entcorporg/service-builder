@@ -538,9 +538,11 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   `maxConcurrent: 4`, quatre hachages tournent et les autres attendent.
   - `maxConcurrent` (1 à 10 000, `E_MAX_CONCURRENT`) : au plus autant d'exécutions en même temps **dans une instance**. Les
     suivantes **attendent leur tour**, dans l'ordre d'arrivée : c'est l'inverse de la cloison d'un appel, parce que le travail
-    est local et finit toujours (une requête en attente ne retient qu'elle-même). Une attente de plus de `LIMIT_WAIT_MS`
-    (10 000 par défaut) est un `503` avec `Retry-After: 1` : l'instance est saturée, mieux vaut ailleurs. Hors route, ce `503`
-    est un échec du consumer (reprise, puis DLQ).
+    est local et finit toujours (une requête en attente ne retient qu'elle-même : un flux qui n'a fait que lire rend sa
+    connexion avant d'attendre, voir « Persistance et outbox »). La file est **bornée** : au plus `LIMIT_MAX_WAITING` en attente
+    par groupe (32 par place par défaut, soit 128 pour 4 places ; `0` : pas de file), la suivante est refusée **tout de suite**
+    en `503` avec `Retry-After: 1`. Une attente de plus de `LIMIT_WAIT_MS` (10 000 par défaut) l'est aussi : l'instance est
+    saturée, mieux vaut ailleurs. Hors route, ce `503` est un échec du consumer (reprise, puis DLQ).
   - `concurrencyGroup` (minuscules, chiffres, `_`, `-` ; `E_CONCURRENCY_GROUP`) : les étapes du service qui nomment le même
     groupe **partagent ses places**, et doivent demander le même nombre (`E_CONCURRENCY_GROUP_SIZE`). C'est ce qui borne
     vraiment la mémoire : `hashPassword` (inscription, changement de mot de passe) et `verifyPassword` (connexion) dans le
@@ -1255,11 +1257,12 @@ workspace généré (avec ses propres tests : `cargo test -p eda-runtime`), et v
     valeur stable du flux (la commande), pas un jeton tiré à chaque passage. Twilio n'a pas d'équivalent : pas de clé, donc pas de
     réessai (un SMS envoyé deux fois est deux SMS).
   - **Et la transaction ?** La transaction du flux (`tx`) s'ouvre au premier bloc qui en a besoin : un appel placé avant tout
-    accès à la base n'en tient aucune. Placé après, il y attend avec **une connexion du pool** prise, et les **verrous de lignes**
-    de tout ce que le flux a déjà écrit. Choix : l'appel reste dans le
+    accès à la base n'en tient aucune, et placé après des **lectures** non plus : la transaction qui n'a fait que lire est rendue
+    avant l'appel (voir « Persistance et outbox »). Placé après une **écriture**, il y attend avec **une connexion du pool**
+    prise, et les **verrous de lignes** de tout ce que le flux a déjà écrit. Choix : l'appel reste dans le
     flux (le résultat doit pouvoir décider de ce qui est écrit, et un échec annule tout), mais il est **borné** : `timeoutSecs` de 1 à
     30 s par tentative, et `timeoutSecs × (retries + 1)` au plus 60 s (`E_HTTP_CALL_TIMEOUT`, `E_HTTP_CALL_RETRIES`,
-    `E_HTTP_CALL_BUDGET`). Placer l'appel **avant** les écritures : après un `sql` qui écrit, `W_HTTP_CALL_AFTER_WRITE` rappelle que
+    `E_HTTP_CALL_BUDGET`). Placer l'appel **avant** les écritures : après un bloc qui écrit ou verrouille, `W_HTTP_CALL_AFTER_WRITE` rappelle que
     ces lignes restent verrouillées pendant l'attente. L'inverse existe aussi : si le `commit` échoue après l'appel, l'effet externe
     a eu lieu et ne se défait pas, d'où la clé d'idempotence (le rejeu d'un événement ou d'une requête ne facture pas deux fois).
     Une file d'appels asynchrone (appeler après le commit, avec reprise) n'est pas fournie.
@@ -1605,6 +1608,21 @@ bras répond toujours peut l'ouvrir dans ce bras seulement (`GET /me` : le succ�
 l'ouvre pour son `select`) ; une boucle qui en a besoin l'ouvre avant elle. Un chemin qui n'en a jamais besoin n'en ouvre pas, et
 n'a rien à valider. Un bloc qui contient du Rust brut (`code`, expression ou condition `raw`) est supposé s'en servir. Un flow ne parle donc jamais à Kafka : l'étape *Publier* écrit une ligne
 dans la table `outbox`, et un **relais** la transmet au broker.
+
+**Une étape lente ne tient pas de connexion tant que rien n'est écrit.** `hashPassword`, `verifyPassword`, `passwordStrength`,
+`callRpc`, `httpCall` et les objets S3 attendent leur tour, un calcul ou un autre service, sans la base. Si la transaction n'a
+fait que lire (`only_reads`), elle est close avant l'étape et sa connexion rendue ; le premier bloc suivant qui a besoin de la
+base en ouvre une autre, avec sa place s'il écrit (`pause_tx`, `resume_tx`). Rien n'est perdu : en `READ COMMITTED` et sans
+verrou, chaque instruction voyait déjà ce qui est validé quand elle s'exécute. Ce qui a été lu peut donc avoir changé quand on
+écrit, **comme avant** : quand cela compte (un jeton à usage unique, un solde), la condition est dans le `where` de l'écriture.
+Dès qu'un bloc a **écrit, verrouillé (`lock`) ou exécuté du Rust brut**, la transaction reste ouverte jusqu'au bout :
+l'écriture, l'outbox et l'`audit` sont validés ensemble. Une étape lente placée là garde sa connexion et ses verrous, et
+`sb validate` le signale (`W_SLOW_STEP_AFTER_WRITE`, `W_HTTP_CALL_AFTER_WRITE`) : la mettre avant la première écriture. Le refus
+d'un `verifyPassword` qui publie (`onFail`) ouvre sa transaction pour son événement. Un consumer `idempotentOn` écrit sa marque
+d'abord : il garde sa transaction. Les règles sont dans `sb_model::transaction`, partagées par le générateur et la validation.
+Mesuré sur un service de connexion (4 hachages à la fois, 10 connexions), 200 connexions simultanées vers des adresses au
+hasard : le p99 d'un renouvellement de session (connexion TCP établie) passe de 1 386 ms à 11 et 34 ms sur deux essais, et les
+connexions en transaction de 7,5 à 1 en moyenne.
 
 **Part du pool réservée aux lectures.** Quand le disque gèle, chaque `COMMIT` qui a écrit attend, sa connexion prise : sans
 précaution tout le pool y passe, et un `select` qui n'a rien à écrire attend aussi son `BEGIN`. Le pool reste unique

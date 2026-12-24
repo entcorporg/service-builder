@@ -509,29 +509,26 @@ impl Checker<'_> {
         }
     }
 
-    /// A call that follows a write of the flow holds the row locks of that write while it waits.
-    pub(super) fn http_call_after_write(&mut self, path: &str, before: &[Step], step: &Step) {
-        if !matches!(step, Step::HttpCall { .. }) {
-            return;
-        }
-        let mut wrote = false;
-        for s in before {
-            s.walk(&mut |x| {
-                wrote |= matches!(
-                    x,
-                    Step::Sql {
-                        op: SqlOp::Insert | SqlOp::Upsert | SqlOp::Update | SqlOp::Delete,
-                        ..
-                    }
-                );
-            });
-        }
-        if wrote {
-            self.warn(
-                "W_HTTP_CALL_AFTER_WRITE",
-                path,
-                "this call waits inside the transaction after a write: the rows it wrote stay locked until the answer comes. Call first, write after",
-            );
+    /// A slow step that follows a write of the flow holds the connection and the row locks of that write while it waits: the
+    /// transaction is given back before a slow step as long as it has only read, and kept from its first write on.
+    pub(super) fn slow_steps_held(&mut self, base: &str, steps: &[Step]) {
+        for (path, step, kept) in crate::transaction::slow_steps(base, steps) {
+            if !kept {
+                continue;
+            }
+            match step {
+                Step::HttpCall { .. } => self.warn(
+                    "W_HTTP_CALL_AFTER_WRITE",
+                    path,
+                    "this call waits inside the transaction after a write (or a lock, or Rust of your own, that may write): the rows it wrote stay locked and its connection is taken until the answer comes. Call first, write after",
+                ),
+                Step::HashPassword { .. } | Step::VerifyPassword { .. } | Step::CallRpc { .. } => self.warn(
+                    "W_SLOW_STEP_AFTER_WRITE",
+                    path,
+                    "this slow step comes after a write (or a lock, or Rust of your own, that may write): the transaction keeps its connection and its row locks while it waits. Put it before the first write: after reads only, the connection is given back",
+                ),
+                _ => {}
+            }
         }
     }
 }

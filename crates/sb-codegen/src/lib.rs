@@ -16,6 +16,8 @@ mod mta;
 #[cfg(test)]
 mod nested_tests;
 pub mod openapi;
+#[cfg(test)]
+mod pause_tests;
 pub mod pods;
 mod proto;
 pub mod rawcheck;

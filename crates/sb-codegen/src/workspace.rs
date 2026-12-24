@@ -568,7 +568,8 @@ fn readme(project: &Project) -> String {
          `OUTBOX_MAX_ATTEMPTS`, and `DRAGONFLY_URL` for a service that pushes events to the browsers, counts a shared rate limit \
          or keeps a cache (a `publishLive` step and the cache writes: sent right after the commit, best effort), and the key a service signs its proof-of-work challenges with \
          (`CHALLENGE_HMAC_KEY` by default, the same on every replica, required in production). `LIMIT_WAIT_MS` (10000) is how long a step with \
-         `maxConcurrent` waits for a place before it answers a 503, `JWKS_PUBLISH_EVERY_SECS` (300) how often a service publishes its keys again.\n\
+         `maxConcurrent` waits for a place before it answers a 503, `LIMIT_MAX_WAITING` (32 per place) how many wait at most in a group, the next one \
+         getting its 503 at once, `JWKS_PUBLISH_EVERY_SECS` (300) how often a service publishes its keys again.\n\
          - A step with a `metric` name is measured, when the project has a metrics exporter: `sb_step_runs_total{service, step, outcome}` \
          (`ok`: the flow went on; `stopped`: the step ended it) and the histogram `sb_step_duration_seconds{service, step}`. In such a service, \
          `<handler>__tx_begin` (the wait for a place to write and for a connection of the pool, and `BEGIN`) and `<handler>__tx_commit` are measured too (not a `commit` \

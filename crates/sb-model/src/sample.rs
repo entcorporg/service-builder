@@ -1243,6 +1243,30 @@ pub fn add_login(p: &mut Project) {
         "LoginAck",
         vec![field("email", string()), field("access_token", string())],
     ));
+    p.messages
+        .push(api("AccountHash", vec![field("password_hash", string())]));
+    let mut found = sql_read("g11", SqlOp::Select, "accounts", "found");
+    if let Step::Sql {
+        columns,
+        many,
+        into,
+        conditions,
+        limit,
+        ..
+    } = &mut found
+    {
+        *columns = vec!["password_hash".into()];
+        *many = true;
+        *into = Some("AccountHash".into());
+        *limit = Some(1);
+        *conditions = vec![SqlCondition {
+            or: Vec::new(),
+            column: "email".into(),
+            op: CmpOp::Eq,
+            value: path("input.email"),
+            test: Default::default(),
+        }];
+    }
     let mut password_hash = Column::new("password_hash", ColumnType::String);
     password_hash.nullable = false;
     let mut email_column = Column::new("email", ColumnType::String);
@@ -1258,8 +1282,8 @@ pub fn add_login(p: &mut Project) {
     p.services[0].routes.push(Route {
         response_format: Default::default(),
         body_format: Default::default(),
- csv_mode: Default::default(),
- internal: false,
+        csv_mode: Default::default(),
+        internal: false,
         name: "login".into(),
         method: HttpMethod::Post,
         path: "/login".into(),
@@ -1276,17 +1300,29 @@ pub fn add_login(p: &mut Project) {
                 shared: true,
                 metric: None,
             },
-            // None for an unknown account: the check below then runs against a dummy hash.
+            // None for an unknown account: the check below then runs against a dummy hash. Read by an `sql` step, not by Rust
+            // that the generator cannot read: it then knows that nothing is written, and holds no connection during the check.
             Step::Let {
                 id: "g2".into(),
                 name: "stored".into(),
                 value_type: FieldType::String,
                 optional: true,
                 repeated: false,
-                mutable: false,
-                value: raw(
-                    "sqlx::query_scalar::<_, String>(\"SELECT password_hash FROM accounts WHERE email = $1\").bind(input.email.clone()).fetch_optional(&mut *tx).await?",
-                ),
+                mutable: true,
+                value: lit(Value::Null),
+                metric: None,
+            },
+            found,
+            Step::ForEach {
+                id: "g12".into(),
+                item: "account".into(),
+                list: path("found"),
+                steps: vec![Step::Assign {
+                    id: "g13".into(),
+                    name: "stored".into(),
+                    value: path("account.password_hash"),
+                    metric: None,
+                }],
                 metric: None,
             },
             Step::VerifyPassword {
@@ -4452,9 +4488,9 @@ pub fn add_mailer(p: &mut Project) {
         .iter_mut()
         .find(|r| r.name == "signup")
         .expect("add_signup first");
-    // Before the answer: the event is queued with the transaction, and goes out once the account is.
+    // After the hash, which holds no connection: the event is queued with the transaction, and goes out once the account is.
     signup.steps.insert(
-        1,
+        2,
         Step::Let {
             id: "m1".into(),
             name: "user_id".into(),
@@ -4467,7 +4503,7 @@ pub fn add_mailer(p: &mut Project) {
         },
     );
     signup.steps.insert(
-        2,
+        3,
         Step::Publish {
             id: "m2".into(),
             topic: "accounts.registered".into(),

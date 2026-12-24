@@ -77,9 +77,14 @@ Each step has a `type` and an `id` unique in the project. The families:
 | Escape hatch | `code` (raw Rust, not checked by the validator) |
 
 Heavy steps (`hashPassword`, `verifyPassword`, `passwordStrength`, `pdfDocument`, `objectPut`, `objectGet`) take
-`maxConcurrent` (at most that many at a time in an instance, the next ones wait, a `503` after `LIMIT_WAIT_MS`) and
+`maxConcurrent` (at most that many at a time in an instance, the next ones wait, a `503` after `LIMIT_WAIT_MS`, or at once when `LIMIT_MAX_WAITING` wait already) and
 `concurrencyGroup` (steps of the service naming the same group share its places and ask for the same count). Put every
 argon2 step of a service in one group (`"maxConcurrent": 4, "concurrencyGroup": "argon2"`): each hash takes 19 MiB.
+
+Put slow steps (`hashPassword`, `verifyPassword`, `callRpc`, `httpCall`) before the first write of the flow. After reads
+only, the connection to the database is given back while they wait; after a write, a `lock` or raw Rust, it is held with the
+locked rows (`W_SLOW_STEP_AFTER_WRITE`). What was read before may have changed since: a write that depends on it checks
+it again in its `where` (a single-use token: `used = false`). Read with an `sql` step, not with raw Rust, which counts as a write.
 
 A route with `"internal": true` is for the other services only (a JWKS, a lookup between services): not routed by the
 proxy, not in the OpenAPI document, not a GraphQL mutation, and a `404` for a request that came through a proxy.

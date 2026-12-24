@@ -15,6 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sb_model::names::route_params;
 use sb_model::names::{shouty, snake, topic_const};
+use sb_model::transaction::{
+    always_returns, gives_back, has_raw, only_reads, opens_here, slow_steps, writes_itself,
+};
 use sb_model::typing::{Literal, Scope, TypeRef};
 use sb_model::{Assignment, OnFail, PdfAlign, PdfFormat, PdfSeparatorKind, Weakness};
 use sb_model::{
@@ -2085,7 +2088,7 @@ fn begin(c: &mut Code, service: &Service, writes: bool) {
     if c.reads_only {
         tx_line(c, "begin", "let mut tx = ctx.db.begin().await?;");
     } else if !c.placed {
-        c.line("// Only some paths write: this one starts as a read, and takes a place if it comes to a write.");
+        c.line("// It starts as a read, and takes a place if it comes to a write.");
         c.line("let mut __place: Option<eda_runtime::WritePlace> = None;");
         tx_line(c, "begin", "let mut tx = ctx.db.begin().await?;");
     } else {
@@ -2129,9 +2132,46 @@ fn plan_place(c: &mut Code, steps: &[Step]) {
     c.reads_only = steps.iter().all(only_reads);
     c.late_place = !c.reads_only && {
         let (goes_on, answers) = read_paths(steps);
-        goes_on || answers
+        // What it read is given back before a slow step: the place too is for the writes that follow.
+        goes_on || answers || slow_steps("", steps).iter().any(|(_, _, kept)| !kept)
     };
     c.placed = false;
+    c.paused = false;
+    c.kept = false;
+}
+
+/// Before a slow step that does not use the database (a password to hash, its turn to wait for, another service to call): a
+/// transaction that has only read is ended, its connection given back. No place is held then (see `plan_place`).
+fn pause_tx(c: &mut Code) {
+    c.line("// Nothing is written yet: the connection is given back while the next step waits.");
+    tx_line(c, "commit", "tx.commit().await?;");
+    c.paused = true;
+}
+
+/// The transaction again, for a step that needs it after a slow one. `writes`: see [`begin`].
+fn resume_tx(c: &mut Code, writes: bool) {
+    if writes {
+        tx_line(
+            c,
+            "begin",
+            "__place = Some(eda_runtime::write_place().await?);\ntx = ctx.db.begin().await?;",
+        );
+        c.placed = true;
+    } else {
+        tx_line(c, "begin", "tx = ctx.db.begin().await?;");
+    }
+    c.paused = false;
+}
+
+/// The transaction open, with a place to write, whatever was open before.
+fn ready_to_write(c: &mut Code, service: &Service) {
+    if !c.tx_open {
+        begin(c, service, true);
+    } else if c.paused {
+        resume_tx(c, true);
+    } else if c.late_place && !c.placed {
+        take_place(c);
+    }
 }
 
 /// A statement that opens or commits the transaction, timed (the wait for a connection of the pool, the commit) where the
@@ -2166,7 +2206,10 @@ fn commit(c: &mut Code, service: &Service) {
     if !c.tx_open {
         return;
     }
-    commit_tx(c);
+    // Given back after what it read, and not needed since.
+    if !c.paused {
+        commit_tx(c);
+    }
     if uses_live(service) {
         c.line("live.flush().await;");
     }
@@ -3051,6 +3094,7 @@ fn consumer_flows_rs(
             // The record of the event is a write.
             c.reads_only = false;
             begin(&mut c, service, true);
+            c.kept = true;
             // Recorded in this transaction: a handling that fails leaves no trace, and the retry does the work.
             c.open(format!(
                 "if !eda_runtime::dedup::first_time(&mut tx, {:?}, &input.{field}.to_string()).await?",
@@ -3190,6 +3234,14 @@ fn scheduler_rs(service: &Service) -> String {
     c.finish()
 }
 
+/// At the end of an arm or of a loop: what follows finds the transaction as it was before the block, open or given back.
+fn end_of_block(c: &mut Code, block: &[Step], paused: bool) {
+    if c.paused && !paused && !always_returns(block) {
+        resume_tx(c, false);
+    }
+    c.paused = paused;
+}
+
 fn steps(
     c: &mut Code,
     project: &Project,
@@ -3204,9 +3256,19 @@ fn steps(
         c.tail = outer_tail && i + 1 == list.len();
         if !c.tx_open && opens_here(step) {
             begin(c, service, writes_itself(step));
+        } else if c.paused && opens_here(step) {
+            // When all that is left writes, and never waits again before it does, the place comes with the connection.
+            let rest = &list[i..];
+            let writes = !c.reads_only
+                && read_paths(rest) == (false, false)
+                && slow_steps("", rest).iter().all(|(_, _, kept)| *kept);
+            resume_tx(c, writes || writes_itself(step));
+        } else if c.tx_open && !c.paused && !c.kept && gives_back(step) {
+            pause_tx(c);
         } else if c.tx_open && c.late_place && !c.placed && writes_itself(step) {
             take_place(c);
         }
+        c.kept |= writes_itself(step);
         // Before the step: Rust of the project's own may leave the handler.
         if c.notes_changes && trace(step) == Trace::Always {
             c.line("__changed = true;");
@@ -3536,6 +3598,9 @@ fn steps(
                 // branch, start from what was open before it.
                 let open = c.tx_open;
                 let placed = c.placed;
+                let paused = c.paused;
+                let before = c.kept;
+                let mut kept = before;
                 // An `if` with an `else` whose arms both answer is the value of the function when it comes last.
                 let here = c.tail;
                 c.tail = here
@@ -3551,8 +3616,11 @@ fn steps(
                     response,
                     reply,
                 )?;
+                end_of_block(c, then, paused);
+                kept |= c.kept && !always_returns(then);
                 c.tx_open = open;
                 c.placed = placed;
+                c.kept = before;
                 if !otherwise.is_empty() {
                     c.close_open("else");
                     steps(
@@ -3564,9 +3632,12 @@ fn steps(
                         response,
                         reply,
                     )?;
+                    end_of_block(c, otherwise, paused);
+                    kept |= c.kept && !always_returns(otherwise);
                     c.tx_open = open;
                     c.placed = placed;
                 }
+                c.kept = kept;
                 c.tail = here;
                 c.close();
             }
@@ -3593,7 +3664,9 @@ fn steps(
                     },
                 );
                 let here = std::mem::replace(&mut c.tail, false);
+                let paused = c.paused;
                 steps(c, project, service, &mut inner, body, response, reply)?;
+                end_of_block(c, body, paused);
                 c.tail = here;
                 c.close();
             }
@@ -3798,6 +3871,7 @@ fn steps(
                                 on_fail_lines(
                                     c,
                                     project,
+                                    service,
                                     &inner,
                                     on_fail,
                                     "eda_runtime::refresh::refused()",
@@ -4219,6 +4293,7 @@ fn steps(
                     on_fail_lines(
                         c,
                         project,
+                        service,
                         scope,
                         on_fail,
                         "eda_runtime::http::HttpError::unauthorized(\"invalid credentials\").into()",
@@ -4379,7 +4454,7 @@ fn steps(
                     code_ref = crate::expr::by_ref(&code),
                     account_ref = crate::expr::by_ref(&account)
                 );
-                refusing_call(c, project, scope, &call, on_fail.as_ref())?;
+                refusing_call(c, project, service, scope, &call, on_fail.as_ref())?;
             }
             Step::RecoveryCodes {
                 account,
@@ -4414,7 +4489,7 @@ fn steps(
                     account_ref = crate::expr::by_ref(&account),
                     code_ref = crate::expr::by_ref(&code)
                 );
-                refusing_call(c, project, scope, &call, on_fail.as_ref())?;
+                refusing_call(c, project, service, scope, &call, on_fail.as_ref())?;
             }
             Step::PasskeyRegisterStart {
                 account,
@@ -5802,98 +5877,6 @@ fn http_error(status: u16, message: &str, code: Option<&str>) -> String {
     format!("eda_runtime::http::HttpError::new({status}, {message:?}){code}")
 }
 
-/// Whether a step writes Rust of the project's own (a `code` step, a raw expression or condition): it may use `tx`.
-fn has_raw(value: &impl serde::Serialize) -> bool {
-    serde_json::to_string(value).is_ok_and(|json| json.contains("\"kind\":\"raw\""))
-}
-
-/// Whether a step, or one inside it, needs the transaction of the handler: everything but the checks and computations that
-/// read the request and the variables only (a token, a rate limit, a hash, the cache, a refusal, the answer).
-fn needs_tx(step: &Step) -> bool {
-    match step {
-        Step::Branch {
-            condition,
-            then,
-            otherwise,
-            ..
-        } => has_raw(condition) || then.iter().chain(otherwise).any(needs_tx),
-        Step::ForEach { list, steps, .. } => has_raw(list) || steps.iter().any(needs_tx),
-        Step::Log { .. }
-        | Step::Let { .. }
-        | Step::Assign { .. }
-        | Step::Append { .. }
-        | Step::VerifyJwt { .. }
-        | Step::RateLimit { .. }
-        | Step::RequirePermission { .. }
-        | Step::Fail { .. }
-        | Step::PasswordStrength { .. }
-        | Step::HashPassword { .. }
-        | Step::Sha256 { .. }
-        | Step::RandomToken { .. }
-        | Step::Encrypt { .. }
-        | Step::Decrypt { .. }
-        | Step::SignJwt { .. }
-        | Step::CacheGet { .. }
-        | Step::VerifyHmac { .. }
-        | Step::Jwks { .. }
-        | Step::ImageSniff { .. }
-        | Step::ObjectPut { .. }
-        | Step::ObjectGet { .. }
-        | Step::ObjectDelete { .. }
-        | Step::ObjectPresignGet { .. }
-        | Step::ObjectPresignPut { .. }
-        | Step::PdfDocument { .. }
-        | Step::PdfText { .. }
-        | Step::PdfColumns { .. }
-        | Step::PdfTable { .. }
-        | Step::PdfFields { .. }
-        | Step::PdfImage { .. }
-        | Step::PdfSeparator { .. }
-        | Step::PdfRender { .. }
-        // An outbound call above all: a connection of the pool is not held while another service answers.
-        | Step::HttpCall { .. }
-        | Step::Respond { .. }
-        | Step::Include { .. } => has_raw(step),
-        _ => true,
-    }
-}
-
-/// Whether a step, and all those inside it, leave the database as it is and lock nothing in it: a handler made of such steps
-/// has no WAL to wait for at its commit, and keeps the connections `eda_runtime::write_place` sets aside. A step that is not
-/// named here writes, and so may one that holds Rust of the project's own.
-fn only_reads(step: &Step) -> bool {
-    match step {
-        Step::Branch {
-            condition,
-            then,
-            otherwise,
-            ..
-        } => !has_raw(condition) && then.iter().chain(otherwise).all(only_reads),
-        Step::ForEach { list, steps, .. } => !has_raw(list) && steps.iter().all(only_reads),
-        Step::Sql { op, lock, .. } => {
-            matches!(op, SqlOp::Select | SqlOp::Count | SqlOp::Aggregate)
-                && lock.is_none()
-                && !has_raw(step)
-        }
-        // Its audit event goes through the outbox.
-        Step::VerifyPassword { on_fail, .. } => {
-            on_fail.as_ref().is_none_or(|f| f.publish.is_none()) && !has_raw(step)
-        }
-        // What is sent to the browsers and to the cache waits for the commit in memory; an RPC writes in the database of
-        // the other service.
-        Step::AuditRead { .. }
-        | Step::CallRpc { .. }
-        | Step::PublishLive { .. }
-        | Step::LiveGrants { .. }
-        | Step::SessionTrace { .. }
-        | Step::SessionRevoke { .. }
-        | Step::CacheSet { .. }
-        | Step::CacheUpdate { .. }
-        | Step::CacheDelete { .. } => !has_raw(step),
-        _ => !needs_tx(step),
-    }
-}
-
 /// What a step leaves behind once its handler has committed, the steps inside it apart: they say it themselves.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Trace {
@@ -5937,15 +5920,6 @@ fn trace(step: &Step) -> Trace {
         | Step::SessionRevoke { .. } => Trace::Always,
         _ if only_reads(step) => Trace::Never,
         _ => Trace::Always,
-    }
-}
-
-/// Whether a place to write must be held before this step. A branch leaves it to its arms, unless its condition is Rust of
-/// the project's own; a loop that writes takes it before its first turn.
-fn writes_itself(step: &Step) -> bool {
-    match step {
-        Step::Branch { condition, .. } => has_raw(condition),
-        _ => !only_reads(step),
     }
 }
 
@@ -6007,36 +5981,6 @@ fn pdf_value(project: &Project, scope: &Scope, value: &Expr) -> Result<String, C
             lower(project, scope, value, &TypeRef::scalar(FieldType::String))?
         )),
     }
-}
-
-/// Whether the transaction must be open before this step, when it is not yet. A branch can leave it to its arms when each
-/// arm that needs it also always answers (`GET /me`: the cache hit answers without one, the miss opens it for its select);
-/// a loop cannot, a transaction is opened once.
-fn opens_here(step: &Step) -> bool {
-    match step {
-        Step::Branch {
-            condition,
-            then,
-            otherwise,
-            ..
-        } => {
-            let own = |arm: &[Step]| !arm.iter().any(needs_tx) || always_returns(arm);
-            has_raw(condition) || !(own(then) && own(otherwise))
-        }
-        _ => needs_tx(step),
-    }
-}
-
-/// Whether every path through these steps ends the handler with their last step (an answer, a refusal): the end of the
-/// handler is then never reached, and is not written.
-fn always_returns(list: &[Step]) -> bool {
-    list.last().is_some_and(|step| match step {
-        Step::Respond { .. } | Step::Fail { .. } => true,
-        Step::Branch {
-            then, otherwise, ..
-        } => !otherwise.is_empty() && always_returns(then) && always_returns(otherwise),
-        _ => false,
-    })
 }
 
 fn describe(step: &Step) -> String {
@@ -6214,6 +6158,7 @@ fn publish_lines(
 fn refusing_call(
     c: &mut Code,
     project: &Project,
+    service: &Service,
     scope: &Scope,
     call: &str,
     on_fail: Option<&OnFail>,
@@ -6226,7 +6171,7 @@ fn refusing_call(
     c.line("if refusal.downcast_ref::<eda_runtime::http::HttpError>().is_none() {");
     c.line("return Err(refusal);");
     c.line("}");
-    on_fail_lines(c, project, scope, on_fail, "refusal")?;
+    on_fail_lines(c, project, service, scope, on_fail, "refusal")?;
     c.close();
     Ok(())
 }
@@ -6261,13 +6206,18 @@ fn sql_bind(code: &str) -> String {
 fn on_fail_lines(
     c: &mut Code,
     project: &Project,
+    service: &Service,
     scope: &Scope,
     on_fail: &OnFail,
     default_error: &str,
 ) -> Result<(), CodegenError> {
     if let Some(publish) = &on_fail.publish {
+        // A password check does not hold the transaction: its refusal opens it for its event.
+        let (open, paused, placed) = (c.tx_open, c.paused, c.placed);
+        ready_to_write(c, service);
         publish_lines(c, project, scope, &publish.topic, &publish.payload)?;
         commit_tx(c);
+        (c.tx_open, c.paused, c.placed) = (open, paused, placed);
     }
     match &on_fail.fail {
         Some(fail) => {

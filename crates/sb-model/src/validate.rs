@@ -910,6 +910,7 @@ impl<'a> Checker<'a> {
                         },
                     };
                     let mut scope = Scope::with_input(&r.request);
+                    self.slow_steps_held(&format!("{rp}/steps"), &r.steps);
                     let returns = self.steps(&env, &format!("{rp}/steps"), &r.steps, &mut scope);
                     if !returns {
                         self.warn(
@@ -990,6 +991,7 @@ impl<'a> Checker<'a> {
                     handler: Handler::Consumer,
                 };
                 let mut scope = Scope::with_input(&topic.message);
+                self.slow_steps_held(&format!("{cp}/steps"), &c.steps);
                 self.steps(&env, &format!("{cp}/steps"), &c.steps, &mut scope);
             }
 
@@ -1027,6 +1029,7 @@ impl<'a> Checker<'a> {
                     handler: Handler::Consumer,
                 };
                 let mut scope = Scope::default();
+                self.slow_steps_held(&format!("{jp}/steps"), &job.steps);
                 self.steps(&env, &format!("{jp}/steps"), &job.steps, &mut scope);
             }
         }
@@ -1330,6 +1333,7 @@ impl<'a> Checker<'a> {
                 },
             };
             let mut scope = Scope::with_input(&r.request);
+            self.slow_steps_held(&format!("{rp}/steps"), &r.steps);
             let returns = self.steps(&env, &format!("{rp}/steps"), &r.steps, &mut scope);
             if !returns {
                 self.warn(
@@ -3574,7 +3578,6 @@ impl<'a> Checker<'a> {
                     "this step is never executed because a previous step already responds",
                 );
             }
-            self.http_call_after_write(&path, &steps[..i], step);
             if self.step(env, &path, step, scope) {
                 returns = true;
             }
