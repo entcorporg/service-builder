@@ -751,7 +751,8 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   a une). Il se passe à `objectPut` (`body: input.raw`, vers Garage, MinIO ou AWS) ou s'écrit dans une colonne texte. Un seul
   champ par schéma, route POST/PUT/PATCH à corps JSON (`E_SOURCE_RAW_ROUTE`, `E_SOURCE_RAW_DUPLICATE`) ; le champ n'est pas
   dans le contrat OpenAPI. La limite de corps d'axum (2 Mio) s'applique.
-- **CORS** : les origines autorisées se règlent avec `CORS_ORIGINS` (`*` par défaut, à restreindre en production).
+- **CORS** : les origines autorisées se règlent avec `CORS_ORIGINS` (`*` par défaut, à restreindre en production). `Retry-After`
+  est exposé (`Access-Control-Expose-Headers`) : une page d'une autre origine lit combien de temps attendre après un 429 ou un 503.
 - **Ports** : chaque service a un port HTTP (`<SERVICE>_HTTP_PORT`), distinct des autres ports du projet. gRPC et HTTP
   tournent dans le même processus.
 - **Validation** : chemin bien formé (`E_ROUTE_PATH`), pas deux routes de même méthode et même forme
@@ -1986,7 +1987,8 @@ s'il **lit** quel frontend l'appelle (un champ d'une requête de route avec `sou
 lui seul est alors servi une fois par frontend sous `/<nom du frontend>`, que Traefik retire en posant `X-Frontend-ID`
 = le nom du frontend, par-dessus ce qu'a envoyé le client. Avec des frontends, Traefik
 répond au CORS (origines des frontends, avec identifiants) et les services démarrent avec `CORS_ORIGINS` vide pour que
-l'en-tête ne parte pas deux fois. Les chemins `/.well-known/...` sont servis sans préfixe.
+l'en-tête ne parte pas deux fois. Le proxy expose `Retry-After`, comme les services. Les chemins `/.well-known/...` sont
+servis sans préfixe.
 
 `rateAverage` et `rateBurst` limitent toute l'API. `traefik.rateLimits` ajoute une limite plus basse à un service
 (`{ "service": "Auth", "average": 20, "burst": 100 }`), comptée par adresse, un `/64` entier en IPv6 ; ses chemins

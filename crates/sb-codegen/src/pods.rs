@@ -1591,6 +1591,11 @@ fn traefik_middlewares(project: &Project) -> String {
             4,
             "accessControlAllowHeaders: [Content-Type, Accept, Authorization, X-Request-Id]",
         );
+        y.comment(
+            4,
+            "Without it the browser hides Retry-After from the page, which cannot tell how long to wait after a 429.",
+        );
+        y.line(4, "accessControlExposeHeaders: [Retry-After]");
         y.line(4, "accessControlMaxAge: 600");
         y.line(4, "addVaryHeader: true");
     }
@@ -2097,6 +2102,11 @@ mod tests {
         );
         let middlewares = file(&without, "traefik/dynamic/middlewares.yaml");
         assert!(!middlewares.contains("ipv6Subnet"), "{middlewares}");
+        // The browser hides from the page every header that is not listed: how long to wait after a 429 is.
+        assert!(
+            middlewares.contains("        accessControlExposeHeaders: [Retry-After]\n"),
+            "{middlewares}"
+        );
 
         let mut keys = p.services[0].routes[0].clone();
         keys.name = "keys".into();

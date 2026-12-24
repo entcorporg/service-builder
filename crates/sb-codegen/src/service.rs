@@ -1730,7 +1730,9 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     c.blank();
 
     c.open("fn cors(config: &Config) -> CorsLayer");
-    c.line("let layer = CorsLayer::new().allow_methods(Any).allow_headers(Any);");
+    c.line("// Without it the browser hides Retry-After from the page, which cannot tell how long to wait after a 429 or a 503.");
+    c.line("let exposed = [axum::http::header::RETRY_AFTER];");
+    c.line("let layer = CorsLayer::new().allow_methods(Any).allow_headers(Any).expose_headers(exposed);");
     c.open("if config.cors_origins.trim() == \"*\"");
     c.line("layer.allow_origin(Any)");
     c.close_open("else");

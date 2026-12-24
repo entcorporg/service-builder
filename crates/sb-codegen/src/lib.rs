@@ -3192,6 +3192,17 @@ mod tests {
     }
 
     #[test]
+    fn a_page_of_another_origin_can_read_how_long_to_wait() {
+        let files = generate(&sample::orders()).unwrap();
+        let http = file(&files, "services/orders/src/transport/http.rs");
+        assert!(
+            http.contains("let exposed = [axum::http::header::RETRY_AFTER];")
+                && http.contains(".expose_headers(exposed)"),
+            "{http}"
+        );
+    }
+
+    #[test]
     fn a_service_that_asks_for_it_compresses_its_answers_and_only_it_builds_the_codecs() {
         let mut p = sample::orders();
         p.services[0].compression = true;
