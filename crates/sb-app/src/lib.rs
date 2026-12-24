@@ -15,8 +15,9 @@ pub mod stepform;
 pub mod store;
 pub mod transfer;
 
-use std::fs;
+use std::collections::HashSet;
 use std::path::Path;
+use std::{fs, io};
 
 use sb_codegen::CodegenError;
 pub use sb_codegen::GeneratedFile;
@@ -107,6 +108,8 @@ pub struct ExportReport {
     pub files: usize,
     /// The project itself, written next to the code: what the export was made from, to open again in the editor.
     pub project_file: String,
+    /// The generated files of an earlier export that the project no longer makes, by their path in `dir`: deleted.
+    pub removed: Vec<String>,
 }
 
 /// Generates the workspace into `dir`. Refuses to touch a directory that holds a Cargo
@@ -133,9 +136,9 @@ pub fn export_project(project: &Project, dir: &Path) -> Result<ExportReport, Str
             "the project has {n} error(s), fix them before exporting"
         ));
     }
-    remove_legacy_layout(project, dir);
     sb_codegen::write_to_dir(&analysis.files, dir)
         .map_err(|e| format!("cannot write to {}: {e}", dir.display()))?;
+    let removed = remove_stale(&analysis.files, dir)?;
     // The JSON travels with the code.
     let project_file = dir.join(format!("{}.sb.json", store::slug(&project.name)));
     save_project(&project_file, project)?;
@@ -143,22 +146,80 @@ pub fn export_project(project: &Project, dir: &Path) -> Result<ExportReport, Str
         dir: dir.display().to_string(),
         files: analysis.files.len() + 1,
         project_file: project_file.display().to_string(),
+        removed,
     })
 }
 
-/// Older exports kept a service in flat `main.rs` / `ctx.rs` / `server.rs` / `flows.rs`. A leftover
-/// `flows.rs` next to the new `flows/` folder stops the crate from compiling, so those files are
-/// removed, but only when they carry our header: hand-written files are never touched.
-fn remove_legacy_layout(project: &Project, dir: &Path) {
-    for service in &project.services {
-        let src = dir.join(sb_codegen::service_dir(service)).join("src");
-        for name in ["ctx.rs", "server.rs", "flows.rs"] {
-            let path = src.join(name);
-            if fs::read_to_string(&path).is_ok_and(|c| c.contains(GENERATED_MARKER)) {
-                let _ = fs::remove_file(path);
-            }
+/// Whether the comment a file starts with carries our header. The rest of the file does not count: a file written by
+/// hand may speak of it.
+fn has_generated_header(content: &str) -> bool {
+    content
+        .lines()
+        .map(str::trim)
+        .take_while(|l| {
+            let attribute = l.starts_with("#[") || l.starts_with("#![");
+            l.is_empty() || l.starts_with("//") || (l.starts_with('#') && !attribute)
+        })
+        .any(|l| {
+            l.trim_start_matches(['/', '#', '!', ' '])
+                .starts_with(GENERATED_MARKER)
+        })
+}
+
+/// The folders of an export that hold nothing but code: the files of `sb infra` carry a header too, elsewhere.
+const CODE_FOLDERS: [&str; 3] = ["contracts", "runtime", "services"];
+
+/// Deletes what an earlier export wrote and the project no longer makes (a route, a consumer or a service that is gone, a
+/// module that became a folder: left there, `b.rs` next to `b/mod.rs` stops the crate from compiling). Only files that
+/// start with our header: any other is the user's, and stays. The folders left empty go too.
+fn remove_stale(files: &[GeneratedFile], dir: &Path) -> Result<Vec<String>, String> {
+    let made: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let mut removed = vec![];
+    for folder in CODE_FOLDERS {
+        if dir.join(folder).is_dir() {
+            remove_stale_in(folder, dir, &made, &mut removed)
+                .map_err(|e| format!("cannot clean {}: {e}", dir.join(folder).display()))?;
         }
     }
+    removed.sort();
+    Ok(removed)
+}
+
+/// `folder` is a path in `dir`, written with `/` as the paths of the generated files are.
+fn remove_stale_in(
+    folder: &str,
+    dir: &Path,
+    made: &HashSet<&str>,
+    removed: &mut Vec<String>,
+) -> io::Result<()> {
+    let before = removed.len();
+    for entry in fs::read_dir(dir.join(folder))? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let path = format!("{folder}/{name}");
+        // The type of the entry itself: a link is neither a file nor a folder, and is not followed.
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            // The build folder of cargo; under `src/`, `target` is a module like another (`/target/list`).
+            let built = name == "target" && !folder.contains("/src");
+            if !built && !name.starts_with('.') {
+                remove_stale_in(&path, dir, made, removed)?;
+            }
+        } else if kind.is_file()
+            && !made.contains(path.as_str())
+            && fs::read_to_string(entry.path()).is_ok_and(|c| has_generated_header(&c))
+        {
+            fs::remove_file(entry.path())?;
+            removed.push(path);
+        }
+    }
+    if removed.len() > before {
+        // Refused, as it should be, when the folder still holds something.
+        let _ = fs::remove_dir(dir.join(folder));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -295,6 +356,88 @@ mod tests {
         assert!(src.join("ctx.rs").exists(), "hand-written files are kept");
         assert!(src.join("flows/rpc.rs").exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn export_removes_the_generated_files_the_project_no_longer_makes() {
+        let dir = temp("stale");
+        let mut project = sample::orders();
+        project.services[0].routes[0].name = "b".into();
+        project.services[0].routes[0].path = "/a/b".into();
+        export_project(&project, &dir).unwrap();
+        let src = dir.join("services/orders/src");
+        assert!(src.join("flows/api/a/b.rs").exists());
+
+        // Files of the user's own: without the header, or that only speak of it.
+        fs::write(src.join("flows/api/a/mine.rs"), "// mine\n").unwrap();
+        let quoted = "pub fn f() {}\n// @generated by service-builder. Do not edit\n";
+        fs::write(src.join("flows/api/a/quoted.rs"), quoted).unwrap();
+        // What cargo built, and the files of `sb infra`.
+        let built = dir.join("services/orders/target/out.rs");
+        fs::create_dir_all(built.parent().unwrap()).unwrap();
+        fs::write(&built, "// @generated by service-builder.\n").unwrap();
+        let infra = dir.join("traefik/services.yaml");
+        fs::create_dir_all(infra.parent().unwrap()).unwrap();
+        fs::write(&infra, "# @generated by service-builder (Infra page).\n").unwrap();
+
+        // `/a/b` becomes a folder: a module left at its old place does not compile (E0761).
+        let mut under = project.services[0].routes[0].clone();
+        under.name = "under".into();
+        under.path = "/a/b/c".into();
+        project.services[0].routes.push(under);
+        let report = export_project(&project, &dir).unwrap();
+        assert!(src.join("flows/api/a/b/mod.rs").exists());
+        for folder in ["flows/api/a", "transport/http/a"] {
+            assert!(!src.join(folder).join("b.rs").exists(), "{folder}");
+            let path = format!("services/orders/src/{folder}/b.rs");
+            assert!(report.removed.contains(&path), "{:?}", report.removed);
+        }
+        assert!(src.join("flows/api/a/mine.rs").exists());
+        assert!(src.join("flows/api/a/quoted.rs").exists());
+        assert!(built.exists());
+        assert!(infra.exists());
+        // Nothing is left to remove, and what the project makes is all there.
+        assert!(export_project(&project, &dir).unwrap().removed.is_empty());
+        for f in analyze(&project).files {
+            assert!(dir.join(&f.path).exists(), "{}", f.path);
+        }
+
+        // Back to one route: the folder goes with its files.
+        project.services[0].routes.pop();
+        export_project(&project, &dir).unwrap();
+        assert!(!src.join("flows/api/a/b").exists());
+        assert!(src.join("flows/api/a/b.rs").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_file_with_the_header_is_recognised_as_generated() {
+        for project in [sample::orders(), sample::showcase()] {
+            for f in analyze(&project).files {
+                assert_eq!(
+                    has_generated_header(&f.content),
+                    f.content.contains(GENERATED_MARKER),
+                    "{}",
+                    f.path
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_does_not_follow_links_out_of_the_folder() {
+        let dir = temp("links");
+        let outside = temp("links-outside");
+        export_project(&sample::orders(), &dir).unwrap();
+        let file = outside.join("old.rs");
+        fs::write(&file, "// @generated by service-builder.\n").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("services/orders/src/linked")).unwrap();
+        let report = export_project(&sample::orders(), &dir).unwrap();
+        assert!(report.removed.is_empty(), "{:?}", report.removed);
+        assert!(file.exists());
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 
     #[test]

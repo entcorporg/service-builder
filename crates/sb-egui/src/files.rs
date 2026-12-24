@@ -59,12 +59,17 @@ pub fn export_code(app: &mut App) {
         move || sb_app::export_project(&project, &dir),
         |app, done| match done {
             Ok(report) => app.say(&format!(
-                "{} fichiers écrits dans {} (le projet : {})",
+                "{} fichiers écrits dans {} (le projet : {}){}",
                 report.files,
                 report.dir,
                 std::path::Path::new(&report.project_file)
                     .file_name()
-                    .map_or(String::new(), |n| n.to_string_lossy().into_owned())
+                    .map_or(String::new(), |n| n.to_string_lossy().into_owned()),
+                match report.removed.len() {
+                    0 => String::new(),
+                    1 => ", 1 fichier généré devenu inutile supprimé".into(),
+                    n => format!(", {n} fichiers générés devenus inutiles supprimés"),
+                }
             )),
             Err(e) => app.fail(&e),
         },
