@@ -836,6 +836,100 @@ fn a_sort_reads_the_column_not_the_text_the_select_gives_its_name() {
 }
 
 #[test]
+fn a_cursor_gets_its_timestamp_back_whole() {
+    let select = |paged: bool, shaped: bool| {
+        let mut p = sample::orders();
+        sample::add_jwt(&mut p);
+        sample::add_sql_reads(&mut p);
+        let table = p.services[0]
+            .tables
+            .iter_mut()
+            .find(|t| t.name == "posts")
+            .unwrap();
+        for name in ["written_at", "read_at"] {
+            let mut column = table.columns[0].clone();
+            column.name = name.into();
+            column.ty = sb_model::ColumnType::Timestamp;
+            column.primary_key = false;
+            table.columns.push(column);
+        }
+        let route = p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "list_posts")
+            .unwrap();
+        let step = (route.steps.iter_mut())
+            .find(|s| matches!(s, sb_model::Step::Sql { .. }))
+            .unwrap();
+        let sb_model::Step::Sql {
+            id,
+            columns,
+            column_as,
+            computed,
+            order_by,
+            cursor,
+            into,
+            ..
+        } = step
+        else {
+            unreachable!()
+        };
+        *id = "latest".into();
+        columns.extend(["posts.written_at", "posts.read_at"].map(String::from));
+        column_as.insert("posts.written_at".into(), "at".into());
+        *order_by = Some("posts.written_at".into());
+        if !paged {
+            cursor.clear();
+        }
+        if shaped {
+            for (field, column) in [("same", "posts.written_at"), ("other", "posts.read_at")] {
+                computed.push(sb_model::SqlComputed {
+                    field: field.into(),
+                    expr: sb_model::SqlExpr::Column {
+                        column: column.into(),
+                    },
+                });
+            }
+        }
+        let row = into.clone().unwrap();
+        let row = p.messages.iter_mut().find(|m| m.name == row).unwrap();
+        let mut names = vec!["at", "read_at"];
+        if shaped {
+            names.extend(["same", "other"]);
+        }
+        for (i, name) in names.into_iter().enumerate() {
+            let mut field = sb_model::Field::new(name, sb_model::FieldType::String);
+            field.tag = Some(100 + i as u32);
+            row.fields.push(field);
+        }
+        let files = generate(&p).unwrap();
+        let sql = (files.iter())
+            .find_map(|f| f.content.split("SELECT_POSTS_LATEST: &str").nth(1))
+            .expect("the select on posts");
+        sql.split(" FROM ").next().unwrap().replace("\\\"", "\"")
+    };
+    let text = |column: &str, precision: &str, alias: &str| {
+        format!(
+            r#"to_char("posts"."{column}" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.{precision}"Z"') AS "{alias}""#
+        )
+    };
+    for shaped in [false, true] {
+        // The key of the cursor comes back as the column holds it: cut to the millisecond, it would skip or repeat the
+        // rows of that millisecond. The other dates, and the selects without a cursor, are written as ever.
+        let sql = select(true, shaped);
+        assert!(sql.contains(&text("written_at", "US", "at")), "{sql}");
+        assert!(sql.contains(&text("read_at", "MS", "read_at")), "{sql}");
+        if shaped {
+            assert!(sql.contains(&text("written_at", "US", "same")), "{sql}");
+            assert!(sql.contains(&text("read_at", "MS", "other")), "{sql}");
+        }
+        let sql = select(false, shaped);
+        assert!(sql.contains(&text("written_at", "MS", "at")), "{sql}");
+        assert!(!sql.contains(".US"), "{sql}");
+    }
+}
+
+#[test]
 fn a_select_sorts_on_a_field_it_computes() {
     let mut p = sample::showcase();
     for s in p.services[0].routes.iter_mut().flat_map(|r| &mut r.steps) {

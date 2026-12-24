@@ -986,7 +986,9 @@ Le bloc **SQL** est un bloc de logique à part entière. Il lit une table du ser
   page ; la comparaison est développée clé par clé, elle accepte des sens différents). Un curseur exige des colonnes de tri non
   nulles (`E_SQL_CURSOR_NULLABLE`) et une valeur par clé (`E_SQL_CURSOR_ARITY`) ; `W_SQL_CURSOR_NOT_UNIQUE` avertit quand le tri
   ne désigne pas une ligne (mettre la clé primaire en dernier), sinon des lignes ex æquo peuvent être sautées ou répétées entre deux
-  pages. **Filtre calculé** (`filter`, select, count, aggregate) : une expression booléenne ajoutée au `WHERE`, qui compare par
+  pages. Une date qui est une clé du curseur est rendue à la microseconde dans ce select (`2026-01-01T00:00:00.123100Z`, partout
+  ailleurs à la milliseconde) : c'est la précision de la colonne, et un curseur coupé à la milliseconde saute ou répète les autres
+  lignes de cette milliseconde. Le client la redonne telle quelle (un `Date` JavaScript la recoupe). **Filtre calculé** (`filter`, select, count, aggregate) : une expression booléenne ajoutée au `WHERE`, qui compare par
   exemple deux colonnes ; dans un select elle peut nommer le `field` d'un champ calculé ou d'un agrégat par ligne, alors
   réécrit dans le `WHERE` (sous-requête corrélée). La page et `totalBind` voient les mêmes lignes. Un nom qui désigne à la
   fois une colonne et un tel champ est refusé. Le filtre sur un agrégat calcule celui-ci pour chaque ligne candidate :

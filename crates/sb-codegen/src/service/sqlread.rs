@@ -113,13 +113,18 @@ fn render(ctx: &Ctx, t: &SqlTyped, binds: &mut Vec<String>) -> Result<String, Co
     })
 }
 
+/// A timestamp as the statement gives it back: RFC 3339 text in UTC, whatever the time zone of the session. To the
+/// millisecond, or `whole`, to the microsecond PostgreSQL keeps.
+pub(super) fn timestamp_text(sql: &str, whole: bool) -> String {
+    let fraction = if whole { "US" } else { "MS" };
+    format!("to_char({sql} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.{fraction}\"Z\"')")
+}
+
 /// A value as the statement gives it back: of exactly the type the row is read with (a timestamp as RFC 3339 text in
 /// UTC, a uuid and a JSON document as text, a number cast to its type whatever the arithmetic made of it).
 fn output(sql: &str, ty: ColumnType) -> String {
     match ty {
-        ColumnType::Timestamp => {
-            format!("to_char({sql} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')")
-        }
+        ColumnType::Timestamp => timestamp_text(sql, false),
         ColumnType::Uuid | ColumnType::Jsonb => format!("({sql})::text"),
         // A text is one already, whatever made it.
         ColumnType::String => sql.to_string(),
@@ -433,14 +438,18 @@ fn presence_flags(
 }
 
 /// Everything a statement selects to fill `msg`: each value under the path of its field, the flags of the optional
-/// nested objects, and the key each list of children is matched on.
+/// nested objects, and the key each list of children is matched on. `in_cursor` tells the columns a cursor compares.
 pub(super) fn select_list(
     ctx: &Ctx,
     read: &SqlRead,
     msg: &Message,
     qual: &dyn Fn(&str, &Column) -> String,
+    in_cursor: &dyn Fn(&str, &Column) -> bool,
     binds: &mut Vec<String>,
 ) -> Result<Vec<String>, CodegenError> {
+    let whole = |table: &str, column: &Column| {
+        column.ty == ColumnType::Timestamp && in_cursor(table, column)
+    };
     let leaves = ctx.service.sql_leaves(read);
     let resolve = ctx.service.sql_resolver(read);
     let mut out = Vec::new();
@@ -453,6 +462,7 @@ pub(super) fn select_list(
                     Some(f) if f.repeated && column.ty == ColumnType::Jsonb => {
                         json_list(&name, &f.ty)
                     }
+                    _ if whole(&table.name, column) => timestamp_text(&name, true),
                     _ if column.ty.is_text_cast() => output(&name, column.ty),
                     _ => name,
                 }
@@ -465,7 +475,13 @@ pub(super) fn select_list(
                 }
                 .typed(&c.expr, None)
                 .map_err(CodegenError::Internal)?;
-                output(&render(ctx, &typed, binds)?, typed.ty.ty)
+                let sql = render(ctx, &typed, binds)?;
+                match &typed.node {
+                    SqlNode::Column { table, column } if whole(&table.name, column) => {
+                        timestamp_text(&sql, true)
+                    }
+                    _ => output(&sql, typed.ty.ty),
+                }
             }
             SqlSource::Aggregate(a) => {
                 let (sql, ty) = row_aggregate(ctx, read, a, binds)?;
@@ -625,7 +641,7 @@ fn children(
                 &mut binds,
             )?);
         }
-        let mut list = select_list(ctx, &cread, item, &qual, &mut binds)?;
+        let mut list = select_list(ctx, &cread, item, &qual, &|_, _| false, &mut binds)?;
         list.push(format!("{parent_key} AS \"__parent\""));
         let mut sql = format!(
             "SELECT {} FROM {from} WHERE {}",

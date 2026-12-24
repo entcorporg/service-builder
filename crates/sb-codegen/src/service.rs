@@ -6073,6 +6073,7 @@ fn sql_step(
         .map(|o| (o.as_str(), *descending))
         .chain(then_by.iter().map(|k| (k.column.as_str(), k.descending)))
         .collect();
+    let mut cursor_columns: Vec<(&str, &str)> = Vec::new();
     if *op == SqlOp::Select && !cursor.is_empty() {
         let mut keys = Vec::new();
         for ((name, desc), value) in sort.iter().zip(cursor) {
@@ -6081,6 +6082,7 @@ fn sql_step(
             want.optional = true;
             binds.push(lower_bound(project, scope, value, &want)?);
             let ph = format!("${}::{}", binds.len(), kc.ty.sql().to_lowercase());
+            cursor_columns.push((&kt.name, &kc.name));
             keys.push((qual(&kt.name, kc), *desc, ph));
         }
         let mut any = Vec::new();
@@ -6098,6 +6100,10 @@ fn sql_step(
         }
     }
     let where_clause = where_of(&where_sql);
+    // The next cursor is taken from the rows: a timestamp it compares is given back whole. Cut to the millisecond, it would
+    // skip (or repeat, in ascending order) the other rows of that millisecond.
+    let in_cursor =
+        |owner: &str, column: &Column| cursor_columns.contains(&(owner, column.name.as_str()));
 
     // The name the query is kept under in the `sql/` file of the flow: `SELECT_ORDERS_S2`.
     let const_name = |verb: &str| sql_const_name(verb, table, id);
@@ -6126,9 +6132,9 @@ fn sql_step(
             let name = qual(&o.table.name, o.column);
             let alias = quoted(&o.field);
             match o.column.ty {
-                // ISO 8601 / RFC 3339, in UTC, whatever the session time zone.
                 ColumnType::Timestamp => format!(
-                    "to_char({name} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS {alias}"
+                    "{} AS {alias}",
+                    sqlread::timestamp_text(&name, in_cursor(&o.table.name, o.column))
                 ),
                 ColumnType::Uuid | ColumnType::Jsonb => format!("{name}::text AS {alias}"),
                 _ if joined || o.field != o.column.name => format!("{name} AS {alias}"),
@@ -6155,6 +6161,7 @@ fn sql_step(
             &read,
             msg,
             &qual,
+            &in_cursor,
             &mut binds,
         )?,
         None => exprs,
