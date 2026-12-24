@@ -18,6 +18,7 @@ pub mod jobs;
 pub mod html;
 pub mod flags;
 pub mod jwt;
+pub mod language;
 pub mod limit;
 #[cfg(feature = "metrics")]
 pub mod metrics;

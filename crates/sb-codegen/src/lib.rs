@@ -407,6 +407,7 @@ mod tests {
                 "runtime/src/http_client.rs",
                 "runtime/src/jobs.rs",
                 "runtime/src/jwt.rs",
+                "runtime/src/language.rs",
                 "runtime/src/lib.rs",
                 "runtime/src/limit.rs",
                 "runtime/src/live.rs",
@@ -3096,6 +3097,65 @@ mod tests {
     }
 
     #[test]
+    fn a_weak_password_is_a_refused_field_and_the_runtime_speaks_the_language_of_the_project() {
+        let mut p = sample::orders();
+        sample::add_signup(&mut p);
+        // Nothing is set: the answers are the ones they have always been.
+        let plain = generate(&p).unwrap();
+        assert!(
+            file(&plain, "runtime/src/language.rs").contains("pub const LANG: Lang = Lang::En;")
+        );
+        let http = squeezed(&plain, "services/orders/src/transport/http.rs");
+        assert!(!http.contains("language::"), "{http}");
+
+        p.validation.language = Some(sb_model::Language::Fr);
+        // The path is the one the client sends, whatever the name of the field in the schema.
+        p.messages
+            .iter_mut()
+            .find(|m| m.name == "SignupBody")
+            .and_then(|m| m.fields.iter_mut().find(|f| f.name == "password"))
+            .unwrap()
+            .json_name = Some("newPassword".into());
+        let files = generate(&p).unwrap();
+        assert!(
+            file(&files, "runtime/src/language.rs").contains("pub const LANG: Lang = Lang::Fr;")
+        );
+        let api = squeezed(&files, "services/orders/src/flows/api.rs");
+        assert!(
+            api.contains("eda_runtime::password::check_field(\"newPassword\", &input.password, &[input.email.as_str()], 3, true, (None, None), None).await?;"),
+            "{api}"
+        );
+        let http = squeezed(&files, "services/orders/src/transport/http.rs");
+        for expected in [
+            "code: Some(refused.code().to_string()),",
+            "let message = eda_runtime::language::server_error(e.status).to_string();",
+            "Self::new(StatusCode::INTERNAL_SERVER_ERROR, eda_runtime::language::server_error(500))",
+        ] {
+            assert!(http.contains(expected), "{expected}\n\n{http}");
+        }
+        assert!(!http.contains("\"internal error\""), "{http}");
+        let openapi = file(&files, "services/orders/openapi.json");
+        assert!(openapi.contains("`passwordStrength`"), "{openapi}");
+
+        // A value that is no field of the request has no path: it is told as `password`.
+        let route = p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.request == "SignupBody")
+            .unwrap();
+        for step in &mut route.steps {
+            if let sb_model::Step::PasswordStrength { password, .. } = step {
+                *password = sb_model::Expr::Raw {
+                    code: "input.password.clone()".into(),
+                };
+            }
+        }
+        let files = generate(&p).unwrap();
+        let api = squeezed(&files, "services/orders/src/flows/api.rs");
+        assert!(api.contains("password::check_field(\"password\","), "{api}");
+    }
+
+    #[test]
     fn api_keys_are_issued_checked_and_revoked_in_the_transaction_of_the_handler() {
         let mut p = sample::orders();
         sample::add_jwt(&mut p);
@@ -3300,12 +3360,12 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        // The one in the middle: `unavailable` with the wait for that error only, any other stays `internal`.
+        // The one in the middle: `unavailable` with the wait for what is passing only, any other error stays `internal`.
         let grpc = flat("services/payments/src/transport/grpc.rs");
         assert!(grpc.contains("crate::app::ctx::status_of(&e)"), "{grpc}");
         let ctx = flat("services/payments/src/app/ctx.rs");
         assert!(
-            ctx.contains("h.code.as_deref() == Some(eda_runtime::resilience::UNAVAILABLE)"),
+            ctx.contains("eda_runtime::resilience::passing_wait(e)"),
             "{ctx}"
         );
         assert!(ctx.contains("tonic::Status::unavailable("), "{ctx}");
@@ -3320,11 +3380,13 @@ mod tests {
             api.contains("crate::app::ctx::relayed_wait(status).is_none()"),
             "{api}"
         );
-        // A service that calls no other cannot relay anything: its server is the plain one.
-        let plain = generate(&a_route_that_calls_payments()).unwrap();
-        let grpc = file(&plain, "services/payments/src/transport/grpc.rs");
-        assert!(grpc.contains("Status::internal(format!(\"{e:#}\"))"));
-        assert!(!grpc.contains("status_of"));
+        // A service that calls no other has a database that can be away: it says so the same way.
+        let alone = generate(&a_route_that_calls_payments()).unwrap();
+        let grpc = file(&alone, "services/payments/src/transport/grpc.rs");
+        assert!(grpc.contains("crate::app::ctx::status_of(&e)"), "{grpc}");
+        let ctx = file(&alone, "services/payments/src/app/ctx.rs");
+        assert!(ctx.contains("pub fn status_of("), "{ctx}");
+        assert!(!ctx.contains("pub fn call_failed("), "{ctx}");
     }
 
     #[test]
@@ -3442,6 +3504,7 @@ mod tests {
             "next_week: eda_runtime::time_zone::add_days(instant, 7, &input.zone)?",
             "next_month: eda_runtime::time_zone::add_months(instant, 1, &input.zone)?",
             "paris_now: eda_runtime::time_zone::local_time(instant, &\"Europe/Paris\".to_string())?",
+            "written: eda_runtime::time_zone::format_date_time(instant, &input.zone, &\"fr\".to_string())?",
         ] {
             assert!(api.contains(expected), "{expected}\n{api}");
         }
@@ -4940,6 +5003,78 @@ mod tests {
         let files = generate(&p).unwrap();
         let http = file(&files, "services/orders/src/transport/http.rs");
         assert!(!http.contains("uuid_param"));
+    }
+
+    #[test]
+    fn a_malformed_uuid_is_a_400_wherever_the_route_reads_it() {
+        use sb_model::{Field, FieldType};
+        let mut p = sample::orders();
+        p.services[0].routes[1].path = "/orders/{order_id}".into();
+        let get = p
+            .messages
+            .iter_mut()
+            .find(|m| m.name == "GetOrderRequest")
+            .unwrap();
+        get.fields[0].ty = FieldType::Uuid;
+        // A path parameter alone has its own check: nothing more is written for it.
+        let http = squeezed(
+            &generate(&p).unwrap(),
+            "services/orders/src/transport/http.rs",
+        );
+        assert!(!http.contains("check_get_order_request"), "{http}");
+
+        let get = p
+            .messages
+            .iter_mut()
+            .find(|m| m.name == "GetOrderRequest")
+            .unwrap();
+        let mut cursor = Field::new("cursor", FieldType::Uuid);
+        cursor.optional = true;
+        let mut lenient = Field::new("after", FieldType::Uuid);
+        lenient.lenient = true;
+        let mut list = Field::new("ids", FieldType::Uuid);
+        list.repeated = true;
+        list.lenient = true;
+        let owner = Field::new("owner", FieldType::Uuid);
+        get.fields.extend([cursor, lenient, owner]);
+        // A list comes in a body.
+        p.messages
+            .iter_mut()
+            .find(|m| m.name == "PlaceOrderBody")
+            .unwrap()
+            .fields
+            .push(list);
+        // A project without named fields answers a text.
+        assert!(!p.names_refused_fields());
+        let http = squeezed(
+            &generate(&p).unwrap(),
+            "services/orders/src/transport/http.rs",
+        );
+        for expected in [
+            "check_get_order_request(&mut input).map_err(invalid)?;",
+            "eda_runtime::validation::blank_is_absent(&mut m.cursor); if let Some(v) = &m.cursor { eda_runtime::validation::uuid(\"cursor\", v)?; }",
+            "let v = &m.after; if !v.is_empty() { eda_runtime::validation::uuid(\"after\", v)?; }",
+            "let v = &m.owner; eda_runtime::validation::uuid(\"owner\", v)?;",
+            "for v in &m.ids { eda_runtime::validation::uuid(\"ids\", v)?; }",
+        ] {
+            assert!(http.contains(expected), "{expected}\n\n{http}");
+        }
+        assert!(!http.contains("uuid(\"order_id\""), "{http}");
+
+        p.validation.language = Some(sb_model::Language::Fr);
+        let http = squeezed(
+            &generate(&p).unwrap(),
+            "services/orders/src/transport/http.rs",
+        );
+        for expected in [
+            "check_get_order_request(&mut input, \"\", &mut refused); refused.done()?;",
+            "eda_runtime::fields::blank_is_absent(&mut m.cursor); if let Some(v) = &m.cursor { refused.field(at, \"cursor\", v, |v| { eda_runtime::fields::uuid(v)?; Ok(()) }); }",
+            "refused.field(at, \"after\", &m.after, |v| { if !v.is_empty() { eda_runtime::fields::uuid(v)?; } Ok(()) });",
+            "refused.field(at, \"owner\", &m.owner, |v| { eda_runtime::fields::uuid(v)?; Ok(()) });",
+            "for (i, v) in m.ids.iter().enumerate() { refused.item(at, \"ids\", i, v, |v| { eda_runtime::fields::uuid(v)?; Ok(()) }); }",
+        ] {
+            assert!(http.contains(expected), "{expected}\n\n{http}");
+        }
     }
 
     #[test]

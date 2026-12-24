@@ -297,6 +297,11 @@ pub fn service(p: &mut Project, from: &str, to: &str) {
             }
         }
     }
+    for limit in &mut p.pods.traefik.rate_limits {
+        if limit.service == from {
+            limit.service = to.into();
+        }
+    }
     for steps in handlers(p, true, |_| true) {
         rewrite(steps, |o| {
             if matches!(
@@ -1027,6 +1032,19 @@ mod tests {
             .unwrap();
         let json = serde_json::to_string(&list.steps).unwrap();
         assert!(!json.contains("purchase_order_lines"), "{json}");
+    }
+
+    #[test]
+    fn renaming_a_service_follows_its_rate_limit() {
+        let mut p = sb_model::sample::orders();
+        let from = p.services[0].name.clone();
+        p.pods.traefik.rate_limits = vec![sb_model::ServiceRateLimit {
+            service: from.clone(),
+            average: 20,
+            burst: 100,
+        }];
+        service(&mut p, &from, "Renamed");
+        assert_eq!(p.pods.traefik.rate_limits[0].service, "Renamed");
     }
 
     #[test]

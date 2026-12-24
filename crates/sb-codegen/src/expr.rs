@@ -460,6 +460,12 @@ fn call_code(
                 by_ref(&arg(1, &text)?)
             )
         }
+        FormatDateTime => format!(
+            "eda_runtime::time_zone::format_date_time({}, {}, {})?",
+            arg(0, &TypeRef::scalar(FieldType::Int64))?,
+            by_ref(&arg(1, &text)?),
+            by_ref(&arg(2, &text)?)
+        ),
         AddDays | AddMonths => {
             let function = if func == AddDays {
                 "add_days"

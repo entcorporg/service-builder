@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::http::HttpError;
+use crate::language::told;
 
 /// How often the keys that went quiet are forgotten, so that the memory does not grow with every key seen.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
@@ -99,7 +100,7 @@ fn counter_key(scope: &str, key: &str) -> String {
 
 /// The answer of a step past its limit: a 429 with the seconds to wait in `Retry-After`.
 fn too_many(wait: Duration) -> anyhow::Error {
-    HttpError::new(429, "too many attempts, try again later")
+    HttpError::new(429, told("too many attempts, try again later", "trop de tentatives, réessayez plus tard"))
         .with_retry_after(wait.as_secs().max(1))
         .into()
 }

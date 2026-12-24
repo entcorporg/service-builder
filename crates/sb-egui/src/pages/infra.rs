@@ -9,7 +9,7 @@ use std::rc::Rc;
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Ui, Vec2};
 use sb_app::GeneratedFile;
 use sb_model::pods::RESTART_POLICIES;
-use sb_model::{AdminUi, Frontend, PodsConfig, Project, ServiceKind, Severity};
+use sb_model::{AdminUi, Frontend, PodsConfig, Project, ServiceKind, ServiceRateLimit, Severity};
 
 use crate::app::App;
 use crate::fonts::Weight;
@@ -380,6 +380,8 @@ fn traefik(app: &mut App, ui: &mut Ui, p: &Project) {
         1_000_000,
         |c, v| c.traefik.rate_burst = v as u32,
     );
+    rate_limits(app, ui, p);
+    ui.add_space(4.0);
     toggle(
         app,
         ui,
@@ -579,6 +581,116 @@ fn traefik(app: &mut App, ui: &mut Ui, p: &Project) {
             })
         });
     }
+}
+
+/// The services with a lower limit than the API, one card each.
+fn rate_limits(app: &mut App, ui: &mut Ui, p: &Project) {
+    let limits = &p.pods.traefik.rate_limits;
+    // The services that have no limit yet.
+    let free: Vec<String> = p
+        .services
+        .iter()
+        .map(|s| s.name.clone())
+        .filter(|name| !limits.iter().any(|l| l.service == *name))
+        .collect();
+    ui.add_space(4.0);
+    widgets::section_title(ui, "Limites par service");
+    ui.label(
+        widgets::faint(
+            "Une limite plus basse pour un service (la connexion, par exemple), comptée par adresse, en plus de celle \
+             de l'API.",
+        )
+        .size(SM),
+    );
+    for (i, limit) in limits.iter().enumerate() {
+        let at = format!("/pods/traefik/rateLimits/{i}");
+        common::card(
+            app,
+            ui,
+            &at,
+            Some(SERVICE),
+            &limit.service,
+            &format!("{} / s, rafale {}", limit.average, limit.burst),
+            |app, ui| {
+                if icon_btn(ui, "trash", "Supprimer cette limite", true).clicked() {
+                    app.later(move |app| {
+                        app.edit(|p| {
+                            p.pods.traefik.rate_limits.remove(i);
+                        })
+                    });
+                }
+            },
+            |app, ui| rate_limit(app, ui, i, limit, &free, &at),
+        );
+    }
+    if let Some(service) = free.into_iter().next()
+        && widgets::add_row(ui, "Ajouter une limite").clicked()
+    {
+        app.open
+            .insert(format!("/pods/traefik/rateLimits/{}", limits.len()));
+        app.edit(|p| {
+            p.pods.traefik.rate_limits.push(ServiceRateLimit {
+                service,
+                average: 20,
+                burst: 100,
+            })
+        });
+    }
+}
+
+fn rate_limit(
+    app: &mut App,
+    ui: &mut Ui,
+    i: usize,
+    limit: &ServiceRateLimit,
+    free: &[String],
+    at: &str,
+) {
+    let pointer = format!("{at}/service");
+    let picked = row(ui, "Service", "", |ui| {
+        common::choice(ui, &pointer, free, &limit.service)
+    });
+    problems(app, ui, &pointer);
+    if let Some(name) = picked {
+        app.edit(|p| {
+            if let Some(l) = p.pods.traefik.rate_limits.get_mut(i) {
+                l.service = name;
+            }
+        });
+    }
+    type Set = fn(&mut ServiceRateLimit, u32);
+    let numbers: [(&str, &str, &str, u32, Set); 2] = [
+        (
+            "Débit",
+            "Requêtes par seconde et par adresse, en moyenne.",
+            "average",
+            limit.average,
+            |l, v| l.average = v,
+        ),
+        (
+            "Rafale",
+            "Requêtes acceptées d'un coup au-dessus de la moyenne.",
+            "burst",
+            limit.burst,
+            |l, v| l.burst = v,
+        ),
+    ];
+    for (label, hint, key, value, set) in numbers {
+        number(
+            app,
+            ui,
+            (label, hint),
+            &format!("{at}/{key}"),
+            i64::from(value),
+            1_000_000,
+            move |c, v| {
+                if let Some(l) = c.traefik.rate_limits.get_mut(i) {
+                    set(l, v as u32)
+                }
+            },
+        );
+    }
+    problems(app, ui, at);
 }
 
 fn frontend(app: &mut App, ui: &mut Ui, i: usize, f: &Frontend, at: &str) {

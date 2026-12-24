@@ -359,7 +359,7 @@ pub fn is_time_zone(name: &str) -> bool {
 
 impl Func {
     /// Every operation, in the order the editors list them.
-    pub const ALL: [Func; 44] = [
+    pub const ALL: [Func; 45] = [
         Func::Concat,
         Func::Lower,
         Func::Upper,
@@ -396,6 +396,7 @@ impl Func {
         Func::NowSeconds,
         Func::LocalDate,
         Func::LocalTime,
+        Func::FormatDateTime,
         Func::StartOfDay,
         Func::AddDays,
         Func::AddMonths,
@@ -423,7 +424,7 @@ impl Func {
         use Func::*;
         match self {
             NewUuid | NewUuidV7 | NowSeconds => (0, Some(0)),
-            AddDays | AddMonths | FormatNumber => (3, Some(3)),
+            AddDays | AddMonths | FormatNumber | FormatDateTime => (3, Some(3)),
             Concat => (1, None),
             Lower | Upper | Trim | SanitizeHtml | Length | Round | Floor | Ceil | ToInt32
             | ToInt64 | ToDouble | ToText | ParseInt64 | ParseDouble | ShortId | FromShortId
@@ -619,9 +620,10 @@ fn call_type(
         }
         NewUuid | NewUuidV7 => result(FieldType::Uuid),
         NowSeconds => result(FieldType::Int64),
-        LocalDate | LocalTime | StartOfDay | AddDays | AddMonths | ParseLocal => {
+        LocalDate | LocalTime | FormatDateTime | StartOfDay | AddDays | AddMonths | ParseLocal => {
             let int = TypeRef::scalar(FieldType::Int64);
-            // The instant (or the text to read), then what is added, then the zone: always the last argument.
+            // The instant (or the text to read), then what is added, then the zone: the last argument, except
+            // for `formatDateTime`, which ends with the language.
             match func {
                 ParseLocal => check(0, &text)?,
                 _ => check(0, &int)?,
@@ -629,7 +631,12 @@ fn call_type(
             if matches!(func, AddDays | AddMonths) {
                 check(1, &int)?;
             }
-            let zone = args.len() - 1;
+            let zone = if func == FormatDateTime {
+                check(2, &text)?;
+                1
+            } else {
+                args.len() - 1
+            };
             check(zone, &text)?;
             // A zone written in the flow is checked now: a typo would be a 400 at every call.
             if let Expr::Literal { value } = &args[zone]
@@ -641,7 +648,7 @@ fn call_type(
                 ));
             }
             match func {
-                LocalDate | LocalTime => result(FieldType::String),
+                LocalDate | LocalTime | FormatDateTime => result(FieldType::String),
                 ParseLocal => Ok(Some(TypeRef {
                     optional: true,
                     ty: FieldType::Int64,
@@ -795,7 +802,7 @@ mod tests {
         // An int32 is not an amount in cents: nothing is converted silently.
         assert!(cents(vec![path("input.age"), lit("fr".into())]).is_err());
         assert_eq!(Func::from_name("formatCents"), Some(Func::FormatCents));
-        assert_eq!(Func::ALL.len(), 44);
+        assert_eq!(Func::ALL.len(), 45);
     }
 
     #[test]

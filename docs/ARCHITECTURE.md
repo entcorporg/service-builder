@@ -463,6 +463,12 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   redirection), la comparaison se fait sur place ; l'adresse est `PWNED_PASSWORDS_URL` (un miroir peut être nommé). Si l'API ne
   répond pas en 3 s, le mot de passe **passe** (et le journal le dit) : on n'arrête pas les inscriptions parce qu'un autre
   service est tombé. Routes seulement (`E_PASSWORD_OUTSIDE_ROUTE`). Limite : la vérification de fuite sort du réseau du projet.
+  Dans un projet qui nomme les champs refusés (voir « Règles de champ »), le refus a leur forme, dans la langue du projet : `path`
+  est le champ de la requête lu par l'étape (`new_password` ; `password` si la valeur n'en est pas un), `rule` vaut `length`
+  (`params` : `min` ou `max`) ou `passwordStrength` avec une raison stable dans `params.reason` : `top10`, `top100`, `common`,
+  `similarToCommon`, `keyboardRow`, `keyboardPattern`, `repeatedCharacter`, `repeatedPattern`, `sequence`, `recentYear`, `date`,
+  `singleWord`, `singleName`, `commonName`, `guessable` (rien de particulier), `breached` (fuite connue). Le `code` est celui de
+  l'étape, sinon `MOT_DE_PASSE_INVALIDE` pour une longueur et `CHAMP_INVALIDE` pour le reste.
 - **Déconnexion** : `refreshRevoke { token, subject? }` révoque la famille du jeton présenté (même table). Idempotent : jeton vide,
   inconnu, expiré, déjà révoqué ou d'un autre `subject` ne change rien et n'est pas une erreur.
 - **Jetons de rafraîchissement** : `refreshRotate { token?, subject?, ttlSecs, bind, subjectBind?, onReplay? }` (routes seulement,
@@ -538,6 +544,10 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
     refuse l'appel), son serveur gRPC rend `unavailable` avec la métadonnée `dependency-retry-after` (les secondes à attendre), et
     A répond le même `503`, avec cette attente en `Retry-After`. B a répondu, il va bien : le circuit de A vers B **ne compte pas**
     cet échec, sinon C arrêté ferait refuser les RPC de B qui n'ont pas besoin de lui. C'est le circuit de B vers C qui protège C.
+    Il en va de même de **toute erreur passagère de B** (`retry::kind_of` : sa base absente, un verrou mortel, un délai dépassé),
+    avec 5 s d'attente quand l'erreur n'en dit pas : une route de A répond `503`, un consumer de A attend le retour de la base de
+    B au lieu d'envoyer l'événement en DLQ. Limite : le circuit ne raccourcit pas ces appels, qui durent le temps que B met à
+    renoncer à une connexion.
   - Le **circuit est celui de la dépendance** (l'adresse de base de l'appel sortant, le service appelé) et partagé par toutes les
     étapes de l'instance qui l'appellent ; la **cloison est celle de l'étape**. L'état est **en mémoire de chaque instance** :
     chaque réplica apprend pour lui-même. Chaque changement d'état est écrit dans le journal (`circuit breaker changed state`) et
@@ -597,11 +607,14 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
     **Le prix** : les flux qui numérotent la même suite et le même `scope` s'attendent l'un l'autre ; il faut donc numéroter **le
     plus tard possible**, juste avant ce qu'on écrit avec, et garder court ce qui suit. Limites : pas de numéro formaté (le préfixe, l'année,
     le remplissage de zéros se font avec une expression), pas de choix du type d'identifiant dans l'éditeur de table.
-- **Fuseaux horaires et calendrier** : sept opérations d'expression, avec [Jiff](https://github.com/BurntSushi/jiff) (MIT ou
+- **Fuseaux horaires et calendrier** : huit opérations d'expression, avec [Jiff](https://github.com/BurntSushi/jiff) (MIT ou
   Unlicense) et la **base IANA embarquée** (le service ne dépend pas du `tzdata` de la machine où il tourne). Un **instant** est un
   entier de **secondes depuis 1970** (`int64`), un **fuseau** son nom IANA (`Europe/Paris`, `America/New_York`, `UTC`).
   `nowSeconds()` ; `localDate(s, fuseau)` : le jour (`2026-03-29`, texte) ; `localTime(s, fuseau)` : la date et l'heure locales avec le
-  décalage d'alors (`2026-03-29T03:30:00+02:00`) ; `startOfDay(s, fuseau)` : l'instant où le jour a commencé ; `addDays(s, n, fuseau)` et
+  décalage d'alors (`2026-03-29T03:30:00+02:00`) ; `formatDateTime(s, fuseau, langue)` : la date et l'heure telles qu'une personne les
+  lit, à la minute, pour un e-mail ou un événement (`"fr"` : `24/12/2026 à 14:26` ; `"en"` : `12/24/2026, 2:26 PM` ; `"en-GB"` :
+  `24/12/2026, 14:26` ; `"de"` : `24.12.2026, 14:26` ; une langue inconnue : `2026-12-24 14:26`, qu'on ne peut pas prendre pour un
+  autre jour) ; `startOfDay(s, fuseau)` : l'instant où le jour a commencé ; `addDays(s, n, fuseau)` et
   `addMonths(s, n, fuseau)` ; `parseLocal(texte, fuseau)` : l'instant d'une date et heure écrites **sans décalage**
   (`2026-03-29T10:00` ou `2026-03-29 10:00` ; une date seule est son minuit), **optionnel** (absent si le texte n'en est pas un).
   Ce qui est calendaire suit le calendrier : **un jour n'a pas 86 400 secondes** (82 800 le jour où les horloges avancent, 90 000
@@ -697,7 +710,13 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   `required`) ; il est écrit tel quel, quelle que soit la langue (`E_RULE_MESSAGE`). Un RPC envoie les mêmes champs dans les
   détails de son `invalid argument` (les premiers, dans 4 Ko) ; le service qui l'appelle par `callRpc` les transmet : 400 pour une
   route, avec les chemins du schéma **du RPC**. Tous les autres projets gardent leurs réponses : le premier champ refusé, un
-  texte en anglais, sans `code` ni `fields`. Ne sont pas traduits : un JSON illisible ou d'un mauvais type (422), un paramètre de
+  texte en anglais, sans `code` ni `fields`.
+
+  **Langue du reste du runtime** (`runtime/src/language.rs`, écrit à l'export). `validation.language` traduit aussi `rateLimit`, un
+  code TOTP ou de secours refusé, une clé d'accès refusée, `verifyPassword`, un mot de passe trop long pour `hashPassword`,
+  `verifyChallenge`, et le texte générique des 5xx (dont le 503 d'une étape `maxConcurrent` saturée : son détail reste dans les
+  journaux). Un client reconnaît ces refus à leur statut, pas à leur texte. Ne sont pas traduits : les refus qui s'adressent à un
+  programme (jeton, signature, clé d'API, quota), GraphQL, un JSON illisible ou d'un mauvais type (422), un paramètre de
   chemin invalide, un fichier CSV refusé.
 
   `validation.warnUnboundedText` signale les textes reçus par une route sans longueur maximale (`W_TEXT_UNBOUNDED`, un
@@ -706,6 +725,10 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   Pour `siret`, `vatNumber` et `gtin`, **tous les espaces** (insécables compris) sont retirés de la valeur transmise aux étapes.
   Avec elles, `oneOf` et `pattern`, un champ optionnel peut être vide (un formulaire envoie ainsi un champ laissé blanc) ;
   obligatoire et vide, il est refusé.
+  Un champ **`uuid`** d'un schéma API est contrôlé sans qu'aucune règle le demande, où que la route le lise (chaîne de requête,
+  corps, en-tête, liste, schéma imbriqué) : un texte que PostgreSQL ne lirait pas est un 400 qui nomme le champ (`uuid` dans
+  `fields`), au lieu d'un 500 au cast. Optionnel et vide, il est absent pour les étapes ; vide, un champ `lenient` passe tel
+  quel. Un paramètre de chemin a son propre contrôle, et un RPC n'en a pas.
   Un champ optionnel n'est vérifié que s'il est présent, une liste élément par élément, un schéma imbriqué par ses propres
   règles, avec le chemin dans le message (`company.name : …`). Chaque sorte de règle une fois par champ (`E_RULE_DUPLICATE`) ;
   seulement sur des champs texte, ou des nombres pour `range` (`E_RULE_TYPE`), de schémas API ou proto (`E_RULE_KIND`) ; et un
@@ -1388,7 +1411,7 @@ de causes) :
 
 | Erreur | Exemples | Ce que fait le consumer |
 | --- | --- | --- |
-| **passagère** | base injoignable ou qui démarre, pas de connexion à temps, verrou mortel, `statement_timeout`, `503`/`504`, service appelé par `callRpc` absent, `httpCall` sans réponse ou `429`/`502`/`503`/`504` | la partition est suspendue, l'événement réessayé **sans limite**, au plus 10 s entre deux essais |
+| **passagère** | base injoignable ou qui démarre, pas de connexion à temps, verrou mortel, `statement_timeout`, `503`/`504`, service appelé par `callRpc` absent ou dont la base est absente, `httpCall` sans réponse ou `429`/`502`/`503`/`504` | la partition est suspendue, l'événement réessayé **sans limite**, au plus 10 s entre deux essais |
 | **refus** | illisible (un seul essai), `4xx` d'un `fail` ou d'une vérification, contrainte violée, valeur invalide | trois essais au plus en 1,5 s, puis `<topic>.dlq` |
 | **autre** | bogue, erreur interne d'un RPC, `429` d'un quota | `retry.attempts` essais, puis `<topic>.dlq` |
 
@@ -1963,6 +1986,11 @@ lui seul est alors servi une fois par frontend sous `/<nom du frontend>`, que Tr
 = le nom du frontend, par-dessus ce qu'a envoyé le client. Avec des frontends, Traefik
 répond au CORS (origines des frontends, avec identifiants) et les services démarrent avec `CORS_ORIGINS` vide pour que
 l'en-tête ne parte pas deux fois. Les chemins `/.well-known/...` sont servis sans préfixe.
+
+`rateAverage` et `rateBurst` limitent toute l'API. `traefik.rateLimits` ajoute une limite plus basse à un service
+(`{ "service": "Auth", "average": 20, "burst": 100 }`), comptée par adresse, un `/64` entier en IPv6 ; ses chemins
+`/.well-known/...` n'ont que la limite de l'API. Les limites passent après le CORS : le navigateur lit le 429, et une requête
+préalable n'est pas comptée.
 
 Un frontend est soit un serveur de développement sur l'hôte (`port`, joint en `host.docker.internal`), soit un service de la
 pile qui sert son build : `"upstream": "http://frontend:8080"`, écrit tel quel dans `services.yaml` (`port` est alors inutile).

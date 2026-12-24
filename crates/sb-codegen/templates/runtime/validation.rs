@@ -26,6 +26,41 @@ pub fn compact(value: &mut String) {
     value.retain(|c| !c.is_whitespace());
 }
 
+/// A blank value of an optional field stands for no value.
+pub fn blank_is_absent(value: &mut Option<String>) {
+    if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+        *value = None;
+    }
+}
+
+/// A UUID in one of the forms PostgreSQL reads: 32 hexadecimal digits, a hyphen allowed after each group of four, braces allowed
+/// around them. Another text would be refused by the database, as an error of the server.
+pub fn uuid(field: &str, value: &str) -> Result<(), String> {
+    let inner = value
+        .strip_prefix('{')
+        .and_then(|v| v.strip_suffix('}'))
+        .unwrap_or(value);
+    let mut digits = 0;
+    let mut hyphen = true;
+    let valid = inner.bytes().all(|b| {
+        if b == b'-' {
+            // One at a time, between two groups.
+            let between = !hyphen && digits % 4 == 0 && digits < 32;
+            hyphen = true;
+            between
+        } else {
+            hyphen = false;
+            digits += 1;
+            b.is_ascii_hexdigit()
+        }
+    });
+    if valid && digits == 32 {
+        Ok(())
+    } else {
+        Err(format!("{field}: not a uuid"))
+    }
+}
+
 /// `local@domain.tld`, 254 characters at most, as the mail service (`mta`) can send to: no empty part between two dots,
 /// and only the characters an address has without quotes. A syntax check: only a message sent to the address says
 /// whether it exists.
@@ -124,6 +159,37 @@ fn luhn(digits: &[u32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_uuid_is_what_the_database_reads_as_one() {
+        for good in [
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+            "0190A1B2-C3D4-7E5F-8A9B-0C1D2E3F4A5B",
+            "0190a1b2c3d47e5f8a9b0c1d2e3f4a5b",
+            "{0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b}",
+            "0190-a1b2-c3d4-7e5f-8a9b-0c1d-2e3f-4a5b",
+        ] {
+            assert!(uuid("id", good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "zzz",
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5",
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b0",
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5g",
+            "0190a1b2--c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+            "-0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b-",
+            "019-0a1b2c3d47e5f8a9b0c1d2e3f4a5b",
+            "{0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+            " 0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        ] {
+            assert_eq!(uuid("id", bad).unwrap_err(), "id: not a uuid", "{bad}");
+        }
+        let mut blank = Some(" ".to_string());
+        blank_is_absent(&mut blank);
+        assert_eq!(blank, None);
+    }
 
     #[test]
     fn email_rules() {

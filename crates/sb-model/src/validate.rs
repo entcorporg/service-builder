@@ -418,6 +418,33 @@ impl<'a> Checker<'a> {
                 "the rate limit of the API is at least 1 request per second, and so is its burst",
             );
         }
+        let mut limited = HashSet::new();
+        for (i, limit) in t.rate_limits.iter().enumerate() {
+            let at = format!("/pods/traefik/rateLimits/{i}");
+            let name = limit.service.as_str();
+            if !self.project.services.iter().any(|s| s.name == name) {
+                self.error(
+                    "E_PODS_RATE_LIMIT",
+                    format!("{at}/service"),
+                    format!(
+                        "the rate limit is for `{name}`, which is not a service of the project"
+                    ),
+                );
+            } else if !limited.insert(name) {
+                self.error(
+                    "E_PODS_RATE_LIMIT",
+                    format!("{at}/service"),
+                    format!("`{name}` has two rate limits: keep one"),
+                );
+            }
+            if limit.average == 0 || limit.burst == 0 {
+                self.error(
+                    "E_PODS_RATE_LIMIT",
+                    at,
+                    "the rate limit of a service is at least 1 request per second, and so is its burst",
+                );
+            }
+        }
         if !t.admin_auth.is_empty() && !is_htpasswd(&t.admin_auth) {
             self.error(
                 "E_PODS_ADMIN_AUTH",
@@ -10954,6 +10981,21 @@ mod tests {
             call(Func::LocalTime, vec![int(0), text("UTC")]),
             true,
         );
+        // The zone is the second argument here, and it is checked there; the language is a text, last.
+        for (args, ok) in [
+            (vec![int(0), paris(), text("fr")], true),
+            (vec![int(0), text("Europe/Pariss"), text("fr")], false),
+            (vec![int(0), paris(), int(1)], false),
+            (vec![text("0"), paris(), text("fr")], false),
+            (vec![int(0), paris()], false),
+        ] {
+            check(
+                FieldType::String,
+                false,
+                call(Func::FormatDateTime, args),
+                ok,
+            );
+        }
         check(
             FieldType::Int64,
             false,
@@ -11046,6 +11088,7 @@ mod tests {
             (Func::NowSeconds, "nowSeconds"),
             (Func::LocalDate, "localDate"),
             (Func::LocalTime, "localTime"),
+            (Func::FormatDateTime, "formatDateTime"),
             (Func::StartOfDay, "startOfDay"),
             (Func::AddDays, "addDays"),
             (Func::AddMonths, "addMonths"),

@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::http::HttpError;
+use crate::retry::{Kind, kind_of};
 
 /// When a circuit opens and for how long: what the model's `circuit` says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,13 @@ pub fn unanswered(service: &str, detail: &str) -> HttpError {
     HttpError::new(503, format!("the service `{service}` is not answering: {detail}"))
         .with_code(UNAVAILABLE)
         .with_retry_after(RESTART_SECS)
+}
+
+/// Seconds to wait before trying again what failed for a passing reason (`retry::kind_of`): the database or a service behind
+/// this one is not there. `None` for any other error.
+pub fn passing_wait(error: &anyhow::Error) -> Option<u64> {
+    (kind_of(error) == Kind::Passing)
+        .then(|| error.downcast_ref::<HttpError>().and_then(|e| e.retry_after).unwrap_or(RESTART_SECS))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,5 +499,16 @@ mod tests {
         assert!(http.retry_after.is_some());
         let error: anyhow::Error = Rejected { reason: "x", retry_after: 0 }.into();
         assert_eq!(error.downcast_ref::<HttpError>().unwrap().retry_after, Some(1));
+    }
+
+    #[test]
+    fn only_what_is_passing_has_a_wait() {
+        let away: anyhow::Error = sqlx::Error::PoolTimedOut.into();
+        assert_eq!(passing_wait(&away.context("reading the order")), Some(RESTART_SECS));
+        // The wait of the service behind is kept.
+        assert_eq!(passing_wait(&Rejected { reason: "circuit open", retry_after: 12 }.into()), Some(12));
+        assert_eq!(passing_wait(&HttpError::conflict("x").into()), None);
+        assert_eq!(passing_wait(&sqlx::Error::RowNotFound.into()), None);
+        assert_eq!(passing_wait(&anyhow::anyhow!("a bug")), None);
     }
 }

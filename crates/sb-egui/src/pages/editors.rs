@@ -71,7 +71,7 @@ pub fn type_name(ty: &FieldType) -> String {
     }
 }
 
-/// Removes the service, and its name from the producers of the topics.
+/// Removes the service, its name from the producers of the topics, and its rate limit.
 pub fn delete_service(app: &mut App, index: usize) {
     app.edit(move |p| {
         if index >= p.services.len() {
@@ -81,6 +81,7 @@ pub fn delete_service(app: &mut App, index: usize) {
         for t in &mut p.topics {
             t.producers.retain(|s| *s != name);
         }
+        p.pods.traefik.rate_limits.retain(|l| l.service != name);
     })
 }
 

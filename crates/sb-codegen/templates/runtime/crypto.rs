@@ -12,6 +12,7 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use sha2::{Digest, Sha256};
 
 use crate::http::HttpError;
+use crate::language::told;
 
 /// argon2 costs CPU and memory, so a gigantic "password" would be a denial of service.
 pub const MAX_PASSWORD_BYTES: usize = 1024;
@@ -28,7 +29,7 @@ static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| {
 /// would otherwise freeze every other request of the runtime.
 pub async fn hash_password(password: String) -> Result<String> {
     if password.len() > MAX_PASSWORD_BYTES {
-        return Err(HttpError::bad_request("password too long").into());
+        return Err(HttpError::bad_request(told("password too long", "mot de passe trop long")).into());
     }
     tokio::task::spawn_blocking(crate::trace::blocking(move || {
         Argon2::default()

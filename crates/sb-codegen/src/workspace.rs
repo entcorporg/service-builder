@@ -1,7 +1,7 @@
 //! Files shared by every service of the generated workspace.
 
 use sb_model::names::topic_const;
-use sb_model::{FieldType, MessageKind, Project, Service};
+use sb_model::{FieldType, Language, MessageKind, Project, Service};
 
 use crate::GeneratedFile;
 use crate::proto;
@@ -35,6 +35,7 @@ const RUNTIME_API_KEY: &str = include_str!("../templates/runtime/api_key.rs");
 const RUNTIME_REFRESH: &str = include_str!("../templates/runtime/refresh.rs");
 const RUNTIME_CACHE: &str = include_str!("../templates/runtime/cache.rs");
 const RUNTIME_RESILIENCE: &str = include_str!("../templates/runtime/resilience.rs");
+const RUNTIME_LANGUAGE: &str = include_str!("../templates/runtime/language.rs");
 const RUNTIME_LIMIT: &str = include_str!("../templates/runtime/limit.rs");
 const RUNTIME_METRICS: &str = include_str!("../templates/runtime/metrics.rs");
 const RUNTIME_TRACE: &str = include_str!("../templates/runtime/trace.rs");
@@ -98,6 +99,7 @@ pub fn files(project: &Project) -> Vec<GeneratedFile> {
         GeneratedFile::new("runtime/src/sequence.rs", RUNTIME_SEQUENCE),
         GeneratedFile::new("runtime/src/short_id.rs", RUNTIME_SHORT_ID),
         GeneratedFile::new("runtime/src/resilience.rs", RUNTIME_RESILIENCE),
+        GeneratedFile::new("runtime/src/language.rs", runtime_language(project)),
         GeneratedFile::new("runtime/src/limit.rs", RUNTIME_LIMIT),
         GeneratedFile::new("runtime/src/metrics.rs", RUNTIME_METRICS),
         GeneratedFile::new("runtime/src/trace.rs", RUNTIME_TRACE),
@@ -178,6 +180,17 @@ fn runtime_cargo(project: &Project) -> String {
                 "[features]\n# The GraphQL endpoint (`graphql`) brings async-graphql in: only the services that serve it turn this on.\ngraphql = [\"dep:async-graphql\"]\n{gateway}{mutations}"
             ),
         )
+}
+
+/// The language the runtime answers in: the one of the project.
+fn runtime_language(project: &Project) -> String {
+    match project.validation.language {
+        Some(Language::Fr) => RUNTIME_LANGUAGE.replace(
+            "pub const LANG: Lang = Lang::En;",
+            "pub const LANG: Lang = Lang::Fr;",
+        ),
+        Some(Language::En) | None => RUNTIME_LANGUAGE.to_string(),
+    }
 }
 
 fn runtime_lib(project: &Project) -> String {

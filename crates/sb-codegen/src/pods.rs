@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sb_model::names::{shouty, snake};
 use sb_model::pods::bucket_name;
-use sb_model::{AdminUi, Frontend, Project, Service, ServiceKind, TraefikConfig};
+use sb_model::{AdminUi, Frontend, Project, Service, ServiceKind, ServiceRateLimit, TraefikConfig};
 
 use crate::GeneratedFile;
 use crate::envs::{EnvFile, read_by};
@@ -1140,6 +1140,15 @@ struct Routed<'a> {
     /// The internal routes one of the prefixes covers (`/orders/sync` under `/orders`): the rules leave them out, so
     /// that the proxy answers them a 404 itself.
     hidden: Vec<&'a sb_model::Route>,
+    /// Its own rate limit, on top of the one of the API.
+    limit: Option<&'a ServiceRateLimit>,
+}
+
+impl Routed<'_> {
+    /// The middleware of its own limit. `service` in the name: a service may be called `api`.
+    fn limit_name(&self) -> String {
+        format!("ratelimit-service-{}", self.service)
+    }
 }
 
 /// The path prefixes of each service. A service alone under a first segment gets the whole segment (`/orders`);
@@ -1204,6 +1213,12 @@ fn routed(project: &Project) -> Vec<Routed<'_>> {
             .collect();
         out.push(Routed {
             hidden,
+            limit: project
+                .pods
+                .traefik
+                .rate_limits
+                .iter()
+                .find(|l| l.service == service.name),
             service: crate_name(service),
             by_frontend: reads_frontend(project, service),
             groups,
@@ -1358,11 +1373,13 @@ fn traefik_routers(project: &Project) -> String {
 
     let api = host_rule(t, &t.hosts.api);
     let routes = routed(project);
+    // The limits come after the CORS: it answers the preflights, which are not counted, and a browser can read a 429.
     let base = |cors: bool| {
-        let mut m = vec!["secure-headers".to_string(), "ratelimit-api".to_string()];
+        let mut m = vec!["secure-headers".to_string()];
         if cors {
             m.push("cors-api".into());
         }
+        m.push("ratelimit-api".into());
         m
     };
     let cors = !t.frontends.is_empty();
@@ -1379,6 +1396,9 @@ fn traefik_routers(project: &Project) -> String {
         for caller in &callers {
             let prefix = caller.map_or(String::new(), |f| format!("/{}", f.name));
             let mut middlewares = base(cors);
+            if r.limit.is_some() {
+                middlewares.push(r.limit_name());
+            }
             if let Some(f) = caller {
                 middlewares.push(format!("api-{}-prefix", f.name));
                 middlewares.push(format!("frontend-{}-identity", f.name));
@@ -1507,6 +1527,19 @@ fn traefik_middlewares(project: &Project) -> String {
     y.line(4, format!("average: {}", t.rate_average));
     y.line(4, format!("burst: {}", t.rate_burst));
     y.line(4, "period: 1s");
+    for r in routed(project) {
+        let Some(limit) = r.limit else { continue };
+        y.blank();
+        y.comment(2, &format!("What one address may send to {}, on top of the limit above. A whole /64 counts as one in IPv6: a visitor owns it.", limit.service));
+        y.line(2, format!("{}:", r.limit_name()));
+        y.line(3, "rateLimit:");
+        y.line(4, format!("average: {}", limit.average));
+        y.line(4, format!("burst: {}", limit.burst));
+        y.line(4, "period: 1s");
+        y.line(4, "sourceCriterion:");
+        y.line(5, "ipStrategy:");
+        y.line(6, "ipv6Subnet: 64");
+    }
     let opened = !t.public_admin.is_empty();
     if opened && !t.admin_allow.is_empty() {
         y.blank();
@@ -2037,6 +2070,61 @@ mod tests {
         for word in ["X-Frontend-ID: \"admin\"", "- \"/site\""] {
             assert!(middlewares.contains(word), "{word}\n{middlewares}");
         }
+    }
+
+    /// The middlewares of one router, in order.
+    fn middlewares_of(routers: &str, name: &str) -> Vec<String> {
+        routers
+            .lines()
+            .skip_while(|l| l.trim() != format!("{name}:"))
+            .skip_while(|l| l.trim() != "middlewares:")
+            .skip(1)
+            .map_while(|l| l.trim().strip_prefix("- ").map(String::from))
+            .collect()
+    }
+
+    #[test]
+    fn a_service_has_its_own_limit_and_a_browser_can_read_the_refusal() {
+        let mut p = sample::orders();
+        let name = crate_name(&p.services[0]);
+        let router = format!("api-{name}");
+        p.pods.traefik.enabled = true;
+        p.pods.traefik.frontends = vec![frontend("app", "app", 5173)];
+        let without = files(&p);
+        assert_eq!(
+            middlewares_of(&file(&without, "traefik/dynamic/routers.yaml"), &router),
+            ["secure-headers", "cors-api", "ratelimit-api"]
+        );
+        let middlewares = file(&without, "traefik/dynamic/middlewares.yaml");
+        assert!(!middlewares.contains("ipv6Subnet"), "{middlewares}");
+
+        let mut keys = p.services[0].routes[0].clone();
+        keys.name = "keys".into();
+        keys.path = "/.well-known/jwks.json".into();
+        p.services[0].routes.push(keys);
+        p.pods.traefik.rate_limits = vec![ServiceRateLimit {
+            service: p.services[0].name.clone(),
+            average: 20,
+            burst: 100,
+        }];
+        let limited = files(&p);
+        let own = format!("ratelimit-service-{name}");
+        let routers = file(&limited, "traefik/dynamic/routers.yaml");
+        assert_eq!(
+            middlewares_of(&routers, &router),
+            ["secure-headers", "cors-api", "ratelimit-api", own.as_str()]
+        );
+        // The keys are read by whoever checks a token: the limit of the API only. No other router has the limit.
+        assert_eq!(
+            middlewares_of(&routers, &format!("{router}-well-known")),
+            ["secure-headers", "ratelimit-api"]
+        );
+        assert_eq!(routers.matches(&own).count(), 1, "{routers}");
+        let middlewares = file(&limited, "traefik/dynamic/middlewares.yaml");
+        let block = format!(
+            "    {own}:\n      rateLimit:\n        average: 20\n        burst: 100\n        period: 1s\n        sourceCriterion:\n          ipStrategy:\n            ipv6Subnet: 64\n"
+        );
+        assert!(middlewares.contains(&block), "{middlewares}");
     }
 
     #[test]

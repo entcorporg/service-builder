@@ -33,6 +33,7 @@ use webauthn_rs::prelude::{
 };
 
 use crate::http::HttpError;
+use crate::language::told;
 
 /// The challenges that were started and not finished yet.
 pub const CREATE_STATES_TABLE: &str = "CREATE TABLE IF NOT EXISTS webauthn_states (id TEXT PRIMARY KEY, kind TEXT NOT NULL, account TEXT NOT NULL, state TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL)";
@@ -168,7 +169,7 @@ pub fn check_config() -> Result<()> {
 }
 
 fn refused(status: u16) -> anyhow::Error {
-    HttpError::new(status, "invalid passkey").into()
+    HttpError::new(status, told("invalid passkey", "clé d'accès refusée")).into()
 }
 
 /// The WebAuthn "user handle": 16 bytes that stay the same for an account, derived from its id so that there is

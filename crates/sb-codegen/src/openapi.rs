@@ -87,13 +87,13 @@ pub fn openapi(project: &Project, service: &Service) -> Option<Value> {
 fn refused_fields(mut error: Value) -> Value {
     error["properties"]["fields"] = json!({
         "type": "array",
-        "description": "The refused fields of the request, with the code `CHAMP_INVALIDE`: 100 at most.",
+        "description": "The refused fields of the request, 100 at most. The code is `CHAMP_INVALIDE`, or the one of the step for a password.",
         "items": {
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "Where the field is in the request: `lines[0].quantity`." },
-                "rule": { "type": "string", "description": "The rule it breaks: `required`, `length`, `email`, `siren`, `siret`, `vatNumber`, `date`, `oneOf`, `range`, `pattern` or `gtin`." },
-                "params": { "type": "object", "description": "The parameters of the rule: `{ \"min\": 1 }`." },
+                "rule": { "type": "string", "description": "The rule it breaks: `required`, `length`, `email`, `siren`, `siret`, `vatNumber`, `date`, `oneOf`, `range`, `pattern`, `gtin`, `uuid`, or `passwordStrength` for a password that is too easy to guess." },
+                "params": { "type": "object", "description": "The parameters of the rule: `{ \"min\": 1 }`; for `passwordStrength`, a `reason` that does not change (`top10`, `sequence`, `breached`...)." },
                 "message": { "type": "string", "description": "What to tell the user, without the path." },
             },
             "required": ["path", "rule", "params", "message"],

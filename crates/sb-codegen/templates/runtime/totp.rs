@@ -15,6 +15,7 @@ use sha1::Sha1;
 
 use crate::crypto;
 use crate::http::HttpError;
+use crate::language::told;
 
 /// The last time step accepted for each account: a code is only taken for a step newer than it.
 pub const CREATE_STEPS_TABLE: &str =
@@ -161,7 +162,7 @@ pub async fn use_recovery_code(tx: &mut sqlx::PgConnection, account: &str, code:
 }
 
 fn invalid() -> anyhow::Error {
-    HttpError::unauthorized("invalid code").into()
+    HttpError::unauthorized(told("invalid code", "code invalide")).into()
 }
 
 /// What is stored of a code: salted with the account, so that equal codes of two accounts differ. A code has 50
@@ -354,7 +355,7 @@ mod tests {
         }
 
         fn is_invalid(result: Result<()>) -> bool {
-            result.err().and_then(|e| e.downcast::<HttpError>().ok()).is_some_and(|e| e.status == 401 && e.message == "invalid code")
+            result.err().and_then(|e| e.downcast::<HttpError>().ok()).is_some_and(|e| e.status == 401 && e.message == told("invalid code", "code invalide"))
         }
 
         #[tokio::test]

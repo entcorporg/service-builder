@@ -3,7 +3,7 @@
 //! * **How easy it is to guess** (zxcvbn): dictionaries and common passwords, names, keyboard walks, dates, repeats and
 //!   sequences, l33t substitutions, and the `inputs` of the account (the e-mail address, the name: a password made of them is no
 //!   better for being long). The score is 0 (too guessable) to 4 (very unguessable); under the minimum the route answers a 400
-//!   that says why, in the words of the library. Only the first 100 characters are judged: the estimator is quadratic, and what
+//!   that says why, in the words of the library or their translation. Only the first 100 characters are judged: the estimator is quadratic, and what
 //!   comes after 100 characters does not change the verdict of a password that already has them.
 //! * **Whether it is in a known breach**, when asked (Pwned Passwords, by range): the SHA-1 of the password is computed here,
 //!   only its first five hexadecimal characters leave the process, the server answers every suffix that starts the same
@@ -22,9 +22,13 @@
 use std::time::Duration;
 
 use anyhow::Result;
+use serde_json::json;
 use sha1::{Digest, Sha1};
+use zxcvbn::feedback::Warning;
 
+use crate::fields::{Broken, Lang, Refused, count};
 use crate::http::HttpError;
+use crate::language::LANG;
 
 /// How much of a password is judged.
 const JUDGED_CHARS: usize = 100;
@@ -33,11 +37,51 @@ const DEFAULT_LENGTH_CODE: &str = "MOT_DE_PASSE_INVALIDE";
 const DEFAULT_RANGE_API: &str = "https://api.pwnedpasswords.com";
 const RANGE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The score of `password` (0 to 4) and, under 3, the reason in the library's words.
+/// The score of `password` (0 to 4) and, under 3, what makes it easy to guess.
 pub struct Judgment {
     pub score: u8,
-    pub reason: Option<String>,
+    pub reason: Option<Reason>,
 }
+
+/// What makes a password easy to guess: a code that does not change, the library's words, and the same in French.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reason {
+    pub code: &'static str,
+    pub en: String,
+    pub fr: &'static str,
+}
+
+/// The code of a password that is too easy to guess for no reason in particular.
+const GUESSABLE: &str = "guessable";
+/// The code of a password found in a known breach.
+const BREACHED: &str = "breached";
+
+/// The code and the French of a warning. A warning this version of the runtime does not know is no reason in particular.
+fn warned(warning: Warning) -> (&'static str, &'static str) {
+    use Warning::*;
+    #[allow(unreachable_patterns)]
+    match warning {
+        StraightRowsOfKeysAreEasyToGuess => ("keyboardRow", "des touches qui se suivent sur le clavier se devinent facilement"),
+        ShortKeyboardPatternsAreEasyToGuess => ("keyboardPattern", "un motif court du clavier se devine facilement"),
+        RepeatsLikeAaaAreEasyToGuess => ("repeatedCharacter", "un caractère répété, comme « aaa », se devine facilement"),
+        RepeatsLikeAbcAbcAreOnlySlightlyHarderToGuess => {
+            ("repeatedPattern", "un motif répété, comme « abcabcabc », est à peine plus dur à deviner que « abc »")
+        }
+        ThisIsATop10Password => ("top10", "il fait partie des 10 mots de passe les plus courants"),
+        ThisIsATop100Password => ("top100", "il fait partie des 100 mots de passe les plus courants"),
+        ThisIsACommonPassword => ("common", "ce mot de passe est très courant"),
+        ThisIsSimilarToACommonlyUsedPassword => ("similarToCommon", "il ressemble à un mot de passe courant"),
+        SequencesLikeAbcAreEasyToGuess => ("sequence", "une suite comme « abc » ou « 6543 » se devine facilement"),
+        RecentYearsAreEasyToGuess => ("recentYear", "une année récente se devine facilement"),
+        AWordByItselfIsEasyToGuess => ("singleWord", "un mot seul se devine facilement"),
+        DatesAreOftenEasyToGuess => ("date", "une date se devine souvent facilement"),
+        NamesAndSurnamesByThemselvesAreEasyToGuess => ("singleName", "un nom ou un prénom seul se devine facilement"),
+        CommonNamesAndSurnamesAreEasyToGuess => ("commonName", "un nom ou un prénom courant se devine facilement"),
+        _ => (GUESSABLE, ADD_WORDS),
+    }
+}
+
+const ADD_WORDS: &str = "ajoutez un ou deux mots peu courants";
 
 /// Judges the password. `inputs` are the texts of the account it must not be made of.
 pub fn judge(password: &str, inputs: &[&str]) -> Judgment {
@@ -55,12 +99,74 @@ pub fn judge(password: &str, inputs: &[&str]) -> Judgment {
     }
     let entropy = zxcvbn::zxcvbn(&judged, &words);
     let score = u8::from(entropy.score());
-    let reason = entropy.feedback().and_then(|f| {
-        f.warning()
-            .map(|w| w.to_string())
-            .or_else(|| f.suggestions().first().map(|s| s.to_string()))
+    let reason = entropy.feedback().and_then(|f| match f.warning() {
+        Some(warning) => {
+            let (code, fr) = warned(warning);
+            Some(Reason { code, en: warning.to_string(), fr })
+        }
+        // Without a warning, the first suggestion is to add words.
+        None => f.suggestions().first().map(|s| Reason { code: GUESSABLE, en: s.to_string(), fr: ADD_WORDS }),
     });
     Judgment { score, reason }
+}
+
+/// Why a password is refused.
+#[derive(Debug)]
+enum Weak {
+    Short(u32),
+    Long(u32),
+    Guessable(Option<Reason>),
+    Breached,
+}
+
+impl Weak {
+    /// The code of the refusal when the step names none.
+    fn default_code(&self) -> Option<&'static str> {
+        matches!(self, Weak::Short(_) | Weak::Long(_)).then_some(DEFAULT_LENGTH_CODE)
+    }
+
+    /// What is wrong with the field: the rule `length` for a length, `passwordStrength` with a `reason` for the others.
+    fn broken(self) -> Broken {
+        let weak = |reason: &str, en: String, fr: String| Broken::new("passwordStrength", json!({ "reason": reason }), en, fr);
+        match self {
+            Weak::Short(min) => Broken::new(
+                "length",
+                json!({ "min": min }),
+                format!("at least {}", count(min, "character")),
+                format!("{} au minimum", count(min, "caractère")),
+            ),
+            Weak::Long(max) => Broken::new(
+                "length",
+                json!({ "max": max }),
+                format!("at most {}", count(max, "character")),
+                format!("{} au maximum", count(max, "caractère")),
+            ),
+            Weak::Guessable(Some(why)) => weak(
+                why.code,
+                format!("too easy to guess ({})", why.en),
+                format!("trop facile à deviner ({})", why.fr),
+            ),
+            Weak::Guessable(None) => weak(GUESSABLE, "too easy to guess".into(), "trop facile à deviner".into()),
+            Weak::Breached => weak(
+                BREACHED,
+                "found in a known data breach, choose another one".into(),
+                "présent dans une fuite de données connue, choisissez-en un autre".into(),
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for Weak {
+    /// The text of the projects whose answers do not name the refused fields.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Weak::Short(min) => write!(f, "password: at least {min} characters"),
+            Weak::Long(max) => write!(f, "password: at most {max} characters"),
+            Weak::Guessable(Some(why)) => write!(f, "password: too easy to guess ({})", why.en),
+            Weak::Guessable(None) => f.write_str("password: too easy to guess"),
+            Weak::Breached => f.write_str("password: found in a known data breach, choose another one"),
+        }
+    }
 }
 
 /// The step. `Ok(score)` when the password is at least `min_score` (and, with `breached`, not in a known breach); otherwise a
@@ -74,27 +180,55 @@ pub async fn check(
     lengths: (Option<u32>, Option<u32>),
     code: Option<&str>,
 ) -> Result<u8> {
-    // The length is counted in characters, as typed (no trim), and comes first: a refusal that costs nothing.
-    let chars = password.chars().count();
-    let (min_length, max_length) = lengths;
-    let refuse = |message: String, default_code: Option<&str>| -> anyhow::Error {
-        let error = HttpError::new(400, message);
-        match code.or(default_code) {
+    verdict(password, inputs, min_score, breached, lengths).await?.map_err(|weak| {
+        let error = HttpError::new(400, weak.to_string());
+        match code.or(weak.default_code()) {
             Some(code) => error.with_code(code).into(),
             None => error.into(),
         }
-    };
+    })
+}
+
+/// The step in a project that names the refused fields: the same verdict, told as the other refused fields are, in the
+/// language of the project. `path` is where the password is in the request.
+pub async fn check_field(
+    path: &str,
+    password: &str,
+    inputs: &[&str],
+    min_score: u8,
+    breached: bool,
+    lengths: (Option<u32>, Option<u32>),
+    code: Option<&str>,
+) -> Result<u8> {
+    let verdict = verdict(password, inputs, min_score, breached, lengths).await?;
+    verdict.map_err(|weak| told(LANG, path, weak, code).into())
+}
+
+fn told(lang: Lang, path: &str, weak: Weak, code: Option<&str>) -> Refused {
+    let code = code.or(weak.default_code());
+    let refused = Refused::one(lang, path, weak.broken());
+    match code {
+        Some(code) => refused.with_code(code),
+        None => refused,
+    }
+}
+
+/// The score of a password that is accepted, or why it is not.
+async fn verdict(
+    password: &str,
+    inputs: &[&str],
+    min_score: u8,
+    breached: bool,
+    lengths: (Option<u32>, Option<u32>),
+) -> Result<Result<u8, Weak>> {
+    // The length is counted in characters, as typed (no trim), and comes first: a refusal that costs nothing.
+    let chars = password.chars().count();
+    let (min_length, max_length) = lengths;
     if let Some(min) = min_length.filter(|min| chars < *min as usize) {
-        return Err(refuse(
-            format!("password: at least {min} characters"),
-            Some(DEFAULT_LENGTH_CODE),
-        ));
+        return Ok(Err(Weak::Short(min)));
     }
     if let Some(max) = max_length.filter(|max| chars > *max as usize) {
-        return Err(refuse(
-            format!("password: at most {max} characters"),
-            Some(DEFAULT_LENGTH_CODE),
-        ));
+        return Ok(Err(Weak::Long(max)));
     }
     let (password_owned, inputs_owned): (String, Vec<String>) =
         (password.to_owned(), inputs.iter().map(|i| (*i).to_owned()).collect());
@@ -104,26 +238,17 @@ pub async fn check(
     }))
     .await?;
     if judgment.score < min_score {
-        let message = match judgment.reason {
-            Some(reason) => format!("password: too easy to guess ({reason})"),
-            None => "password: too easy to guess".to_string(),
-        };
-        return Err(refuse(message, None));
+        return Ok(Err(Weak::Guessable(judgment.reason)));
     }
     if breached {
         let base = std::env::var("PWNED_PASSWORDS_URL").unwrap_or_else(|_| DEFAULT_RANGE_API.to_string());
         match breach_count(base.trim_end_matches('/'), password).await {
             Ok(0) => {}
-            Ok(_) => {
-                return Err(refuse(
-                    "password: found in a known data breach, choose another one".to_string(),
-                    None,
-                ));
-            }
+            Ok(_) => return Ok(Err(Weak::Breached)),
             Err(error) => tracing::warn!(%error, "breached passwords: the range API did not answer, the password is let through"),
         }
     }
-    Ok(judgment.score)
+    Ok(Ok(judgment.score))
 }
 
 /// Whether the password is weak (a score under `below`), without refusing it: what `weakness` of `hashPassword` and
@@ -274,6 +399,61 @@ mod tests {
         assert_eq!(code(weak), None);
         let weak = check("password", &[], 3, false, (None, None), Some("FAIBLE")).await.unwrap_err();
         assert_eq!(code(weak), Some("FAIBLE".to_string()));
+    }
+
+    /// The answer in a language: the code, then the message, the rule and the parameters of the field.
+    fn answer(lang: Lang, weak: Weak, code: Option<&str>) -> (String, String, String, serde_json::Value) {
+        let refused = told(lang, "new_password", weak, code);
+        let field = refused.fields()[0].clone();
+        assert_eq!(field.path, "new_password");
+        assert_eq!(refused.to_string(), format!("new_password: {}", field.message));
+        (refused.code().to_owned(), field.message, field.rule, field.params)
+    }
+
+    #[test]
+    fn a_refused_password_is_a_field_told_in_the_language_of_the_project() {
+        let common = || Weak::Guessable(judge("password", &[]).reason);
+        assert_eq!(
+            answer(Lang::Fr, common(), None),
+            (
+                "CHAMP_INVALIDE".into(),
+                "trop facile à deviner (il fait partie des 10 mots de passe les plus courants)".into(),
+                "passwordStrength".into(),
+                json!({ "reason": "top10" })
+            )
+        );
+        assert_eq!(answer(Lang::En, common(), Some("FAIBLE")).0, "FAIBLE");
+        assert_eq!(answer(Lang::En, common(), None).1, "too easy to guess (This is a top-10 common password.)");
+        assert_eq!(
+            answer(Lang::Fr, Weak::Short(12), None),
+            ("MOT_DE_PASSE_INVALIDE".into(), "12 caractères au minimum".into(), "length".into(), json!({ "min": 12 }))
+        );
+        assert_eq!(answer(Lang::Fr, Weak::Long(128), None).3, json!({ "max": 128 }));
+        let breached = answer(Lang::Fr, Weak::Breached, None);
+        assert_eq!(breached.1, "présent dans une fuite de données connue, choisissez-en un autre");
+        assert_eq!(breached.3, json!({ "reason": "breached" }));
+        assert_eq!(answer(Lang::Fr, Weak::Guessable(None), None).3, json!({ "reason": "guessable" }));
+    }
+
+    #[test]
+    fn what_makes_a_password_weak_has_a_code_that_does_not_change() {
+        for (password, code) in [
+            ("password", "top10"),
+            ("test", "top100"),
+            ("p4ssw0rd", "similarToCommon"),
+            ("aaaaaaaaaaa", "repeatedCharacter"),
+            ("", "guessable"),
+        ] {
+            assert_eq!(judge(password, &[]).reason.unwrap().code, code, "{password}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_field_is_refused_where_the_password_is_in_the_request() {
+        let error = check_field("new_password", "password", &[], 3, false, (None, None), None).await.unwrap_err();
+        assert_eq!(error.downcast_ref::<Refused>().unwrap().fields()[0].path, "new_password");
+        let score = check_field("new_password", "q7#Vf!z9Lm2@xT4w", &[], 3, false, (None, None), None).await;
+        assert_eq!(score.unwrap(), 4);
     }
 
     fn refused_status(error: &anyhow::Error) -> u16 {

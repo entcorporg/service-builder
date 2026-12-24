@@ -370,6 +370,7 @@ fn func_label(f: Func) -> &'static str {
         Func::NowSeconds => "Maintenant (secondes depuis 1970)",
         Func::LocalDate => "Jour d’un instant dans un fuseau (2026-03-29)",
         Func::LocalTime => "Date et heure locales d’un instant (avec décalage)",
+        Func::FormatDateTime => "Écrire une date et une heure (24/12/2026 à 14:26)",
         Func::StartOfDay => "Début du jour dans un fuseau (secondes)",
         Func::AddDays => "Ajouter des jours (même heure sur l’horloge)",
         Func::AddMonths => "Ajouter des mois (même heure sur l’horloge)",
@@ -432,6 +433,14 @@ fn arg_spec(f: Func, i: usize) -> (String, Option<Field>) {
                 Some(Field::new("", FieldType::Int64)),
             ),
             _ => ("Fuseau (Europe/Paris)".into(), text()),
+        },
+        Func::FormatDateTime => match i {
+            0 => (
+                "Instant (secondes depuis 1970)".into(),
+                Some(Field::new("", FieldType::Int64)),
+            ),
+            1 => ("Fuseau (Europe/Paris)".into(), text()),
+            _ => ("Langue (fr, en, de)".into(), text()),
         },
         Func::AddDays | Func::AddMonths => match i {
             0 => (

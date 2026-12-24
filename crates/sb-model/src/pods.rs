@@ -135,6 +135,10 @@ pub struct TraefikConfig {
     pub rate_average: u32,
     /// Requests one client may send at once above the average.
     pub rate_burst: u32,
+    /// Lower limits for some services, on top of the one of the API. One count per address (per /64 in IPv6: a visitor owns a
+    /// whole one).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rate_limits: Vec<ServiceRateLimit>,
     pub hosts: TraefikHosts,
     /// The frontends served through the proxy: dev servers running on the host, or built and served by the stack (`upstream`).
     pub frontends: Vec<Frontend>,
@@ -155,6 +159,7 @@ impl Default for TraefikConfig {
             admin_auth: String::new(),
             rate_average: 100,
             rate_burst: 200,
+            rate_limits: vec![],
             hosts: TraefikHosts::default(),
             frontends: vec![],
         }
@@ -194,6 +199,18 @@ impl TraefikConfig {
             (false, port, _) => format!("http://{host}:{port}"),
         }
     }
+}
+
+/// What one address may send to one service through the proxy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceRateLimit {
+    /// The name of the service. Its `/.well-known/...` paths are left out: they only have the limit of the API.
+    pub service: String,
+    /// Requests per second, on average.
+    pub average: u32,
+    /// Requests accepted at once above the average.
+    pub burst: u32,
 }
 
 /// The sub-domain of each host the proxy serves (`adminer` gives `adminer.example.com`).
@@ -577,6 +594,30 @@ mod tests {
                 "E_PODS_HOST_DUPLICATE",
             ]
         );
+    }
+
+    #[test]
+    fn a_rate_limit_names_a_service_of_the_project_once() {
+        let mut p = crate::sample::orders();
+        p.pods.traefik.enabled = true;
+        let json = serde_json::to_value(&p.pods.traefik).unwrap();
+        assert!(json.get("rateLimits").is_none());
+
+        let name = p.services[0].name.clone();
+        p.pods.traefik.rate_limits = serde_json::from_value(serde_json::json!([
+            { "service": name, "average": 20, "burst": 100 },
+        ]))
+        .unwrap();
+        assert!(codes(&p).is_empty(), "{:?}", codes(&p));
+
+        let mut again = p.pods.traefik.rate_limits[0].clone();
+        again.average = 0;
+        p.pods.traefik.rate_limits.push(again);
+        assert_eq!(codes(&p), ["E_PODS_RATE_LIMIT", "E_PODS_RATE_LIMIT"]);
+        p.pods.traefik.rate_limits.remove(0);
+        p.pods.traefik.rate_limits[0].average = 1;
+        p.pods.traefik.rate_limits[0].service = "Nobody".into();
+        assert_eq!(codes(&p), ["E_PODS_RATE_LIMIT"]);
     }
 
     #[test]

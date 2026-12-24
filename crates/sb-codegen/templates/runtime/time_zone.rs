@@ -1,5 +1,5 @@
-//! What the expressions `nowSeconds`, `localDate`, `localTime`, `startOfDay`, `addDays`, `addMonths` and `parseLocal` call:
-//! calendar arithmetic in a time zone, correct across the changes of time (Jiff, with the IANA database bundled: the service does
+//! What the expressions `nowSeconds`, `localDate`, `localTime`, `formatDateTime`, `startOfDay`, `addDays`, `addMonths` and
+//! `parseLocal` call: calendar arithmetic in a time zone, correct across the changes of time (Jiff, with the IANA database bundled: the service does
 //! not depend on the tzdata of the machine it runs on).
 //!
 //! An instant is whole **seconds since 1970** (an `int64`); a zone is its IANA name (`Europe/Paris`, `America/New_York`, `UTC`).
@@ -47,6 +47,39 @@ pub fn local_date(seconds: i64, zone: &str) -> Result<String> {
 /// The instant as the date and time on the clock of the zone, with its offset then: `2026-03-29T03:30:00+02:00`.
 pub fn local_time(seconds: i64, zone: &str) -> Result<String> {
     Ok(zoned(seconds, zone)?.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string())
+}
+
+/// How a language writes a date, what it puts before the time, and how it writes the time to the minute (`strftime`). The
+/// language is a tag (`fr`, `fr-CA`, `en_US`). `en` alone is American, like in the CLDR; the other countries of English write
+/// the day first. One that is not known gets the ISO date: a day and a month in the wrong order would be another day.
+fn date_time_style(language: &str) -> (&'static str, &'static str, &'static str) {
+    let tag = language.trim().to_ascii_lowercase().replace('_', "-");
+    match tag.as_str() {
+        "en" | "en-us" => return ("%m/%d/%Y", ", ", "%-I:%M %p"),
+        "en-ca" | "fr-ca" => return ("%Y-%m-%d", " ", "%H:%M"),
+        "fr-ch" => return ("%d.%m.%Y", " à ", "%H:%M"),
+        "it-ch" => return ("%d.%m.%Y", ", ", "%H:%M"),
+        _ => {}
+    }
+    match tag.split('-').next().unwrap_or_default() {
+        "fr" => ("%d/%m/%Y", " à ", "%H:%M"),
+        "en" | "es" | "it" | "pt" | "el" => ("%d/%m/%Y", ", ", "%H:%M"),
+        "de" | "pl" | "ro" | "ru" | "uk" | "nb" => ("%d.%m.%Y", ", ", "%H:%M"),
+        "cs" | "tr" => ("%d.%m.%Y", " ", "%H:%M"),
+        "da" => ("%d.%m.%Y", " ", "%H.%M"),
+        "fi" => ("%d.%m.%Y", " klo ", "%H.%M"),
+        "id" => ("%d/%m/%Y", ", ", "%H.%M"),
+        "nl" => ("%d-%m-%Y", ", ", "%H:%M"),
+        _ => ("%Y-%m-%d", " ", "%H:%M"),
+    }
+}
+
+/// `formatDateTime`: the instant as a person reads it on the clock of the zone, to the minute, the way `language` writes it:
+/// `24/12/2026 à 14:26` in `fr`, `12/24/2026, 2:26 PM` in `en`, `24.12.2026, 14:26` in `de`.
+pub fn format_date_time(seconds: i64, zone: &str, language: &str) -> Result<String> {
+    let local = zoned(seconds, zone)?;
+    let (date, before_time, time) = date_time_style(language);
+    Ok(format!("{}{before_time}{}", local.strftime(date), local.strftime(time)))
 }
 
 /// The instant at which the day of `seconds` began in the zone.
@@ -112,6 +145,39 @@ mod tests {
         assert_eq!(local_time(t, "UTC").unwrap(), "2026-03-29T22:30:00+00:00");
         assert_eq!(local_date(0, "UTC").unwrap(), "1970-01-01");
         assert_eq!(local_date(-1, "UTC").unwrap(), "1969-12-31");
+    }
+
+    #[test]
+    fn a_date_and_a_time_are_written_the_way_a_language_reads_them() {
+        let t = at("2026-12-24T14:26:59", PARIS);
+        let written = |language: &str| format_date_time(t, PARIS, language).unwrap();
+        for (language, expected) in [
+            ("fr", "24/12/2026 à 14:26"),
+            (" fr_FR ", "24/12/2026 à 14:26"),
+            ("fr-CH", "24.12.2026 à 14:26"),
+            ("fr-CA", "2026-12-24 14:26"),
+            ("en", "12/24/2026, 2:26 PM"),
+            ("en-US", "12/24/2026, 2:26 PM"),
+            ("en-GB", "24/12/2026, 14:26"),
+            ("de-DE", "24.12.2026, 14:26"),
+            ("es", "24/12/2026, 14:26"),
+            ("nl", "24-12-2026, 14:26"),
+            ("fi", "24.12.2026 klo 14.26"),
+            ("sv", "2026-12-24 14:26"),
+            // Not known (`fil` is not Finnish), or empty: the date nobody reads as another day.
+            ("fil", "2026-12-24 14:26"),
+            ("tlh", "2026-12-24 14:26"),
+            ("", "2026-12-24 14:26"),
+        ] {
+            assert_eq!(written(language), expected, "{language:?}");
+        }
+        // The day and the hour are those of the zone; a day, a month and an hour of one digit; noon and midnight in English.
+        assert_eq!(format_date_time(t, "Asia/Tokyo", "fr").unwrap(), "24/12/2026 à 22:26");
+        let short = |local: &str, language: &str| format_date_time(at(local, "UTC"), "UTC", language).unwrap();
+        assert_eq!(short("2026-03-05T09:04:00", "fr"), "05/03/2026 à 09:04");
+        assert_eq!(short("2026-03-05T09:04:00", "en"), "03/05/2026, 9:04 AM");
+        assert_eq!(short("2026-03-05T00:00:00", "en"), "03/05/2026, 12:00 AM");
+        assert_eq!(short("2026-03-05T12:00:00", "en"), "03/05/2026, 12:00 PM");
     }
 
     #[test]
@@ -195,6 +261,8 @@ mod tests {
             local_date(0, "Europe/Pariss"),
             local_time(0, ""),
             local_time(0, "paris"),
+            format_date_time(0, "paris", "fr"),
+            format_date_time(i64::MAX, "UTC", "fr"),
         ] {
             let error = result.unwrap_err();
             assert_eq!(status(error), 400);

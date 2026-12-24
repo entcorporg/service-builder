@@ -18,7 +18,7 @@ use sb_model::names::{shouty, snake, topic_const};
 use sb_model::transaction::{
     always_returns, gives_back, has_raw, only_reads, opens_here, slow_steps, writes_itself,
 };
-use sb_model::typing::{Literal, Scope, TypeRef};
+use sb_model::typing::{Literal, Scope, TypeRef, resolve_path};
 use sb_model::{Assignment, OnFail, PdfAlign, PdfFormat, PdfSeparatorKind, Weakness};
 use sb_model::{
     BodyFormat, CSV_MAX_BODY_BYTES, Column, ColumnType, CsvMode, DEFAULT_HTTP_PORT, Expr,
@@ -1156,30 +1156,33 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
         c.close();
         c.line("status.into()");
         c.close();
+    }
+    if !called.is_empty() || !service.rpcs.is_empty() {
         c.blank();
-        c.line("/// The metadata of an `unavailable` a service answers itself, because one it calls is not there: the seconds to wait.");
+        c.line("/// The metadata of an `unavailable` a service answers itself, because its database or one it calls is not there: the");
+        c.line("/// seconds to wait.");
         c.line("const RELAYED: &str = \"dependency-retry-after\";");
         c.blank();
-        c.line("/// The wait of an `unavailable` that the called service answered itself: it is well, a service behind it is not there.");
-        c.line("/// `None` for a call that did not reach it.");
+        c.line("/// The wait of an `unavailable` that the called service answered itself: it is well, its database or a service behind it");
+        c.line("/// is not there. `None` for a call that did not reach it.");
         c.open("pub fn relayed_wait(status: &tonic::Status) -> Option<u64>");
         c.line("status.metadata().get(RELAYED)?.to_str().ok()?.parse().ok()");
         c.close();
         c.blank();
-        c.line("/// What an RPC of this service answers for the error of its flow: `unavailable` when a service it calls is not there, so");
-        c.line("/// that its caller can say 503 too; any other error is its own.");
+        c.line("/// What an RPC of this service answers for the error of its flow: `unavailable` when the error is passing (its database");
+        c.line("/// or a service it calls is not there), so that a route that calls it says 503 and a consumer waits; any other error is");
+        c.line("/// its own.");
         c.open("pub fn status_of(e: &anyhow::Error) -> tonic::Status");
         if project.names_refused_fields() {
             c.open("if let Some(refused) = e.downcast_ref::<eda_runtime::fields::Refused>()");
             c.line(format!("return {REFUSED_STATUS};"));
             c.close();
         }
-        c.line("let down = e.downcast_ref::<eda_runtime::http::HttpError>().filter(|h| h.code.as_deref() == Some(eda_runtime::resilience::UNAVAILABLE));");
-        c.open("let Some(down) = down else");
+        c.open("let Some(seconds) = eda_runtime::resilience::passing_wait(e) else");
         c.line("return tonic::Status::internal(format!(\"{e:#}\"));");
         c.close_with(";");
         c.line("let mut status = tonic::Status::unavailable(format!(\"{e:#}\"));");
-        c.line("status.metadata_mut().insert(RELAYED, down.retry_after.unwrap_or(1).into());");
+        c.line("status.metadata_mut().insert(RELAYED, seconds.into());");
         c.line("status");
         c.close();
     }
@@ -1193,12 +1196,6 @@ const REFUSED_STATUS: &str = "tonic::Status::with_details(tonic::Code::InvalidAr
 
 /// The tonic server: translates requests and errors, then calls `flows::rpc`.
 fn grpc_rs(project: &Project, service: &Service) -> String {
-    // Only a service that calls another can have to say that one is not there.
-    let status = if called_services(project, service).is_empty() {
-        "Status::internal(format!(\"{e:#}\"))"
-    } else {
-        "crate::app::ctx::status_of(&e)"
-    };
     let mut c = Code::new();
     c.line(HEADER);
     c.line("use contracts::pb;");
@@ -1283,7 +1280,7 @@ fn grpc_rs(project: &Project, service: &Service) -> String {
             "tracing::error!(\"{}.{} failed: {{e:#}}\");",
             service.name, r.name
         ));
-        c.line(status);
+        c.line("crate::app::ctx::status_of(&e)");
         c.close_with(")");
         c.close();
         c.line(".instrument(trace.span())");
@@ -1791,6 +1788,12 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     // The projects that name every refused field have an error of their own for it; the others keep a text.
     let named = project.names_refused_fields();
     let refuse = if named { "" } else { ".map_err(invalid)" };
+    let french = project.validation.language == Some(Language::Fr);
+    let internal = if french {
+        "eda_runtime::language::server_error(500)"
+    } else {
+        "\"internal error\""
+    };
     let mut handlers = vec![];
     for (r, module) in service.routes.iter().zip(&modules) {
         let mut handler = Code::new();
@@ -2039,7 +2042,7 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
                     .iter()
                     .map(|f| format!("{:?}", f.json_key()))
                     .collect();
-                c.line("        let json = serde_json::to_value(&reply.body).map_err(|e| { tracing::error!(error = %e, \"the CSV answer could not be built\"); ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, \"internal error\") })?;");
+                c.line(format!("        let json = serde_json::to_value(&reply.body).map_err(|e| {{ tracing::error!(error = %e, \"the CSV answer could not be built\"); ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, {internal}) }})?;"));
                 c.line(format!(
                     "        let text = eda_runtime::csv::write(json.get({:?}).unwrap_or(&serde_json::Value::Null), &[{}]);",
                     list.json_key(),
@@ -2049,7 +2052,7 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
             } else {
                 if partial {
                     // The lines refused when the file was read are the runtime's to report, not the flow's.
-                    c.line("        let mut json = serde_json::to_value(&reply.body).map_err(|e| { tracing::error!(error = %e, \"the answer could not be built\"); ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, \"internal error\") })?;");
+                    c.line(format!("        let mut json = serde_json::to_value(&reply.body).map_err(|e| {{ tracing::error!(error = %e, \"the answer could not be built\"); ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, {internal}) }})?;"));
                     c.line("        if let Some(object) = json.as_object_mut() { object.insert(\"rejected\".to_string(), serde_json::Value::Array(rejected.iter().map(eda_runtime::csv::Rejected::json).collect())); }");
                     c.line("        let mut response = (status, Json(json)).into_response();");
                 } else {
@@ -2061,7 +2064,7 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
             c.line("            let pair = axum::http::HeaderName::try_from(name.as_str()).ok().zip(Some(value).filter(|v| eda_runtime::http::header_value_ok(v)).and_then(|v| HeaderValue::from_str(v).ok()));");
             c.line("            let Some((name, value)) = pair else {");
             c.line("                tracing::error!(header = %name, \"response header refused: its value is not a valid header value\");");
-            c.line("                return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, \"internal error\"));");
+            c.line(format!("                return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, {internal}));"));
             c.line("            };");
             c.line("            response.headers_mut().append(name, value);");
             c.line("        }");
@@ -2183,7 +2186,7 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
         c.line("status: StatusCode::BAD_REQUEST,");
         c.line("message: refused.to_string(),");
         c.line("retry_after: None,");
-        c.line("code: Some(eda_runtime::fields::CODE.to_string()),");
+        c.line("code: Some(refused.code().to_string()),");
         c.line("fields: refused.fields().to_vec(),");
         c.close();
         c.close();
@@ -2205,7 +2208,11 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     );
     c.open("if status.is_server_error()");
     c.line("tracing::error!(status = e.status, \"HTTP flow failed: {}\", e.message);");
-    c.line("let message = if status == StatusCode::INTERNAL_SERVER_ERROR { \"internal error\".to_string() } else { status.canonical_reason().unwrap_or(\"server error\").to_lowercase() };");
+    c.line(if french {
+        "let message = eda_runtime::language::server_error(e.status).to_string();"
+    } else {
+        "let message = if status == StatusCode::INTERNAL_SERVER_ERROR { \"internal error\".to_string() } else { status.canonical_reason().unwrap_or(\"server error\").to_lowercase() };"
+    });
     c.line(format!("return Self {{ status, message, retry_after: e.retry_after, code: e.code.clone(){no_fields} }};"));
     c.close();
     c.line(format!("Self {{ status, message: e.message.clone(), retry_after: e.retry_after, code: e.code.clone(){no_fields} }}"));
@@ -2216,7 +2223,9 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     c.line(format!("return Self {{ status: StatusCode::CONFLICT, message: e.message, retry_after: None, code: e.code{no_fields} }};"));
     c.close();
     c.line("tracing::error!(\"HTTP handler failed: {error:#}\");");
-    c.line("Self::new(StatusCode::INTERNAL_SERVER_ERROR, \"internal error\")");
+    c.line(format!(
+        "Self::new(StatusCode::INTERNAL_SERVER_ERROR, {internal})"
+    ));
     c.close();
     c.close();
     c.close();
@@ -2666,10 +2675,21 @@ fn fields_rs(c: &mut Code, project: &Project, received: BTreeSet<&str>) {
                 }
                 continue;
             }
-            if !f.is_checked() {
+            let uuid = project.checks_uuid(m, f);
+            if !f.is_checked() && !uuid {
                 continue;
             }
-            let checks = field_checks(f);
+            let mut checks = field_checks(f);
+            if uuid {
+                // After the rules of the project, whose messages say more.
+                let check = "eda_runtime::fields::uuid(v)?;";
+                let check = if f.lenient && !f.repeated {
+                    format!("if !v.is_empty() {{ {check} }}")
+                } else {
+                    check.to_string()
+                };
+                checks = [checks, check].join(" ").trim_start().to_string();
+            }
             let (iter, by) = if !f.normalize.is_empty() || f.rules.iter().any(Rule::cleans) {
                 ("iter_mut", "&mut ")
             } else {
@@ -2680,7 +2700,7 @@ fn fields_rs(c: &mut Code, project: &Project, received: BTreeSet<&str>) {
                     "for (i, v) in m.{field}.{iter}().enumerate() {{ refused.item(at, {key:?}, i, v, |v| {{ {checks} Ok(()) }}); }}"
                 ));
             } else if f.optional {
-                if f.rules.iter().any(|r| matches!(r, Rule::Date { .. })) {
+                if uuid || f.rules.iter().any(|r| matches!(r, Rule::Date { .. })) {
                     c.line(format!(
                         "eda_runtime::fields::blank_is_absent(&mut m.{field});"
                     ));
@@ -2744,10 +2764,11 @@ fn rules_rs(c: &mut Code, project: &Project, mut received: BTreeSet<&str>) {
                 }
                 continue;
             }
-            if f.rules.is_empty() {
+            let uuid = project.checks_uuid(m, f);
+            if f.rules.is_empty() && !uuid {
                 continue;
             }
-            let calls: Vec<String> = f
+            let mut calls: Vec<String> = f
                 .rules
                 .iter()
                 .map(|rule| {
@@ -2785,6 +2806,14 @@ fn rules_rs(c: &mut Code, project: &Project, mut received: BTreeSet<&str>) {
                     format!("{call}?;")
                 })
                 .collect();
+            if uuid {
+                let check = format!("eda_runtime::validation::uuid({field:?}, v)?;");
+                calls.push(if f.lenient && !f.repeated {
+                    format!("if !v.is_empty() {{ {check} }}")
+                } else {
+                    check
+                });
+            }
             let body = calls.join(" ");
             let by = if f.rules.iter().any(Rule::cleans) {
                 "&mut "
@@ -2794,6 +2823,11 @@ fn rules_rs(c: &mut Code, project: &Project, mut received: BTreeSet<&str>) {
             if f.repeated {
                 c.line(format!("for v in {by}m.{field} {{ {body} }}"));
             } else if f.optional {
+                if uuid {
+                    c.line(format!(
+                        "eda_runtime::validation::blank_is_absent(&mut m.{field});"
+                    ));
+                }
                 c.line(format!("if let Some(v) = {by}m.{field} {{ {body} }}"));
             } else {
                 c.line(format!("{{ let v = {by}m.{field}; {body} }}"));
@@ -4579,6 +4613,11 @@ fn steps(
                 ..
             } => {
                 let text = TypeRef::scalar(FieldType::String);
+                let check = if project.names_refused_fields() {
+                    format!("check_field({:?}, ", request_path(project, scope, password))
+                } else {
+                    "check(".to_string()
+                };
                 let password = lower(project, scope, password, &text)?;
                 let mut words = vec![];
                 for input in inputs {
@@ -4594,7 +4633,7 @@ fn steps(
                 let call = limited(
                     step,
                     format!(
-                        "eda_runtime::password::check({password_ref}, &[{}], {min_score}, {refuse_breached}, ({min_length:?}, {max_length:?}), {code}).await?",
+                        "eda_runtime::password::{check}{password_ref}, &[{}], {min_score}, {refuse_breached}, ({min_length:?}, {max_length:?}), {code}).await?",
                         words.join(", "),
                         password_ref = crate::expr::by_ref(&password)
                     ),
@@ -4734,7 +4773,11 @@ fn steps(
                         service,
                         scope,
                         on_fail,
-                        "eda_runtime::http::HttpError::unauthorized(\"invalid credentials\").into()",
+                        if project.validation.language == Some(Language::Fr) {
+                            "eda_runtime::http::HttpError::unauthorized(\"identifiants invalides\").into()"
+                        } else {
+                            "eda_runtime::http::HttpError::unauthorized(\"invalid credentials\").into()"
+                        },
                     )?;
                     c.close();
                 }
@@ -6535,6 +6578,21 @@ fn describe(step: &Step) -> String {
         },
         Step::Include { fragment, .. } => format!("include {fragment}"),
         Step::Code { .. } => "custom code".into(),
+    }
+}
+
+/// Where a password is in the request, as the client writes it (`account.newPassword`); `password` for a value that is not a
+/// field of the request.
+fn request_path(project: &Project, scope: &Scope, value: &Expr) -> String {
+    let Expr::Path { path } = value else {
+        return "password".into();
+    };
+    match resolve_path(project, scope, path) {
+        Ok(found) if found.var == "input" && !found.hops.is_empty() => {
+            let keys: Vec<&str> = found.hops.iter().map(|f| f.json_key()).collect();
+            keys.join(".")
+        }
+        _ => "password".into(),
     }
 }
 

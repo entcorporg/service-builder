@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::validation;
+pub use crate::validation::blank_is_absent;
 
 /// The machine code of the answer.
 pub const CODE: &str = "CHAMP_INVALIDE";
@@ -40,7 +41,7 @@ pub struct Broken {
 }
 
 impl Broken {
-    fn new(
+    pub(crate) fn new(
         rule: &'static str,
         params: Value,
         en: impl Into<String>,
@@ -76,6 +77,7 @@ pub struct Field {
 pub struct Refused {
     lang: Lang,
     fields: Vec<Field>,
+    code: Option<String>,
 }
 
 impl std::fmt::Display for Refused {
@@ -95,11 +97,29 @@ impl Refused {
         Self {
             lang,
             fields: Vec::new(),
+            code: None,
         }
     }
 
     pub fn fields(&self) -> &[Field] {
         &self.fields
+    }
+
+    /// The machine code of the answer: [`CODE`], or the one a step names.
+    pub fn code(&self) -> &str {
+        self.code.as_deref().unwrap_or(CODE)
+    }
+
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    /// One field, refused by a step of the flow rather than by a rule of its schema.
+    pub fn one(lang: Lang, path: &str, broken: Broken) -> Self {
+        let mut refused = Self::new(lang);
+        refused.add(path.to_owned(), broken);
+        refused
     }
 
     fn add(&mut self, path: String, broken: Broken) {
@@ -207,6 +227,7 @@ impl Refused {
         (!fields.is_empty()).then_some(Self {
             lang: Lang::En,
             fields,
+            code: None,
         })
     }
 }
@@ -226,13 +247,6 @@ pub fn upper(value: &mut String) {
 /// In small letters, where it is.
 pub fn lower(value: &mut String) {
     *value = value.to_lowercase();
-}
-
-/// A blank value of an optional field stands for no value.
-pub fn blank_is_absent(value: &mut Option<String>) {
-    if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
-        *value = None;
-    }
 }
 
 /// Between `min` and `max` **characters** (not bytes), once trimmed.
@@ -258,7 +272,7 @@ pub fn length(value: &str, min: u32, max: u32) -> Result<(), Broken> {
     })
 }
 
-fn count(n: u32, of: &str) -> String {
+pub(crate) fn count(n: u32, of: &str) -> String {
     format!("{n} {of}{}", if n > 1 { "s" } else { "" })
 }
 
@@ -308,6 +322,12 @@ pub fn vat_number(value: &str) -> Result<(), Broken> {
             "numéro de TVA invalide",
         )
     })
+}
+
+/// See [`validation::uuid`].
+pub fn uuid(value: &str) -> Result<(), Broken> {
+    validation::uuid("", value)
+        .map_err(|_| Broken::new("uuid", json!({}), "a UUID is expected", "UUID attendu"))
 }
 
 /// A day that exists, written `YYYY-MM-DD`, from `min` to `max` (included, written the same way).
@@ -859,6 +879,7 @@ mod tests {
         assert_eq!(told[3], ("country", "length", "Pays sur deux lettres"));
         assert_eq!(told.len(), 4);
         assert_eq!(refused.to_string(), "name: champ obligatoire");
+        assert_eq!(refused.code(), CODE);
         // As it goes from an RPC to the service that called it.
         let relayed = Refused::from_details(&refused.to_details()).unwrap();
         assert_eq!(relayed.fields(), refused.fields());
@@ -876,6 +897,20 @@ mod tests {
         // Fewer still fit in the headers of an RPC.
         let details = refused.to_details();
         assert!(details.len() <= 4096 && Refused::from_details(&details).is_some());
+    }
+
+    #[test]
+    fn a_step_refuses_one_field_with_its_own_code() {
+        let broken = || Broken::new("length", json!({ "min": 12 }), "en", "fr");
+        let refused = Refused::one(Lang::Fr, "new_password", broken());
+        assert_eq!(refused.to_string(), "new_password: fr");
+        assert_eq!(refused.code(), CODE);
+        assert_eq!(refused.fields()[0].params, json!({ "min": 12 }));
+        let named = Refused::one(Lang::En, "password", broken()).with_code("TROP_COURT");
+        assert_eq!(
+            (named.code(), named.to_string().as_str()),
+            ("TROP_COURT", "password: en")
+        );
     }
 
     #[test]

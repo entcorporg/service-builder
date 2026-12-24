@@ -2787,6 +2787,7 @@ pub fn add_calendar(p: &mut Project) {
             field("next_week", FieldType::Int64),
             field("next_month", FieldType::Int64),
             field("paris_now", FieldType::String),
+            field("written", FieldType::String),
         ],
     ));
     let zone = || path("input.zone");
@@ -2835,6 +2836,13 @@ pub fn add_calendar(p: &mut Project) {
                     set(
                         "paris_now",
                         call(Func::LocalTime, vec![path("instant"), lit("Europe/Paris")]),
+                    ),
+                    set(
+                        "written",
+                        call(
+                            Func::FormatDateTime,
+                            vec![path("instant"), zone(), lit("fr")],
+                        ),
                     ),
                 ],
                 status: None,

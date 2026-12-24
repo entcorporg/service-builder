@@ -2524,6 +2524,8 @@ pub enum Step {
     /// l33t, and the `inputs` of this account: the e-mail, the name) and, with `refuseBreached`, whether it is in a known data
     /// breach (the first five characters of its SHA-1 are sent to the Pwned Passwords range API, never the password). Under
     /// `minScore` (0 to 4, 3 by default) or breached, the route ends with a 400. `bind` receives the score (an `int32`). Routes only.
+    /// In a project that names the refused fields ([`Project::names_refused_fields`]) the 400 is told like theirs: the field of the
+    /// request, the rule `passwordStrength`, and a `reason` that does not change, in the language of the project.
     #[serde(rename_all = "camelCase")]
     PasswordStrength {
         id: String,
@@ -2543,7 +2545,8 @@ pub enum Step {
         min_length: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_length: Option<u32>,
-        /// The stable machine code of the refusals (`MOT_DE_PASSE_INVALIDE` for a length when unset; none on the others).
+        /// The stable machine code of the refusals (`MOT_DE_PASSE_INVALIDE` for a length when unset; none on the others,
+        /// or `CHAMP_INVALIDE` in a project that names the refused fields).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
         #[serde(default)]
@@ -4504,6 +4507,11 @@ pub enum Func {
     /// `localTime(seconds, zone)`: an instant as the local date and time with the offset of the zone then, as
     /// `2026-03-29T03:30:00+02:00` (RFC 3339, a text).
     LocalTime,
+    /// `formatDateTime(seconds, zone, language)`: an instant as a person reads it, the local date and the time to the minute
+    /// written the way the language does: `formatDateTime(1798118760, "Europe/Paris", "fr")` is `24/12/2026 à 14:26`, `"en"`
+    /// gives `12/24/2026, 2:26 PM`, `"en-GB"` `24/12/2026, 14:26`, `"de"` `24.12.2026, 14:26`. A language that is not known
+    /// is written `2026-12-24 14:26`, which nobody reads as another day.
+    FormatDateTime,
     /// `startOfDay(seconds, zone)`: the instant (seconds, int64) at which the day of `seconds` began in the zone. A day is not 86400
     /// seconds: it is 82800 the day the clocks go forward and 90000 the day they go back.
     StartOfDay,
@@ -4727,14 +4735,42 @@ impl Project {
 
     /// Whether checking a `name` means running rules: its own, or those of a schema nested in it.
     pub fn has_rules(&self, name: &str) -> bool {
-        self.any_field(name, &Field::is_checked)
+        self.any_field(name, &|m, f| f.is_checked() || self.checks_uuid(m, f))
     }
 
     /// Whether checking a `name` also cleans it: an e-mail address is kept without the spaces around it, a SIRET without any.
     pub fn rules_clean(&self, name: &str) -> bool {
-        self.any_field(name, &|f| {
-            !f.normalize.is_empty() || f.rules.iter().any(Rule::cleans)
+        self.any_field(name, &|m, f| {
+            !f.normalize.is_empty()
+                || f.rules.iter().any(Rule::cleans)
+                // A blank one is made absent.
+                || (f.optional && !f.repeated && self.checks_uuid(m, f))
         })
+    }
+
+    /// Whether a route checks that this field is a UUID, without any rule: the database would refuse it later, as an error of
+    /// the server. A path parameter is checked where it is read, so a field that is nothing else is left to it.
+    pub fn checks_uuid(&self, m: &Message, f: &Field) -> bool {
+        if m.kind != MessageKind::Api || f.ty != FieldType::Uuid {
+            return false;
+        }
+        let nested = || {
+            self.messages
+                .iter()
+                .flat_map(|m| &m.fields)
+                .any(|other| matches!(&other.ty, FieldType::Message { name } if *name == m.name))
+        };
+        let mut routes = self
+            .services
+            .iter()
+            .flat_map(|s| &s.routes)
+            .filter(|r| r.request == m.name)
+            .peekable();
+        let only_in_paths = routes.peek().is_some()
+            && routes.all(|r| {
+                crate::names::route_params(&r.path).is_ok_and(|params| params.contains(&f.name))
+            });
+        !only_in_paths || nested()
     }
 
     /// Whether a refused request is answered field by field (`code`, `fields`): the project sets a language, or has something
@@ -4762,11 +4798,11 @@ impl Project {
     }
 
     /// Whether a field of the schema, or of one nested in it, is `wanted`.
-    fn any_field(&self, name: &str, wanted: &dyn Fn(&Field) -> bool) -> bool {
+    fn any_field(&self, name: &str, wanted: &dyn Fn(&Message, &Field) -> bool) -> bool {
         fn walk<'a>(
             p: &'a Project,
             name: &'a str,
-            wanted: &dyn Fn(&Field) -> bool,
+            wanted: &dyn Fn(&Message, &Field) -> bool,
             seen: &mut Vec<&'a str>,
         ) -> bool {
             if seen.contains(&name) {
@@ -4777,7 +4813,7 @@ impl Project {
                 return false;
             };
             m.fields.iter().any(|f| {
-                wanted(f)
+                wanted(m, f)
                     || matches!(&f.ty, FieldType::Message { name } if walk(p, name, wanted, seen))
             })
         }
@@ -5221,6 +5257,7 @@ impl Service {
                 "nowSeconds",
                 "localDate",
                 "localTime",
+                "formatDateTime",
                 "startOfDay",
                 "addDays",
                 "addMonths",

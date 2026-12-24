@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::http::HttpError;
+use crate::language::told;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -212,7 +213,13 @@ pub async fn verify(
 ) -> Result<()> {
     let refuse = |why: Refused| {
         tracing::info!(%why, "challenge refused");
-        anyhow::Error::from(HttpError::new(400, "the challenge is missing, wrong, expired or already used"))
+        anyhow::Error::from(HttpError::new(
+            400,
+            told(
+                "the challenge is missing, wrong, expired or already used",
+                "vérification anti-robot absente, fausse, expirée ou déjà utilisée",
+            ),
+        ))
     };
     let accepted = check(&key(key_env)?, max_number, payload, now()).map_err(refuse)?;
     let inserted = sqlx::query(

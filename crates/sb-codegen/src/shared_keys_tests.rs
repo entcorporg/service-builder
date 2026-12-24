@@ -75,7 +75,7 @@ fn a_heavy_step_takes_a_place_before_it_runs_and_steps_of_a_group_share_them() {
         "{signup}"
     );
     // Without a group, the places are the step's own: they are named after it.
-    assert!(signup.contains("{ let _slot = eda_runtime::limit::enter(\"s0\", 8).await?; eda_runtime::password::check("), "{signup}");
+    assert!(signup.contains("{ let _slot = eda_runtime::limit::enter(\"s0\", 8).await?; eda_runtime::password::check_field(\"password\", "), "{signup}");
     let avatar = text(&files, &format!("{ORDERS}/flows/api/get_avatar.rs"));
     assert!(avatar.contains("let avatar: Option<String> = { let _slot = eda_runtime::limit::enter(\"objects\", 6).await?; eda_runtime::s3::get("), "{avatar}");
     let put = text(&files, &format!("{ORDERS}/flows/api/put_avatar.rs"));
