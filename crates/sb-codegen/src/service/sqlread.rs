@@ -724,6 +724,8 @@ pub(super) struct Page<'a> {
     pub last_bind: Option<&'a str>,
     /// The expression of the error when one row was expected and none came back.
     pub missing: &'a str,
+    /// What follows the `.await` of the statement: `?`, or the answers to the constraints it may break.
+    pub ran: &'a str,
 }
 
 /// Runs `query` and converts its rows into `msg`, bound to `var`: the rows first, then their lists of children, then
@@ -741,6 +743,7 @@ pub(super) fn materialize(
 ) -> Result<(), CodegenError> {
     let ty = format!("pb::{}", msg.name);
     let rows = format!("{var}_sql_rows");
+    let ran = page.ran;
     if page.many {
         if let Some(more) = page.more_bind {
             // One row more than the page was read: its presence is the answer, and it is not part of the page.
@@ -752,11 +755,13 @@ pub(super) fn materialize(
             ));
             c.line(format!("{rows}.truncate({var}_sql_limit as usize);"));
         } else {
-            c.line(format!("let {rows} = {query}.fetch_all(&mut *tx).await?;"));
+            c.line(format!(
+                "let {rows} = {query}.fetch_all(&mut *tx).await{ran};"
+            ));
         }
     } else {
         c.line(format!(
-            "let {rows} = vec![{query}.fetch_optional(&mut *tx).await?.ok_or_else(|| {})?];",
+            "let {rows} = vec![{query}.fetch_optional(&mut *tx).await{ran}.ok_or_else(|| {})?];",
             page.missing
         ));
     }

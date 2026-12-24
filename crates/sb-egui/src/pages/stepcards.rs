@@ -427,6 +427,7 @@ fn field_name(key: &str) -> String {
         "totalBind" => "Total : variable (nombre de lignes)",
         "moreBind" => "Page suivante ? : variable (oui/non)",
         "lastBind" => "Dernière ligne : variable",
+        "onConflict" => "Si une contrainte est violée",
         "conflict" => "Clé en conflit (mise à jour si elle existe)",
         "filter" => "Filtre calculé (colonnes comparées, agrégats)",
         "lock" => {
@@ -666,6 +667,10 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
                     sb_model::SqlOp::Select | sb_model::SqlOp::Count | sb_model::SqlOp::Aggregate
                 ),
                 "groupBy" | "measures" | "dictionary" => *op != sb_model::SqlOp::Aggregate,
+                "onConflict" => matches!(
+                    op,
+                    sb_model::SqlOp::Select | sb_model::SqlOp::Count | sb_model::SqlOp::Aggregate
+                ),
                 "columns" | "orderBy" | "limit" | "missing" | "columnAs" => {
                     *op == sb_model::SqlOp::Aggregate
                 }

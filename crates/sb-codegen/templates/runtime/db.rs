@@ -5,6 +5,8 @@
 use anyhow::{Context, Result};
 use sqlx::PgPool;
 
+use crate::http::HttpError;
+
 const LOCK_SCHEMA: i64 = 0x6f62_7873;
 
 /// Runs the statements of the design in one transaction. They are idempotent
@@ -24,4 +26,106 @@ pub async fn apply_schema(pool: &PgPool, statements: &[&str]) -> Result<()> {
     }
     tx.commit().await?;
     Ok(())
+}
+
+/// The code of the 409 a route answers by default for a value that must be unique and is already used.
+pub const ALREADY_USED: &str = "DEJA_UTILISE";
+/// The one for a foreign key: the row pointed at does not exist, or the row to remove is still pointed at.
+pub const REFERENCE_CONFLICT: &str = "REFERENCE_EN_CONFLIT";
+
+/// The name of the unique constraint, unique index or foreign key that made the database refuse a write.
+pub fn broken_constraint(error: &sqlx::Error) -> Option<&str> {
+    let refused = error.as_database_error()?;
+    answer_of(&refused.code()?)?;
+    refused.constraint()
+}
+
+/// What a route answers for a write the database refused because of the rows it holds, when the flow does not say it itself.
+/// Nothing of the database is in it. `None` for any other error, a check constraint included: the design has none, so the
+/// flow let through what it had to refuse.
+pub fn refusal(error: &anyhow::Error) -> Option<HttpError> {
+    let refused = error
+        .chain()
+        .find_map(|e| e.downcast_ref::<sqlx::Error>())?
+        .as_database_error()?;
+    let (code, message) = answer_of(&refused.code()?)?;
+    Some(HttpError::conflict(message).with_code(code))
+}
+
+fn answer_of(sqlstate: &str) -> Option<(&'static str, &'static str)> {
+    match sqlstate {
+        // unique_violation
+        "23505" => Some((ALREADY_USED, "this value is already used")),
+        // foreign_key_violation, and restrict_violation (`ON DELETE RESTRICT` since PostgreSQL 18)
+        "23503" | "23001" => Some((REFERENCE_CONFLICT, "a linked row does not exist, or is still used")),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    #[derive(Debug)]
+    struct Refused(&'static str);
+
+    impl std::fmt::Display for Refused {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "duplicate key value violates unique constraint \"products_sku_uq\"")
+        }
+    }
+
+    impl std::error::Error for Refused {}
+
+    impl sqlx::error::DatabaseError for Refused {
+        fn message(&self) -> &str {
+            "refused"
+        }
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn constraint(&self) -> Option<&str> {
+            Some("products_sku_uq")
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn refused(code: &'static str) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(Refused(code)))
+    }
+
+    #[test]
+    fn a_refused_write_is_a_conflict_without_a_word_of_the_database() {
+        for (state, code) in [("23505", ALREADY_USED), ("23503", REFERENCE_CONFLICT), ("23001", REFERENCE_CONFLICT)] {
+            // Wrapped or not, as a flow or a `code` step hands it over.
+            let e = anyhow::Error::from(refused(state)).context("while saving");
+            let answer = refusal(&e).unwrap();
+            assert_eq!((answer.status, answer.code.as_deref()), (409, Some(code)));
+            assert!(!answer.message.contains("products"), "{}", answer.message);
+            assert_eq!(broken_constraint(&refused(state)), Some("products_sku_uq"));
+        }
+    }
+
+    #[test]
+    fn any_other_error_stays_internal() {
+        // A check constraint, a null, a serialization failure, and an error that is not of the database.
+        for state in ["23514", "23502", "40001"] {
+            assert!(refusal(&refused(state).into()).is_none(), "{state}");
+            assert_eq!(broken_constraint(&refused(state)), None);
+        }
+        assert!(refusal(&sqlx::Error::RowNotFound.into()).is_none());
+        assert!(refusal(&anyhow::anyhow!("boom")).is_none());
+    }
 }

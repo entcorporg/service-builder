@@ -2500,6 +2500,7 @@ impl<'a> Checker<'a> {
             into,
             limit,
             conflict,
+            on_conflict,
             ..
         } = step
         else {
@@ -2693,6 +2694,72 @@ impl<'a> Checker<'a> {
                 );
             }
             self.check_error_code(m.code.as_deref(), &format!("{mp}/code"));
+        }
+        self.sql_on_conflict(env, path, *op, t, on_conflict);
+    }
+
+    /// The answers to the constraints a write can break: each names one of them, once, in a route.
+    fn sql_on_conflict(
+        &mut self,
+        env: &Env,
+        path: &str,
+        op: SqlOp,
+        t: &Table,
+        answers: &[SqlOnConflict],
+    ) {
+        if answers.is_empty() {
+            return;
+        }
+        let base = format!("{path}/onConflict");
+        if !matches!(env.handler, Handler::Route { .. }) {
+            self.error(
+                "E_SQL_ON_CONFLICT_OUTSIDE_ROUTE",
+                &base,
+                "the answer to a refused write is an HTTP status: it only makes sense in an HTTP route",
+            );
+        }
+        let known = env.service.sql_constraints(op, t);
+        let mut seen = HashSet::new();
+        for (i, a) in answers.iter().enumerate() {
+            let ap = format!("{base}/{i}");
+            if !known.iter().any(|c| c.name == a.constraint) {
+                let names: Vec<&str> = known.iter().map(|c| c.name.as_str()).collect();
+                self.error(
+                    "E_SQL_ON_CONFLICT_CONSTRAINT",
+                    format!("{ap}/constraint"),
+                    if names.is_empty() {
+                        format!("this step cannot break any constraint of `{}`", t.name)
+                    } else {
+                        format!(
+                            "this step cannot break a constraint `{}` of `{}`; those it can: {}",
+                            a.constraint,
+                            t.name,
+                            names.join(", ")
+                        )
+                    },
+                );
+            } else if !seen.insert(a.constraint.as_str()) {
+                self.error(
+                    "E_SQL_ON_CONFLICT_DUPLICATE",
+                    format!("{ap}/constraint"),
+                    format!("`{}` already has an answer", a.constraint),
+                );
+            }
+            if !(400..=599).contains(&a.status) {
+                self.error(
+                    "E_SQL_ON_CONFLICT_STATUS",
+                    format!("{ap}/status"),
+                    format!("`{}` is not an error status (400 to 599)", a.status),
+                );
+            }
+            if a.message.trim().is_empty() {
+                self.error(
+                    "E_SQL_ON_CONFLICT_MESSAGE",
+                    format!("{ap}/message"),
+                    "say what the client is told (a 5xx answers a generic text)",
+                );
+            }
+            self.check_error_code(a.code.as_deref(), &format!("{ap}/code"));
         }
     }
 
@@ -11246,6 +11313,85 @@ mod tests {
             "{:?}",
             errors(&p)
         );
+    }
+
+    #[test]
+    fn the_answers_to_a_broken_constraint_are_checked() {
+        let answer = |constraint: &str| SqlOnConflict {
+            constraint: constraint.into(),
+            status: 409,
+            message: "taken".into(),
+            code: Some("DEJA_PRIS".into()),
+        };
+        let with = |op: SqlOp, answers: Vec<SqlOnConflict>| {
+            let mut p = with_notes();
+            let route = if op == SqlOp::Insert { 5 } else { 7 };
+            if let Step::Sql { on_conflict, .. } = note_sql(&mut p, route) {
+                *on_conflict = answers;
+            }
+            p
+        };
+        let ok = with(
+            SqlOp::Insert,
+            vec![answer("notes_tenant_slug_uq"), answer("notes_pkey")],
+        );
+        assert_eq!(validate(&ok), vec![], "{:?}", validate(&ok));
+
+        type Case<'a> = (&'a str, &'a dyn Fn(&mut SqlOnConflict));
+        let cases: [Case; 5] = [
+            ("E_SQL_ON_CONFLICT_CONSTRAINT", &|a| {
+                a.constraint = "ghost_uq".into()
+            }),
+            ("E_SQL_ON_CONFLICT_STATUS", &|a| a.status = 200),
+            ("E_SQL_ON_CONFLICT_STATUS", &|a| a.status = 600),
+            ("E_SQL_ON_CONFLICT_MESSAGE", &|a| a.message = " ".into()),
+            ("E_ERROR_CODE", &|a| a.code = Some("déjà pris".into())),
+        ];
+        for (code, change) in cases {
+            let mut a = answer("notes_tenant_slug_uq");
+            change(&mut a);
+            let p = with(SqlOp::Insert, vec![a]);
+            assert_eq!(errors(&p), vec![code.to_string()]);
+        }
+        let twice = vec![answer("notes_pkey"), answer("notes_pkey")];
+        assert_eq!(
+            errors(&with(SqlOp::Insert, twice)),
+            vec!["E_SQL_ON_CONFLICT_DUPLICATE".to_string()]
+        );
+        // The rows of `notes` are only marked: their delete breaks nothing.
+        assert_eq!(
+            errors(&with(SqlOp::Delete, vec![answer("notes_pkey")])),
+            vec!["E_SQL_ON_CONFLICT_CONSTRAINT".to_string()]
+        );
+        // A gRPC handler has no status to answer with.
+        let mut p = ok;
+        let steps = p.services[0].routes[5].steps.clone();
+        p.services[0].rpcs[0].steps.splice(0..0, steps);
+        assert!(errors(&p).contains(&"E_SQL_ON_CONFLICT_OUTSIDE_ROUTE".to_string()));
+    }
+
+    #[test]
+    fn a_write_is_told_which_constraints_it_can_break() {
+        let mut p = sample::orders();
+        sample::add_shipments(&mut p);
+        let s = &p.services[0];
+        let names = |op, table: &str| -> Vec<String> {
+            s.sql_constraints(op, s.table(table).unwrap())
+                .into_iter()
+                .map(|c| c.name)
+                .collect()
+        };
+        assert_eq!(
+            names(SqlOp::Insert, "shipments"),
+            ["shipments_line_uq", "shipments_pkey", "shipments_line_fk"]
+        );
+        // The foreign key of `shipments` follows a delete (cascade), but refuses a change of the key.
+        assert_eq!(names(SqlOp::Delete, "order_lines"), Vec::<String>::new());
+        assert_eq!(
+            names(SqlOp::Update, "order_lines"),
+            ["order_lines_pkey", "shipments_line_fk"]
+        );
+        assert_eq!(names(SqlOp::Select, "shipments"), Vec::<String>::new());
     }
 
     fn with_cleaner() -> Project {

@@ -557,7 +557,8 @@ fn readme(project: &Project) -> String {
          `eda_runtime::outbox::wake()` publishes them at once (without it, some tens of milliseconds later).\n\
          - HTTP routes (for the front) speak JSON with the field names of the API schema. `{param}` of the path fills the field of the same \
          name; the other fields come from the JSON body (POST, PUT, PATCH) or the query string (GET, DELETE). Errors are `{ \"error\": \"...\" }`: \
-         a flow picks the status with `return Err(eda_runtime::http::HttpError::not_found(\"...\").into());`, any other error is a 500 \
+         a flow picks the status with `return Err(eda_runtime::http::HttpError::not_found(\"...\").into());`, a write the database \
+         refuses is a 409 (`DEJA_UTILISE` for a value already used, `REFERENCE_EN_CONFLIT` for a foreign key), any other error is a 500 \
          whose details only go to the logs. Browsers may call the API from the origins of `CORS_ORIGINS` (`*` by default, set it in production).\n\
          - Environment: `KAFKA_BROKERS`, `<SERVICE>_PORT` (gRPC), `<SERVICE>_HTTP_PORT`, `CORS_ORIGINS`, `<SERVICE>_URL` (address used to call \
          another service), `<SERVICE>_DATABASE_URL`, `DATABASE_MAX_CONNECTIONS` (the connections of the pool of an instance, 10 by default; \

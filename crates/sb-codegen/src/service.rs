@@ -2001,7 +2001,7 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     c.blank();
     c.line("/// Errors are answered as `{ \"error\": \"...\" }`, plus `\"code\"` and `\"message\"` when the flow names a code. A flow picks the");
     c.line("/// status with `eda_runtime::http::HttpError`; a 5xx, like anything that is not an `HttpError`, answers a generic text");
-    c.line("/// and keeps the details in the logs.");
+    c.line("/// and keeps the details in the logs. A write the database refuses (a value already used, a foreign key) is a 409.");
     c.open("struct ApiError");
     c.line("status: StatusCode,");
     c.line("message: String,");
@@ -2030,6 +2030,10 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     c.line("Self { status, message: e.message.clone(), retry_after: e.retry_after, code: e.code.clone() }");
     c.close();
     c.open("None =>");
+    c.open("if let Some(e) = eda_runtime::db::refusal(&error)");
+    c.line("tracing::warn!(\"write refused by the database: {error:#}\");");
+    c.line("return Self { status: StatusCode::CONFLICT, message: e.message, retry_after: None, code: e.code };");
+    c.close();
     c.line("tracing::error!(\"HTTP handler failed: {error:#}\");");
     c.line("Self::new(StatusCode::INTERNAL_SERVER_ERROR, \"internal error\")");
     c.close();
@@ -5167,6 +5171,7 @@ fn sql_step(
         group_by: _,
         measures: _,
         dictionary: _,
+        on_conflict,
         metric: _,
     } = step
     else {
@@ -5583,13 +5588,16 @@ fn sql_step(
         }
     };
 
+    // How the statement ends: a constraint the author answers for is told apart, any other error goes up as it is.
+    let ran = refused_write(t, on_conflict);
+
     // Nothing to read back: run it.
     if *op != SqlOp::Select && columns.is_empty() {
         let q = query(&c.sql_ref(&main_name, &sql), &binds);
         c.line(if c.notes_changes && trace(step) == Trace::Count {
-            format!("__changed |= {q}.execute(&mut *tx).await?.rows_affected() > 0;")
+            format!("__changed |= {q}.execute(&mut *tx).await{ran}.rows_affected() > 0;")
         } else {
-            format!("{q}.execute(&mut *tx).await?;")
+            format!("{q}.execute(&mut *tx).await{ran};")
         });
         return Ok(());
     }
@@ -5601,15 +5609,7 @@ fn sql_step(
     })?;
     // What the route answers when one row was expected and none came back.
     let missing_error = match missing {
-        Some(m) => format!(
-            "eda_runtime::http::HttpError::new({}, {:?}){}",
-            m.status,
-            m.message,
-            m.code
-                .as_ref()
-                .map(|code| format!(".with_code({code:?})"))
-                .unwrap_or_default()
-        ),
+        Some(m) => http_error(m.status, &m.message, m.code.as_deref()),
         None => format!("eda_runtime::http::HttpError::not_found(\"{table}: no row matches\")"),
     };
     let fill = |target: &str, fields: Vec<&str>| {
@@ -5653,6 +5653,7 @@ fn sql_step(
                 more_bind: more_bind.as_deref().filter(|_| *many),
                 last_bind: last_bind.as_deref().filter(|_| *many),
                 missing: &missing_error,
+                ran: &ran,
             },
         )?;
         scope.bind(
@@ -5695,7 +5696,7 @@ fn sql_step(
                 let q = query(&c.sql_ref(&main_name, &sql), &binds);
                 c.line(format!("let {var}: Vec<{ty}> = {q}"));
                 c.line("    .fetch_all(&mut *tx)");
-                c.line("    .await?");
+                c.line(format!("    .await{ran}"));
             }
             c.line("    .iter()");
             c.line(format!("    .map(|row| -> anyhow::Result<{ty}> {{"));
@@ -5761,7 +5762,7 @@ fn sql_step(
             let q = query(&c.sql_ref(&main_name, &sql), &binds);
             c.line(format!("let row = {q}"));
             c.line("    .fetch_optional(&mut *tx)");
-            c.line("    .await?");
+            c.line(format!("    .await{ran}"));
             c.line(format!("    .ok_or_else(|| {missing_error})?;"));
             c.line(lit);
             c.close_with(";");
@@ -5769,6 +5770,36 @@ fn sql_step(
         }
     }
     Ok(())
+}
+
+/// What follows the `.await` of a statement: `?`, after the answers of the constraints the author names.
+fn refused_write(t: &sb_model::Table, on_conflict: &[sb_model::SqlOnConflict]) -> String {
+    if on_conflict.is_empty() {
+        return "?".to_string();
+    }
+    let mut out = ".map_err(|e| match eda_runtime::db::broken_constraint(&e) {\n".to_string();
+    for a in on_conflict {
+        let mut names = vec![format!("{:?}", a.constraint)];
+        // The primary key of a renamed table keeps the name it was created with.
+        if a.constraint == t.primary_key_name() {
+            names.extend(t.renamed_from.iter().map(|old| format!("\"{old}_pkey\"")));
+        }
+        out.push_str(&format!(
+            "    Some({}) => anyhow::Error::from({}),\n",
+            names.join(" | "),
+            http_error(a.status, &a.message, a.code.as_deref())
+        ));
+    }
+    out.push_str("    _ => e.into(),\n})?");
+    out
+}
+
+/// The expression of an error that picks the status of the answer.
+fn http_error(status: u16, message: &str, code: Option<&str>) -> String {
+    let code = code
+        .map(|code| format!(".with_code({code:?})"))
+        .unwrap_or_default();
+    format!("eda_runtime::http::HttpError::new({status}, {message:?}){code}")
 }
 
 /// Whether a step writes Rust of the project's own (a `code` step, a raw expression or condition): it may use `tx`.

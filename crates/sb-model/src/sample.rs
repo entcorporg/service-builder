@@ -374,6 +374,7 @@ pub fn orders() -> Project {
                         group_by: vec![],
                         measures: vec![],
                         dictionary: false,
+                        on_conflict: vec![],
                         metric: None,
                     },
                     Step::Publish {
@@ -454,6 +455,7 @@ pub fn orders() -> Project {
                         group_by: vec![],
                         measures: vec![],
                         dictionary: false,
+                        on_conflict: vec![],
                         metric: None,
                     },
                     Step::Respond {
@@ -747,6 +749,7 @@ pub fn add_single_use_token(p: &mut Project) {
                 group_by: vec![],
                 measures: vec![],
                 dictionary: false,
+                on_conflict: vec![],
                 metric: None,
             },
             Step::Respond {
@@ -812,6 +815,7 @@ pub fn add_cleaner_job(p: &mut Project) {
                 group_by: vec![],
                 measures: vec![],
                 dictionary: false,
+                on_conflict: vec![],
                 metric: None,
             },
         ],
@@ -1602,6 +1606,7 @@ pub fn add_totp(p: &mut Project) {
         group_by: vec![],
         measures: vec![],
         dictionary: false,
+        on_conflict: vec![],
         metric: None,
     };
     let ack = |id: &str| Step::Respond {
@@ -2360,6 +2365,7 @@ pub fn add_cached_account(p: &mut Project) {
         group_by: vec![],
         measures: vec![],
         dictionary: false,
+        on_conflict: vec![],
         metric: None,
     };
     let answer = |id: &str, from: &str| Step::Respond {
@@ -3063,8 +3069,10 @@ pub fn add_notes(p: &mut Project) {
         });
         token
     };
-    p.messages
-        .push(api("NoteCreate", vec![bearer(), field("body", string())]));
+    p.messages.push(api(
+        "NoteCreate",
+        vec![bearer(), field("slug", string()), field("body", string())],
+    ));
     p.messages.push(api(
         "NoteRequest",
         vec![bearer(), field("note_id", string())],
@@ -3080,17 +3088,26 @@ pub fn add_notes(p: &mut Project) {
     note_id.primary_key = true;
     let mut deleted_at = Column::new(DELETED_AT, ColumnType::Timestamp);
     deleted_at.nullable = true;
+    // Rows older than the column have no slug: a unique index holds any number of nulls.
+    let mut slug = Column::new("slug", ColumnType::String);
+    slug.nullable = true;
     let mut notes = Table::new(
         "notes",
         vec![
             Column::new("tenant_id", ColumnType::String),
             note_id,
+            slug,
             Column::new("body", ColumnType::String),
             deleted_at,
         ],
     );
     notes.tenant_column = Some("tenant_id".into());
     notes.soft_delete = true;
+    notes.indexes.push(Index {
+        name: "notes_tenant_slug_uq".into(),
+        columns: vec!["tenant_id".into(), "slug".into()],
+        unique: true,
+    });
     p.services[0].tables.push(notes);
 
     // A token without a tenant would write rows with none: refuse it, then bind the variable the table leans on.
@@ -3180,6 +3197,7 @@ pub fn add_notes(p: &mut Project) {
         group_by: vec![],
         measures: vec![],
         dictionary: false,
+        on_conflict: vec![],
         metric: None,
     };
     let by_id = || {
@@ -3206,6 +3224,28 @@ pub fn add_notes(p: &mut Project) {
     };
     let routes = &mut p.services[0].routes;
 
+    // Two notes of a tenant cannot have the same slug: the index says so, whatever arrives at the same time. A `count`
+    // before the insert would let two requests through.
+    let mut insert = sql(
+        "n5",
+        SqlOp::Insert,
+        &[],
+        vec![],
+        vec![
+            set("note_id", path("note_id")),
+            set("slug", path("input.slug")),
+            set("body", call(Func::SanitizeHtml, vec![path("input.body")])),
+        ],
+        None,
+    );
+    if let Step::Sql { on_conflict, .. } = &mut insert {
+        on_conflict.push(SqlOnConflict {
+            constraint: "notes_tenant_slug_uq".into(),
+            status: 409,
+            message: "a note already has this slug".into(),
+            code: Some("SLUG_DEJA_UTILISE".into()),
+        });
+    }
     let mut steps = tenant("n1", "n2", "n3");
     steps.extend([
         Step::Let {
@@ -3219,17 +3259,7 @@ pub fn add_notes(p: &mut Project) {
             metric: None,
         },
         // The body is rich text: what is stored (and answered) has lost its scripts and its event attributes.
-        sql(
-            "n5",
-            SqlOp::Insert,
-            &[],
-            vec![],
-            vec![
-                set("note_id", path("note_id")),
-                set("body", call(Func::SanitizeHtml, vec![path("input.body")])),
-            ],
-            None,
-        ),
+        insert,
         Step::Respond {
             id: "n6".into(),
             fields: vec![
@@ -3515,6 +3545,7 @@ pub fn add_sql_reads(p: &mut Project) {
             group_by: vec![],
             measures: vec![],
             dictionary: false,
+            on_conflict: vec![],
             metric: None,
         },
         Step::Respond {
@@ -3581,6 +3612,7 @@ fn sql_read(id: &str, op: SqlOp, table: &str, bind: &str) -> Step {
         group_by: vec![],
         measures: vec![],
         dictionary: false,
+        on_conflict: vec![],
         metric: None,
     }
 }
@@ -4827,6 +4859,7 @@ pub fn add_basket_lines(p: &mut Project) {
                     group_by: vec![],
                     measures: vec![],
                     dictionary: false,
+                    on_conflict: vec![],
                     metric: None,
                 },
             ],
@@ -4910,6 +4943,7 @@ pub fn add_basket_lines(p: &mut Project) {
             group_by: vec![],
             measures: vec![],
             dictionary: false,
+            on_conflict: vec![],
             metric: None,
         },
         Step::ForEach {

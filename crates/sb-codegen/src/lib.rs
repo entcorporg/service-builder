@@ -1304,6 +1304,80 @@ mod tests {
     }
 
     #[test]
+    fn a_write_the_database_refuses_answers_a_conflict() {
+        use sb_model::{SqlOnConflict, Step};
+        let mut p = sample::orders();
+        sample::add_jwt(&mut p);
+        sample::add_notes(&mut p);
+        // By default: every route, whatever the statement (a `code` step too).
+        let files = generate(&p).unwrap();
+        let http = file(&files, "services/orders/src/transport/http.rs");
+        assert!(
+            http.contains("if let Some(e) = eda_runtime::db::refusal(&error)"),
+            "{http}"
+        );
+        // A consumer and an RPC keep their errors: they are tried again, or told as they are.
+        for path in [
+            "payments/src/transport/kafka.rs",
+            "orders/src/transport/grpc.rs",
+        ] {
+            assert!(!file(&files, &format!("services/{path}")).contains("refusal"));
+        }
+        // The constraint the step names has its own answer.
+        let answered = "Some(\"notes_tenant_slug_uq\") => anyhow::Error::from(eda_runtime::http::HttpError::new(409, \"a note already has this slug\").with_code(\"SLUG_DEJA_UTILISE\"))";
+        let flat = |files: &[GeneratedFile]| {
+            let api = file(files, "services/orders/src/flows/api.rs");
+            api.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace("( ", "(")
+                .replace(", )", ")")
+        };
+        assert!(flat(&files).contains(answered), "{}", flat(&files));
+        let spec = file(&files, "services/orders/openapi.json");
+        assert!(spec.contains("a note already has this slug (code `SLUG_DEJA_UTILISE`)"));
+        assert!(!spec.contains("(code `DEJA_UTILISE`)"));
+
+        // The row given back, as it is or converted into a schema; a renamed table keeps the name of its first key.
+        for into in [None, Some("NoteView".to_string())] {
+            let mut p = p.clone();
+            let notes = p.services[0].tables.iter_mut().find(|t| t.name == "notes");
+            notes.unwrap().renamed_from.push("memos".into());
+            let mut routes = p.services[0].routes.iter_mut();
+            let route = routes.find(|r| r.name == "create_note").unwrap();
+            for step in &mut route.steps {
+                if let Step::Sql {
+                    bind,
+                    columns,
+                    into: to,
+                    on_conflict,
+                    ..
+                } = step
+                {
+                    *bind = Some("made".into());
+                    *columns = vec!["note_id".into(), "body".into()];
+                    *to = into.clone();
+                    *on_conflict = vec![SqlOnConflict {
+                        constraint: "notes_pkey".into(),
+                        status: 422,
+                        message: "same id".into(),
+                        code: None,
+                    }];
+                }
+            }
+            let files = generate(&p).unwrap();
+            assert!(
+                flat(&files).contains("Some(\"notes_pkey\" | \"memos_pkey\") => anyhow::Error::from(eda_runtime::http::HttpError::new(422, \"same id\"))"),
+                "{}",
+                flat(&files)
+            );
+            // What the step does not name falls to the default answer.
+            let spec = file(&files, "services/orders/openapi.json");
+            assert!(spec.contains("The value is already used (code `DEJA_UTILISE`)"));
+        }
+    }
+
+    #[test]
     fn a_mutable_variable_can_be_assigned_inside_a_branch() {
         use sb_model::{Condition, Expr, FieldType, Step};
         let lit = |v: serde_json::Value| Expr::Literal { value: v };
@@ -3640,8 +3714,8 @@ mod tests {
         let flat = api.split_whitespace().collect::<Vec<_>>().join(" ");
         // Insert: the tenant is written with the row, from the variable the handler bound. Nothing in the steps says so.
         assert!(
-            flat.contains("INSERT INTO \\\"notes\\\" (\\\"note_id\\\", \\\"body\\\", \\\"tenant_id\\\") VALUES ($1, $2, $3)")
-                && flat.contains(".bind(&note_id).bind(eda_runtime::html::sanitize(&input.body)).bind(&tenant_id)"),
+            flat.contains("INSERT INTO \\\"notes\\\" (\\\"note_id\\\", \\\"slug\\\", \\\"body\\\", \\\"tenant_id\\\") VALUES ($1, $2, $3, $4)")
+                && flat.contains(".bind(&note_id).bind(Some(input.slug.clone())).bind(eda_runtime::html::sanitize(&input.body)).bind(&tenant_id)"),
             "{flat}"
         );
         // Select: the tenant, and only the rows that were not deleted.

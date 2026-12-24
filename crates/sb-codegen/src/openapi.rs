@@ -262,10 +262,13 @@ fn with_code(message: &str, code: Option<&str>) -> String {
 }
 
 /// What a step can make a route answer with, besides the success: status and what it means.
-fn step_statuses(route: &Route) -> Vec<(u16, String, bool)> {
+fn step_statuses(service: &Service, route: &Route) -> Vec<(u16, String, bool)> {
     let mut out: Vec<(u16, String, bool)> = vec![];
     for step in &route.steps {
         step.walk(&mut |s| {
+            for (status, message) in refused_writes(service, s) {
+                add_status(&mut out, status, message, false);
+            }
             let found: Option<(u16, String, bool)> = match s {
                 Step::Fail {
                     status,
@@ -373,20 +376,77 @@ fn step_statuses(route: &Route) -> Vec<(u16, String, bool)> {
                 _ => None,
             };
             if let Some((status, message, retry)) = found {
-                match out.iter_mut().find(|(st, _, _)| *st == status) {
-                    Some((_, text, r)) => {
-                        if !text.split("; ").any(|t| t == message) {
-                            text.push_str("; ");
-                            text.push_str(&message);
-                        }
-                        *r |= retry;
-                    }
-                    None => out.push((status, message, retry)),
-                }
+                add_status(&mut out, status, message, retry);
             }
         });
     }
     out.sort_by_key(|(status, _, _)| *status);
+    out
+}
+
+/// One answer more, on the line of its status when it has one.
+fn add_status(out: &mut Vec<(u16, String, bool)>, status: u16, message: String, retry: bool) {
+    match out.iter_mut().find(|(st, _, _)| *st == status) {
+        Some((_, text, r)) => {
+            if !text.split("; ").any(|t| t == message) {
+                text.push_str("; ");
+                text.push_str(&message);
+            }
+            *r |= retry;
+        }
+        None => out.push((status, message, retry)),
+    }
+}
+
+/// What a write answers when it would break a constraint: the answers of the step, then the default ones
+/// (`eda_runtime::db::refusal`) for the constraints it does not name. The primary key is left out of those: it is a
+/// generated identifier in most tables.
+fn refused_writes(service: &Service, step: &Step) -> Vec<(u16, String)> {
+    let Step::Sql {
+        op,
+        table,
+        values,
+        conflict,
+        on_conflict,
+        ..
+    } = step
+    else {
+        return vec![];
+    };
+    let Some(t) = service.table(table) else {
+        return vec![];
+    };
+    let mut out: Vec<(u16, String)> = on_conflict
+        .iter()
+        .map(|a| (a.status, with_code(&a.message, a.code.as_deref())))
+        .collect();
+    let written = |c: &String| values.iter().any(|v| v.field == *c);
+    // The tenant is part of the key without being named.
+    let upsert_key = |columns: &[String]| {
+        *op == SqlOp::Upsert
+            && columns
+                .iter()
+                .all(|c| conflict.contains(c) || t.tenant_column.as_ref() == Some(c))
+    };
+    let pkey = t.primary_key_name();
+    let left: Vec<_> = service
+        .sql_constraints(*op, t)
+        .into_iter()
+        .filter(|c| c.name != pkey && !on_conflict.iter().any(|a| a.constraint == c.name))
+        .filter(|c| *op != SqlOp::Update || c.columns.iter().any(written))
+        .filter(|c| c.reference || !upsert_key(&c.columns))
+        .collect();
+    if left.iter().any(|c| !c.reference) {
+        let text = with_code("The value is already used", Some("DEJA_UTILISE"));
+        out.push((409, text));
+    }
+    if left.iter().any(|c| c.reference) {
+        let text = with_code(
+            "A linked row does not exist, or is still used",
+            Some("REFERENCE_EN_CONFLIT"),
+        );
+        out.push((409, text));
+    }
     out
 }
 
@@ -546,7 +606,7 @@ fn operation(
             false,
         ));
     }
-    for (status, text, retry) in step_statuses(route) {
+    for (status, text, retry) in step_statuses(service, route) {
         match errors.iter_mut().find(|(s, _, _)| *s == status) {
             Some((_, t, r)) => {
                 t.push_str("; ");

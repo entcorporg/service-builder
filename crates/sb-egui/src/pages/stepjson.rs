@@ -9,8 +9,8 @@ use sb_app::scope::Var;
 use sb_app::stepform::{self, Kind};
 use sb_model::{
     Assignment, CmpOp, Column, Cookie, Expr, Field, JwksSource, ResponseHeader, SameSite,
-    SqlCondition, SqlJoin, SqlJoinKind, SqlJoinOn, SqlMissing, SqlSort, SqlTest, Step, Table,
-    Weakness,
+    SqlCondition, SqlJoin, SqlJoinKind, SqlJoinOn, SqlMissing, SqlOnConflict, SqlSort, SqlTest,
+    Step, Table, Weakness,
 };
 use serde_json::Value;
 
@@ -72,7 +72,8 @@ pub fn has_editor(kind: &str, key: &str, spec_kind: &Kind, table: bool) -> bool 
         ("sql", "table") => true,
         (
             "sql",
-            "columns" | "conflict" | "columnAs" | "orderBy" | "joins" | "thenBy" | "cursor",
+            "columns" | "conflict" | "columnAs" | "orderBy" | "joins" | "thenBy" | "cursor"
+            | "onConflict",
         ) => table,
         ("sql", "computed" | "groupBy" | "measures" | "aggregates" | "children" | "filter") => {
             table
@@ -128,6 +129,7 @@ pub fn structured(
         ("sql", "cursor") => cursor(app, ui, id, &query?, &v, text, vars),
         ("sql", "where") => conditions(app, ui, id, query.as_ref(), text, vars),
         ("sql", "missing") => missing(ui, id, text),
+        ("sql", "onConflict") => on_conflict(app, ui, id, service, step, text),
         ("sql", "computed") => {
             let cols = query?.choices();
             super::stepshape::computed(app, ui, id, &cols, text, vars, "un champ calculé")
@@ -788,6 +790,125 @@ fn missing(ui: &mut Ui, id: egui::Id, text: &str) -> Option<String> {
         }
     }
     out
+}
+
+/// The constraints a write can break, each with its answer. The ones left out answer the 409 of every route.
+fn on_conflict(
+    app: &App,
+    ui: &mut Ui,
+    id: egui::Id,
+    service: usize,
+    step: &Step,
+    text: &str,
+) -> Option<String> {
+    let names: Vec<String> = {
+        let p = app.project();
+        let svc = p.services.get(service)?;
+        let Step::Sql { op, table, .. } = step else {
+            return None;
+        };
+        let known = svc.sql_constraints(*op, svc.table(table)?);
+        known.into_iter().map(|c| c.name).collect()
+    };
+    let mut list = parse::<Vec<SqlOnConflict>>(text);
+    let mut changed = false;
+    let mut remove = None;
+    let words = status_words();
+    ui.spacing_mut().item_spacing.y = 6.0;
+    for (i, a) in list.clone().into_iter().enumerate() {
+        Frame::new()
+            .fill(PANEL2)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    fill(ui, 32.0, |ui| {
+                        let salt = (id, "constraint", i);
+                        let picked =
+                            super::assignments::pick(ui, salt, &a.constraint, &names, f32::MAX);
+                        if let Some(v) = picked {
+                            list[i].constraint = v;
+                            changed = true;
+                        }
+                    });
+                    let hint = format!("Supprimer la réponse de {}", a.constraint);
+                    if icon_btn(ui, "trash", &hint, true).clicked() {
+                        remove = Some(i);
+                    }
+                });
+                let now = STATUSES
+                    .iter()
+                    .find(|(c, _)| *c == a.status)
+                    .map_or(a.status.to_string(), |(c, w)| format!("{c} · {w}"));
+                let picked =
+                    super::assignments::pick(ui, (id, "status", i), &now, &words, f32::MAX);
+                if let Some(status) = picked.and_then(|v| v.split(' ').next()?.parse().ok()) {
+                    list[i].status = status;
+                    changed = true;
+                }
+                if let Some(v) = commit_entry(
+                    ui,
+                    (id, "message", i),
+                    &a.message,
+                    false,
+                    "ce que le client reçoit",
+                    true,
+                ) {
+                    list[i].message = v;
+                    changed = true;
+                }
+                let code = a.code.clone().unwrap_or_default();
+                if let Some(v) = commit_entry(
+                    ui,
+                    (id, "code", i),
+                    &code,
+                    true,
+                    "code d’erreur, ex. SKU_DEJA_UTILISE (facultatif)",
+                    true,
+                ) {
+                    let v = v.trim().to_string();
+                    list[i].code = (!v.is_empty()).then_some(v);
+                    changed = true;
+                }
+                if let Some(why) = sb_model::error_code_problem(&code).filter(|_| !code.is_empty())
+                {
+                    ui.label(
+                        RichText::new(format!("E_ERROR_CODE : {why}"))
+                            .size(11.0)
+                            .color(Color32::from_rgb(0xe8, 0x6a, 0x6a)),
+                    );
+                }
+            });
+    }
+    if let Some(i) = remove {
+        list.remove(i);
+        changed = true;
+    }
+    let free = names
+        .iter()
+        .find(|n| !list.iter().any(|a| a.constraint == **n));
+    if names.is_empty() {
+        small(ui, "Cette écriture ne peut violer aucune contrainte.");
+    } else if let Some(name) = free
+        && link(ui, "+ Ajouter une réponse").clicked()
+    {
+        list.push(SqlOnConflict {
+            constraint: name.clone(),
+            status: 409,
+            message: "already used".into(),
+            code: None,
+        });
+        changed = true;
+    }
+    small(
+        ui,
+        "Sans réponse ici, une route répond 409 (DEJA_UTILISE ou REFERENCE_EN_CONFLIT).",
+    );
+    changed.then(|| push(&list))
 }
 
 // ---- cookies ----

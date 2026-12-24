@@ -1305,6 +1305,11 @@ impl Table {
         self.columns.iter().find(|c| c.name == name)
     }
 
+    /// The name PostgreSQL gives to the primary key of the table.
+    pub fn primary_key_name(&self) -> String {
+        format!("{}_pkey", self.name)
+    }
+
     /// The primary key, in the order of the columns.
     pub fn primary_key(&self) -> Vec<&str> {
         self.columns
@@ -2084,6 +2089,12 @@ pub enum Step {
         /// measure's type) instead of a list of rows.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         dictionary: bool,
+        /// Insert, upsert, update, delete, in a route: what is answered when the database refuses the write because it would
+        /// break this constraint, instead of the 409 every route gives by default (`DEJA_UTILISE` for a value already used,
+        /// `REFERENCE_EN_CONFLIT` for a foreign key). The transaction is undone, events included. No `count` is needed before
+        /// the write: two requests could both pass it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        on_conflict: Vec<SqlOnConflict>,
         /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metric: Option<String>,
@@ -3043,6 +3054,36 @@ pub struct SqlMissing {
     /// A stable machine code, like the one of `Fail`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+}
+
+/// What a route answers when a write would break a constraint of the database. The message is fixed text, like the one of
+/// `Fail`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlOnConflict {
+    /// The name of a unique constraint, a unique index or a foreign key of the table, or `<table>_pkey` for its primary key.
+    /// An update or a delete may also name the foreign key of another table that points at this one.
+    pub constraint: String,
+    #[serde(default = "conflict_status")]
+    pub status: u16,
+    pub message: String,
+    /// A stable machine code, like the one of `Fail`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+fn conflict_status() -> u16 {
+    409
+}
+
+/// A constraint a write can break.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlConstraint {
+    pub name: String,
+    /// A foreign key; otherwise the row must be unique.
+    pub reference: bool,
+    /// The columns of the written table it holds on.
+    pub columns: Vec<String>,
 }
 
 /// The answer to a valid token of another issuer (see `VerifyJwt.other_issuer`).
@@ -4711,6 +4752,55 @@ pub fn sql_row_name(table: &str, step_id: &str) -> String {
 }
 
 impl Service {
+    /// The constraints a write on the table can break, each once.
+    pub fn sql_constraints(&self, op: SqlOp, table: &Table) -> Vec<SqlConstraint> {
+        let mut out: Vec<SqlConstraint> = vec![];
+        let mut add = |name: String, reference: bool, columns: Vec<String>| {
+            if !out.iter().any(|c| c.name == name) {
+                out.push(SqlConstraint {
+                    name,
+                    reference,
+                    columns,
+                });
+            }
+        };
+        if matches!(op, SqlOp::Insert | SqlOp::Upsert | SqlOp::Update) {
+            for u in &table.uniques {
+                add(u.name.clone(), false, u.columns.clone());
+            }
+            for i in table.indexes.iter().filter(|i| i.unique) {
+                add(i.name.clone(), false, i.columns.clone());
+            }
+            let key = table.primary_key();
+            if !key.is_empty() {
+                let key = key.into_iter().map(String::from).collect();
+                add(table.primary_key_name(), false, key);
+            }
+            for fk in &table.foreign_keys {
+                add(fk.name.clone(), true, fk.columns.clone());
+            }
+        }
+        // The rows of other tables that point at the one that goes or changes its key. A soft delete keeps it.
+        if op == SqlOp::Update || (op == SqlOp::Delete && !table.soft_delete) {
+            for fk in self.tables.iter().flat_map(|t| &t.foreign_keys) {
+                let action = if op == SqlOp::Update {
+                    fk.on_update
+                } else {
+                    fk.on_delete
+                };
+                if fk.ref_table == table.name
+                    && !matches!(
+                        action,
+                        ReferentialAction::Cascade | ReferentialAction::SetNull
+                    )
+                {
+                    add(fk.name.clone(), true, fk.ref_columns.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub fn table(&self, name: &str) -> Option<&Table> {
         self.tables.iter().find(|t| t.name == name)
     }

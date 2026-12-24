@@ -350,6 +350,18 @@ pub fn table(p: &mut Project, service: &str, from: &str, to: &str) {
     for steps in handlers(p, false, |n| n == service) {
         rewrite(steps, |o| {
             if kind(o) == "sql" {
+                // The primary key is named after its table.
+                if o.get("table").and_then(Value::as_str) == Some(from) {
+                    let (old, new) = (format!("{from}_pkey"), format!("{to}_pkey"));
+                    let answers = o.get_mut("onConflict").and_then(Value::as_array_mut);
+                    for a in answers
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_object_mut)
+                    {
+                        set_if(a, "constraint", &old, &new);
+                    }
+                }
                 each_read(o, &mut |read| {
                     set_if(read, "table", from, to);
                     requalify(read, from, to);
@@ -1091,6 +1103,30 @@ mod tests {
         );
         column(&mut p, "Orders", "orders", "sum", "amount");
         assert!(p.services[0].tables[0].columns[1].renamed_from.is_empty());
+        assert_eq!(errors(&p), 0);
+    }
+
+    #[test]
+    fn renaming_a_table_follows_the_answer_of_its_primary_key() {
+        let mut p = sample::showcase();
+        let answers = |p: &mut Project, set: Option<&str>| -> Vec<String> {
+            let mut routes = p.services[0].routes.iter_mut();
+            let route = routes.find(|r| r.name == "create_note").unwrap();
+            let mut found = vec![];
+            for step in &mut route.steps {
+                if let Step::Sql { on_conflict, .. } = step {
+                    if let Some(name) = set {
+                        on_conflict[0].constraint = name.into();
+                    }
+                    found.extend(on_conflict.iter().map(|a| a.constraint.clone()));
+                }
+            }
+            found
+        };
+        let service = p.services[0].name.clone();
+        assert_eq!(answers(&mut p, Some("notes_pkey")), ["notes_pkey"]);
+        table(&mut p, &service, "notes", "memos");
+        assert_eq!(answers(&mut p, None), ["memos_pkey"]);
         assert_eq!(errors(&p), 0);
     }
 

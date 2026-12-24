@@ -273,7 +273,7 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   comportement tant qu'on ne décoche pas « déf. » champ par champ. Les champs créés ensuite sont obligatoires. Les jetons
   des exemples (`Authorization`, `X-Client-Id`…) sont `lenient` : c'est le flow qui répond 401, pas un 400. Chaque
   route générée a un test (`cargo test -p <service>`) qui vérifie que chaque champ obligatoire est nommé quand il manque.
-- **Erreurs** : `{ "error": "..." }`. Avec un `code` (étape `fail`, ou `missing` d'un `sql` ; lettres, chiffres, `_`, ex.
+- **Erreurs** : `{ "error": "..." }`. Avec un `code` (étape `fail`, `missing` ou `onConflict` d'un `sql` ; lettres, chiffres, `_`, ex.
   `STOCK_INSUFFISANT`, `E_ERROR_CODE` sinon) le corps devient `{ "error", "code", "message" }` (`error` et `message` portent le même
   texte, `error` reste pour la compatibilité) ; sans `code`, rien ne change. L'étape **Refuser** (`fail`) arrête la route avec un statut d'erreur (400 à 599) et
   un message fixe ; elle compte comme une réponse (pas d'avertissement `W_NO_RESPOND`), et ce que la route avait écrit en
@@ -339,7 +339,7 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   `format: email`, `siren`, `siret` et `vatNumber` = `pattern`). Les **réponses** : le statut de succès (celui de la route et ceux que choisit un *Répondre*) avec les
   en-têtes posés (`Set-Cookie` pour les cookies, les en-têtes libres) ; puis les erreurs : 400 (requête refusée), 422 (corps illisible
   comme le schéma), 500, et ce que choisissent les étapes : le statut de *Refuser*, 429 avec `Retry-After` pour *Limiter le
-  débit*, 401 pour les signatures, jetons et codes, 404 (ou le statut `missing`) d'un SQL qui attend une ligne, 400/401 des
+  débit*, 401 pour les signatures, jetons et codes, 404 (ou le statut `missing`) d'un SQL qui attend une ligne, 409 (ou les réponses `onConflict`) d'une écriture qui peut violer une contrainte, 400/401 des
   étapes de mot de passe et de passkey, 503 avec `Retry-After` pour *callRpc*. Les erreurs sont `{ "error": "..." }` (`ErrorBody`). Ne sont **pas** décrits : les
   statuts qu'un bloc *Code Rust* choisirait avec `HttpError`, l'authentification en tant que schéma de sécurité (un jeton
   lu d'un en-tête est un paramètre), les erreurs d'une API appelée. Un message d'une réponse dont un champ objet n'est pas
@@ -828,6 +828,21 @@ Le bloc **SQL** est un bloc de logique à part entière. Il lit une table du ser
   un 400 « jeton invalide ou expiré » identique pour un jeton inconnu, expiré ou déjà utilisé, ou un 401 identique pour un
   compte inconnu. Routes seulement, et seulement pour une ligne : `E_SQL_MISSING_OUTSIDE_ROUTE`, `E_SQL_MISSING_USELESS`,
   `E_SQL_MISSING_STATUS`, `E_SQL_MISSING_MESSAGE`.
+- **Si une contrainte est violée** : une route répond **409**, sans rien de la base dans la réponse (le détail est dans les
+  journaux) : `DEJA_UTILISE` pour une valeur unique déjà prise (SQLSTATE 23505), `REFERENCE_EN_CONFLIT` pour une clé étrangère
+  (23503, 23001 : la ligne liée n'existe pas, ou celle qu'on supprime est encore utilisée). C'est vrai de toute écriture d'une
+  route, étape *Code Rust* comprise. `onConflict` sur un *Insérer*, *Modifier*, *Supprimer* ou *upsert* donne sa propre réponse à
+  une contrainte : `"onConflict": [{ "constraint": "products_sku_uq", "status": 409, "code": "SKU_DEJA_UTILISE", "message": "…" }]`
+  (`status` vaut 409 s'il est omis). `constraint` est une contrainte unique, un index unique ou une clé étrangère de la table, ou
+  `<table>_pkey` pour sa clé primaire ; pour une modification ou une suppression, aussi la clé étrangère d'une autre table qui
+  pointe sur elle. Un nom que l'étape ne peut pas violer est refusé (`E_SQL_ON_CONFLICT_CONSTRAINT`) ; de même un doublon, un
+  statut ou un message invalide (`E_SQL_ON_CONFLICT_DUPLICATE`, `_STATUS`, `_MESSAGE`) et une étape hors d'une route
+  (`E_SQL_ON_CONFLICT_OUTSIDE_ROUTE`). La transaction est annulée : ni ligne, ni événement, ni écriture de cache.
+  **Pas de `count` avant l'insertion** : entre les deux, une autre requête peut passer, et c'est l'index qui tranche ; `insert` +
+  `onConflict` suffit, avec une requête de moins (`create_note` de l'exemple `showcase`). Sur une table à suppression douce,
+  l'index voit aussi les lignes supprimées : leur valeur reste prise. Un consommateur ou un job garde son comportement (nouvel
+  essai, puis file d'erreurs), un RPC aussi (erreur `internal`) ; pour « insérer ou mettre à jour » sans erreur, c'est l'upsert.
+  Une contrainte de contrôle (23514) reste un 500 : le modèle n'en déclare pas, le flux aurait dû refuser la valeur.
 
 **Lectures avancées** (une lecture seulement, `select`) :
 
