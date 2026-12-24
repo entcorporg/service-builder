@@ -334,6 +334,24 @@ impl<'a> Checker<'a> {
 
     // ---- pods ------------------------------------------------------------------------
 
+    /// The limit of the logs of a container, set at `at`.
+    fn pod_logs(&mut self, at: &str, size: &str, files: u32) {
+        if !crate::pods::is_log_size(size) {
+            self.error(
+                "E_PODS_LOGS",
+                format!("{at}/logMaxSize"),
+                "the size of a log file is a number and a unit (`k`, `m` or `g`), like `10m`",
+            );
+        }
+        if files == 0 {
+            self.error(
+                "E_PODS_LOGS",
+                format!("{at}/logMaxFiles"),
+                "a container keeps at least 1 log file",
+            );
+        }
+    }
+
     /// The settings of the Infra page: they end up in a compose file and in the configuration of Traefik, so
     /// what would not be valid there is refused here.
     fn pods(&mut self) {
@@ -369,6 +387,7 @@ impl<'a> Checker<'a> {
                 );
             }
         }
+        self.pod_logs("/pods", &pods.log_max_size, pods.log_max_files);
         if pods.env_file.contains(['\n', '"']) {
             self.error(
                 "E_PODS_ENV_FILE",
@@ -380,6 +399,7 @@ impl<'a> Checker<'a> {
         if !t.enabled {
             return;
         }
+        self.pod_logs("/pods/traefik", &t.log_max_size, t.log_max_files);
         let domain = t.domain.trim();
         if !domain.is_empty() && (!is_host(domain) || !domain.contains('.')) {
             self.error(

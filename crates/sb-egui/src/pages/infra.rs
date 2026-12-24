@@ -192,6 +192,30 @@ fn form(app: &mut App, ui: &mut Ui) {
                 &pods.postgres_memory,
                 |c, v| c.postgres_memory = v,
             );
+            text(
+                app,
+                ui,
+                (
+                    "Taille d'un journal",
+                    "Au-delà, Docker commence un autre fichier. Pour chaque conteneur, sauf Traefik qui a sa limite.",
+                    "10m",
+                ),
+                "/pods/logMaxSize",
+                &pods.log_max_size,
+                |c, v| c.log_max_size = v,
+            );
+            number(
+                app,
+                ui,
+                (
+                    "Journaux gardés",
+                    "Fichiers par conteneur ; le plus ancien est supprimé.",
+                ),
+                "/pods/logMaxFiles",
+                i64::from(pods.log_max_files),
+                1000,
+                |c, v| c.log_max_files = v as u32,
+            );
             toggle(
                 app,
                 ui,
@@ -382,6 +406,27 @@ fn traefik(app: &mut App, ui: &mut Ui, p: &Project) {
     );
     rate_limits(app, ui, p);
     ui.add_space(4.0);
+    text(
+        app,
+        ui,
+        (
+            "Taille d'un journal",
+            "Celui de Traefik, qui écrit plus que les autres conteneurs.",
+            "50m",
+        ),
+        "/pods/traefik/logMaxSize",
+        &t.log_max_size,
+        |c, v| c.traefik.log_max_size = v,
+    );
+    number(
+        app,
+        ui,
+        ("Journaux gardés", ""),
+        "/pods/traefik/logMaxFiles",
+        i64::from(t.log_max_files),
+        1000,
+        |c, v| c.traefik.log_max_files = v as u32,
+    );
     toggle(
         app,
         ui,

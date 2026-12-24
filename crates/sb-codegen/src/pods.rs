@@ -492,6 +492,19 @@ impl Yaml {
         self.line(depth, format!("mem_limit: {amount}"));
         self.line(depth, format!("memswap_limit: {amount}"))
     }
+
+    /// The logs of a container, bounded: Docker keeps them all by default, until the disk is full.
+    fn logging(&mut self, depth: usize, size: &str, files: u32) -> &mut Self {
+        self.line(depth, "logging:");
+        self.line(depth + 1, "driver: json-file");
+        self.line(
+            depth + 1,
+            format!(
+                "options: {{ max-size: {}, max-file: \"{files}\" }}",
+                quoted(size)
+            ),
+        )
+    }
 }
 
 /// A double-quoted YAML string. The values that reach it are validated: no quote and no backslash.
@@ -564,6 +577,7 @@ fn compose(project: &Project, env: &EnvFile) -> String {
         y.line(1, format!("cpuset: {}", quoted(&pods.cpuset)));
     }
     y.line(1, format!("restart: {}", quoted(&pods.restart)));
+    y.logging(1, &pods.log_max_size, pods.log_max_files);
     y.blank();
     y.line(0, "x-service: &service");
     y.line(1, "<<: *limits");
@@ -715,6 +729,8 @@ fn compose(project: &Project, env: &EnvFile) -> String {
         y.line(2, "<<: *limits");
         y.line(2, "image: traefik:v3");
         y.memory(2, "128m");
+        // Replaces the one of the anchor: the proxy writes more than the others.
+        y.logging(2, &t.log_max_size, t.log_max_files);
         if t.frontends.iter().any(Frontend::on_host) {
             y.comment(2, "The frontends are dev servers on the host.");
             y.line(2, "extra_hosts:");
@@ -1718,6 +1734,36 @@ mod tests {
             !compose.contains("kafka-ui") && !compose.contains("ports:"),
             "{compose}"
         );
+    }
+
+    #[test]
+    fn the_logs_of_every_container_are_bounded() {
+        let logging = |indent: &str, size: &str, files: u32| {
+            format!(
+                "{indent}logging:\n{indent}  driver: json-file\n{indent}  options: {{ max-size: \"{size}\", max-file: \"{files}\" }}\n"
+            )
+        };
+        let mut p = sample::showcase();
+        p.pods.traefik.enabled = true;
+        let compose = compose_of(&p);
+        let (anchors, services) = compose.split_once("\nservices:\n").unwrap();
+        let limits = anchors.split("x-service: &service\n").next().unwrap();
+        assert!(limits.contains(&logging("  ", "10m", 3)), "{compose}");
+        // Every container takes the anchor; the proxy, which writes more, has a limit of its own.
+        let count = |word: &str| services.lines().filter(|l| l.trim() == word).count();
+        let images = services.lines().filter(|l| l.starts_with("    image: "));
+        assert_eq!(count("<<: *limits"), images.count());
+        assert_eq!(count("<<: *service"), p.services.len());
+        assert_eq!(count("logging:"), 1);
+        assert!(of_service(&compose, "traefik").contains(&logging("    ", "50m", 5)));
+
+        p.pods.log_max_size = "1g".into();
+        p.pods.log_max_files = 2;
+        p.pods.traefik.log_max_size = "200m".into();
+        p.pods.traefik.log_max_files = 7;
+        let compose = compose_of(&p);
+        assert!(compose.contains(&logging("  ", "1g", 2)), "{compose}");
+        assert!(of_service(&compose, "traefik").contains(&logging("    ", "200m", 7)));
     }
 
     #[test]

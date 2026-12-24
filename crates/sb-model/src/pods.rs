@@ -23,6 +23,11 @@ pub struct PodsConfig {
     pub kafka_memory: String,
     /// Memory of PostgreSQL.
     pub postgres_memory: String,
+    /// Size of a log file of a container (`512k`, `10m`, `1g`): past it, Docker starts another one.
+    pub log_max_size: String,
+    /// Log files kept per container, the oldest is deleted. The proxy has its own limit (`traefik.logMaxSize`,
+    /// `traefik.logMaxFiles`).
+    pub log_max_files: u32,
     /// Publishes the ports of the services, and of the admin interfaces when Traefik is off, on `127.0.0.1`. With Traefik, an
     /// admin interface that is not in `traefik.publicAdmin` always has its port there: it has no other way in.
     pub publish_ports: bool,
@@ -48,6 +53,8 @@ impl Default for PodsConfig {
             service_memory: "160m".into(),
             kafka_memory: "768m".into(),
             postgres_memory: "256m".into(),
+            log_max_size: "10m".into(),
+            log_max_files: 3,
             publish_ports: true,
             env_file: String::new(),
             adminer: true,
@@ -139,6 +146,10 @@ pub struct TraefikConfig {
     /// whole one).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rate_limits: Vec<ServiceRateLimit>,
+    /// Size of a log file of the proxy, which writes more than the other containers.
+    pub log_max_size: String,
+    /// Log files kept for the proxy.
+    pub log_max_files: u32,
     pub hosts: TraefikHosts,
     /// The frontends served through the proxy: dev servers running on the host, or built and served by the stack (`upstream`).
     pub frontends: Vec<Frontend>,
@@ -160,6 +171,8 @@ impl Default for TraefikConfig {
             rate_average: 100,
             rate_burst: 200,
             rate_limits: vec![],
+            log_max_size: "50m".into(),
+            log_max_files: 5,
             hosts: TraefikHosts::default(),
             frontends: vec![],
         }
@@ -302,6 +315,11 @@ pub fn is_memory(text: &str) -> bool {
         && !digits.is_empty()
         && !digits.starts_with('0')
         && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The size of a log file: a number and its unit (`k`, `m`, `g`), without which Docker would count bytes.
+pub fn is_log_size(text: &str) -> bool {
+    is_memory(text) && text.ends_with(['k', 'm', 'g'])
 }
 
 /// A list of CPUs: numbers and ranges separated by commas (`0-5`, `0,2,4-7`).
@@ -594,6 +612,38 @@ mod tests {
                 "E_PODS_HOST_DUPLICATE",
             ]
         );
+    }
+
+    #[test]
+    fn the_logs_of_the_containers_are_bounded() {
+        // A project written before the setting, or with a part of it, has the default for the rest.
+        let pods: PodsConfig = serde_json::from_str(
+            r#"{ "cpuset": "0-5", "traefik": { "enabled": true, "logMaxSize": "100m" } }"#,
+        )
+        .unwrap();
+        assert_eq!((pods.log_max_size.as_str(), pods.log_max_files), ("10m", 3));
+        let t = &pods.traefik;
+        assert_eq!((t.log_max_size.as_str(), t.log_max_files), ("100m", 5));
+
+        let mut p = crate::sample::orders();
+        p.pods.traefik.enabled = true;
+        for ok in ["512k", "10m", "1g"] {
+            p.pods.log_max_size = ok.into();
+            assert!(codes(&p).is_empty(), "{ok}");
+        }
+        // Without a unit it would be bytes: a new file at every line.
+        for bad in ["", "10", "10b", "0m", "10M", "10mb", "-1"] {
+            p.pods.log_max_size = bad.into();
+            assert_eq!(codes(&p), ["E_PODS_LOGS"], "{bad}");
+        }
+        p.pods.log_max_size = "10m".into();
+        p.pods.log_max_files = 0;
+        p.pods.traefik.log_max_size = "lots".into();
+        p.pods.traefik.log_max_files = 0;
+        assert_eq!(codes(&p), ["E_PODS_LOGS"; 3]);
+        // The proxy is only checked when it is on.
+        p.pods.traefik.enabled = false;
+        assert_eq!(codes(&p), ["E_PODS_LOGS"]);
     }
 
     #[test]

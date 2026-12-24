@@ -1958,6 +1958,12 @@ objet, puis les services : `KAFKA_BROKERS`, `<SERVICE>_DATABASE_URL`, `<SERVICE>
 `SMTP_HOST`, `JWKS_URL` sont posés pour qu'ils se trouvent par leur nom. Les services s'arrêtent sur `SIGINT`, relayé par un
 processus init (sans lui, le premier processus d'un conteneur ignore le signal et l'arrêt attend dix secondes).
 
+**Les journaux.** Docker les garde sans limite par défaut, jusqu'à remplir le disque. L'ancre `x-limits` pose donc `logging`
+(`json-file`) pour tous les conteneurs de l'override : `pods.logMaxSize` (`10m`) et `pods.logMaxFiles` (3), et Traefik a les siens,
+`traefik.logMaxSize` (`50m`) et `traefik.logMaxFiles` (5). L'unité est obligatoire (`E_PODS_LOGS`). Un conteneur déjà créé ne
+change qu'une fois recréé (`docker compose up -d` le fait), et perd alors son ancien journal. Un service déclaré dans un fichier
+compose à soi n'a pas cette ancre : il pose son propre `logging`.
+
 **Les variables.** Chaque service ne reçoit que ce qu'il lit (`sb-codegen/src/envs.rs`) : ce que lit le code de son genre et des
 fonctions du runtime qu'il emploie (des listes qu'un test compare au code généré), les noms que donnent ses étapes (`keyEnv`,
 `secretEnv`, `baseUrlEnv`…) et ceux que lit le Rust du projet (`std::env::var("NOM")`, ou un nom entre guillemets qui est aussi
