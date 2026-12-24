@@ -336,7 +336,8 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   le **corps** (`application/json`, sans les champs du chemin ni ceux des en-têtes), les **schémas** (types JSON ci-dessus :
   `bytes` = `contentEncoding: base64`, `timestamp` = `format: date-time`, `uuid` = `format: uuid`, liste, schéma imbriqué par
   `$ref`, `optional` = `null` accepté) et les **règles** en contraintes (`length` = `minLength`/`maxLength`, `email` =
-  `format: email`, `siren`, `siret` et `vatNumber` = `pattern`). Les **réponses** : le statut de succès (celui de la route et ceux que choisit un *Répondre*) avec les
+  `format: email`, `siren`, `siret`, `vatNumber`, `gtin` et `pattern` = `pattern`, `date` = `format: date`, `oneOf` = `enum`, `range` = `minimum`, `maximum`
+  et leurs formes exclues ; les fuseaux et `maxDecimals` sont seulement décrits). Les **réponses** : le statut de succès (celui de la route et ceux que choisit un *Répondre*) avec les
   en-têtes posés (`Set-Cookie` pour les cookies, les en-têtes libres) ; puis les erreurs : 400 (requête refusée), 422 (corps illisible
   comme le schéma), 500, et ce que choisissent les étapes : le statut de *Refuser*, 429 avec `Retry-After` pour *Limiter le
   débit*, 401 pour les signatures, jetons et codes, 404 (ou le statut `missing`) d'un SQL qui attend une ligne, 409 (ou les réponses `onConflict`) d'une écriture qui peut violer une contrainte, 400/401 des
@@ -644,8 +645,9 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   aussi de façon stable. La ligne est lue dans la transaction du handler, par sa clé primaire. Nom du drapeau : minuscules,
   chiffres, `_.-` (`E_FLAG_NAME`). Limites : pas de cache (une lecture indexée par question), pas d'interface pour éditer les drapeaux
   (SQL), pas de ciblage en pourcentage par propriété, pas d'historique des changements (l'étape `audit` peut le tenir).
-- **Règles de champ** : un champ texte (`string`, `uuid`) d'un schéma API peut porter des règles (`rules`), vérifiées par le
-  handler généré **avant toute étape**, dans l'ordre des champs ; la première qui échoue répond `400 { "error": "champ : … " }`.
+- **Règles de champ** : un champ d'un schéma API reçu par une route, ou d'un schéma proto reçu par un RPC, peut porter des règles
+  (`rules`), vérifiées par le handler généré **avant toute étape**, dans l'ordre des champs. Une route répond 400, un RPC
+  `invalid argument` (voir « Réponse » plus bas).
   - `length` (`min`, `max`) : entre `min` et `max` **caractères** (pas octets), texte rogné avant d'être compté ; la borne
     haute est ce qui empêche un mot de passe gigantesque d'arriver jusqu'à argon2 (`E_RULE_LENGTH` si elle est
     impossible à satisfaire) ;
@@ -656,14 +658,48 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   - `siret` : 14 chiffres et clé de Luhn valide ; pour La Poste (SIREN 356000000), une somme des chiffres multiple de 5
     convient aussi ;
   - `vatNumber` : code pays de deux lettres puis 2 à 13 lettres ou chiffres, sans distinction de casse. Un contrôle de forme :
-    ni la liste des pays, ni la clé propre à chacun, ni l'existence du numéro (VIES).
+    ni la liste des pays, ni la clé propre à chacun, ni l'existence du numéro (VIES) ;
+  - `date` (`min`, `max` facultatifs, compris) : un jour qui existe, écrit `AAAA-MM-JJ` (`E_RULE_DATE`). Laissé vide, un champ
+    optionnel arrive **absent** aux étapes : une chaîne vide n'est pas une date pour PostgreSQL ;
+  - `oneOf` : une valeur d'une liste fermée, à la lettre : `values`, ou `list` : `currencies` (codes actifs d'ISO 4217, sans les
+    métaux ni les unités de compte) ou `timeZones` (noms de la base IANA) (`E_RULE_ONE_OF`) ;
+  - `range`, sur un nombre (`int32`, `int64`, `float`, `double`) : `min`, `max`, `exclusiveMin`, `exclusiveMax`, `maxDecimals`
+    (`E_RULE_RANGE`) ;
+  - `pattern` : une expression régulière que **le texte entier** doit suivre (ni `^` ni `$` à écrire), 500 caractères au plus. Le
+    moteur ne revient jamais en arrière : le temps croît avec la longueur du texte et rien d'autre, sans assertion avant ou
+    arrière ni référence (`E_RULE_PATTERN`) ;
+  - `gtin` : EAN-8, UPC-A, EAN-13 ou GTIN-14 avec sa clé, espaces retirés.
 
-  Pour `siret` et `vatNumber`, **tous les espaces** (insécables compris) sont retirés de la valeur transmise aux étapes, et un
-  champ optionnel peut être vide (un formulaire envoie ainsi un champ laissé blanc) ; obligatoire et vide, il est refusé.
+  `normalize` (`trim`, et `upper` ou `lower`) change le texte **avant** ses règles, et les étapes le reçoivent ainsi : une limite de
+  débit ou un index unique ne voit plus qu'une forme d'un code ou d'une adresse (`E_NORMALIZE`).
+
+  **Réponse.** Un projet qui fixe `validation.language` (`fr`, `en`), ou qui emploie `normalize`, `ruleMessages`, une règle plus
+  récente que `vatNumber` ou une règle sur un RPC, nomme **tous** les champs refusés (100 au plus), en anglais sans langue fixée :
+
+  ```json
+  { "error": "lines[0].quantity: 1 au minimum", "message": "lines[0].quantity: 1 au minimum", "code": "CHAMP_INVALIDE",
+    "fields": [{ "path": "lines[0].quantity", "rule": "range", "params": { "min": 1 }, "message": "1 au minimum" }] }
+  ```
+
+  `error` est le premier, toujours écrit `chemin: message`. Un champ absent a la règle `required` ; tous les absents sont dits
+  d'abord, les règles ne sont vérifiées qu'ensuite. `ruleMessages` remplace le texte d'une règle du champ (`{"range": "…"}`, ou
+  `required`) ; il est écrit tel quel, quelle que soit la langue (`E_RULE_MESSAGE`). Un RPC envoie les mêmes champs dans les
+  détails de son `invalid argument` (les premiers, dans 4 Ko) ; le service qui l'appelle par `callRpc` les transmet : 400 pour une
+  route, avec les chemins du schéma **du RPC**. Tous les autres projets gardent leurs réponses : le premier champ refusé, un
+  texte en anglais, sans `code` ni `fields`. Ne sont pas traduits : un JSON illisible ou d'un mauvais type (422), un paramètre de
+  chemin invalide, un fichier CSV refusé.
+
+  `validation.warnUnboundedText` signale les textes reçus par une route sans longueur maximale (`W_TEXT_UNBOUNDED`, un
+  avertissement par schéma ; `pattern` ne compte pas comme une borne).
+
+  Pour `siret`, `vatNumber` et `gtin`, **tous les espaces** (insécables compris) sont retirés de la valeur transmise aux étapes.
+  Avec elles, `oneOf` et `pattern`, un champ optionnel peut être vide (un formulaire envoie ainsi un champ laissé blanc) ;
+  obligatoire et vide, il est refusé.
   Un champ optionnel n'est vérifié que s'il est présent, une liste élément par élément, un schéma imbriqué par ses propres
   règles, avec le chemin dans le message (`company.name : …`). Chaque sorte de règle une fois par champ (`E_RULE_DUPLICATE`) ;
-  seulement sur des champs texte (`E_RULE_TYPE`) de schémas API (`E_RULE_KIND`) ; et un schéma dont les règles ne sont jamais
-  vérifiées, parce qu'aucune route ne le reçoit, directement ou imbriqué, donne `W_RULE_UNUSED`.
+  seulement sur des champs texte, ou des nombres pour `range` (`E_RULE_TYPE`), de schémas API ou proto (`E_RULE_KIND`) ; et un
+  schéma dont les règles ne sont jamais vérifiées, parce qu'aucune route ni aucun RPC ne le reçoit, directement ou imbriqué,
+  donne `W_RULE_UNUSED`.
 - **Webhooks signés** : l'étape `verifyHmac` authentifie une route par la signature de son **corps brut**, sans session
   (`POST /webhook/stripe`). La signature est le HMAC-SHA256 de `horodatage.corps`, envoyée dans l'en-tête choisi sous la
   forme `t=<secondes unix>,v1=<hex>` (le schéma de Stripe ; plusieurs `v1=` sont acceptés, pendant la rotation d'un

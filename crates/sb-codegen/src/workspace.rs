@@ -18,6 +18,8 @@ const RUNTIME_JOBS: &str = include_str!("../templates/runtime/jobs.rs");
 const RUNTIME_CRYPTO: &str = include_str!("../templates/runtime/crypto.rs");
 const RUNTIME_CSV: &str = include_str!("../templates/runtime/csv.rs");
 const RUNTIME_VALIDATION: &str = include_str!("../templates/runtime/validation.rs");
+const RUNTIME_FIELDS: &str = include_str!("../templates/runtime/fields.rs");
+const RUNTIME_CURRENCIES: &str = include_str!("../templates/runtime/currencies.rs");
 const RUNTIME_TOTP: &str = include_str!("../templates/runtime/totp.rs");
 const RUNTIME_LIVE: &str = include_str!("../templates/runtime/live.rs");
 const RUNTIME_HTTP_CLIENT: &str = include_str!("../templates/runtime/http_client.rs");
@@ -95,6 +97,8 @@ pub fn files(project: &Project) -> Vec<GeneratedFile> {
         GeneratedFile::new("runtime/src/trace.rs", RUNTIME_TRACE),
         GeneratedFile::new("runtime/src/challenge.rs", RUNTIME_CHALLENGE),
         GeneratedFile::new("runtime/src/validation.rs", RUNTIME_VALIDATION),
+        GeneratedFile::new("runtime/src/fields.rs", RUNTIME_FIELDS),
+        GeneratedFile::new("runtime/src/currencies.rs", RUNTIME_CURRENCIES),
         GeneratedFile::new("runtime/src/webauthn.rs", RUNTIME_WEBAUTHN),
         GeneratedFile::new("runtime/src/webhook.rs", RUNTIME_WEBHOOK),
     ];
@@ -308,6 +312,7 @@ sha1 = "0.11"
 zxcvbn = "3"
 ammonia = "4"
 sqids = "0.4"
+regex = "1"
 jiff = {{ version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }}
 aws-config = "1"
 aws-sdk-s3 = "1"

@@ -11,6 +11,8 @@ heck.workspace = true
 schemars = { version = "1", features = ["derive"] }
 # Only to know whether a time zone written in a flow exists: the database of zones is bundled, not read from the machine.
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
+# Only to compile the `pattern` rules, as the generated services will: a wrong one is an error of the project.
+regex = "1"
 
 [dev-dependencies]
 jsonschema = { version = "0.60", default-features = false }

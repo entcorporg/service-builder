@@ -3,7 +3,16 @@
 //! docker-compose for Kafka.
 
 pub mod asyncapi;
+/// The currency codes of the generated runtime, which the OpenAPI document lists too.
+#[path = "../templates/runtime/currencies.rs"]
+mod currencies;
 mod expr;
+/// The checks of the fields of the generated runtime, compiled here too so that their tests run with the generator's (those of
+/// `pattern` and of the time zones need its cargo features: they run in an exported workspace).
+#[cfg(test)]
+#[allow(dead_code, unexpected_cfgs)]
+#[path = "../templates/runtime/fields.rs"]
+mod fields;
 mod graphql;
 #[cfg(test)]
 mod graphql_tests;
@@ -34,6 +43,10 @@ pub mod runtime_pdf;
 mod service;
 #[cfg(test)]
 mod shared_keys_tests;
+#[cfg(test)]
+#[allow(dead_code, clippy::all)]
+#[path = "../templates/runtime/validation.rs"]
+mod validation;
 mod workspace;
 mod writer;
 
@@ -383,8 +396,10 @@ mod tests {
                 "runtime/src/challenge.rs",
                 "runtime/src/crypto.rs",
                 "runtime/src/csv.rs",
+                "runtime/src/currencies.rs",
                 "runtime/src/db.rs",
                 "runtime/src/dedup.rs",
+                "runtime/src/fields.rs",
                 "runtime/src/flags.rs",
                 "runtime/src/html.rs",
                 "runtime/src/http_client.rs",
@@ -2212,6 +2227,119 @@ mod tests {
             "{body}"
         );
         assert!(body.contains("let v = &m.password;"), "{body}");
+    }
+
+    fn squeezed(files: &[GeneratedFile], path: &str) -> String {
+        let text = file(files, path);
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn every_refused_field_is_named_with_its_path_in_an_object_and_in_a_list() {
+        let mut p = sample::orders();
+        sample::add_field_rules(&mut p);
+        assert!(
+            !sb_model::has_errors(&sb_model::validate(&p)),
+            "{:?}",
+            sb_model::validate(&p)
+        );
+        let files = generate(&p).unwrap();
+        let http = squeezed(&files, "services/orders/src/transport/http.rs");
+        for expected in [
+            // A blank date is no date; the steps get the normalized text.
+            "eda_runtime::fields::blank_is_absent(&mut m.ship_on); if let Some(v) = &mut m.ship_on { refused.field(at, \"ship_on\", v, |v| { if !v.is_empty() { eda_runtime::fields::date(v, Some(\"2020-01-01\"), None)?; } Ok(()) }); }",
+            "refused.field(at, \"currency\", &mut m.currency, |v| { eda_runtime::validation::trim(v); eda_runtime::fields::upper(v); eda_runtime::fields::currency(v)?; Ok(()) });",
+            "refused.field(at, \"time_zone\", &m.time_zone, |v| { eda_runtime::fields::time_zone(v)?; Ok(()) });",
+            "for (i, v) in m.references.iter().enumerate() { refused.item(at, \"references\", i, v, |v| { static PATTERN: eda_runtime::fields::Pattern = eda_runtime::fields::Pattern::new(\"[A-Z]{2}-[0-9]{1,8}\"); eda_runtime::fields::pattern(v, &PATTERN)?; Ok(()) }); }",
+            "for (i, item) in m.lines.iter_mut().enumerate() { check_parcel_line(item, &format!(\"{at}lines[{i}].\"), refused); }",
+            "range(i64::from(*v), &eda_runtime::fields::Range { min: Some(1_i64), max: None, exclusive_min: false, exclusive_max: false, max_decimals: None }).map_err(|b| b.say(\"au moins un article\"))?;",
+            "range(*v, &eda_runtime::fields::Range { min: Some(0.0_f64), max: None, exclusive_min: true, exclusive_max: false, max_decimals: Some(3) })?;",
+            "eda_runtime::fields::one_of(v, &[\"piece\", \"box\"])?;",
+            "eda_runtime::validation::compact(v); if !v.is_empty() { eda_runtime::fields::gtin(v)?; }",
+            // A field left out is told the same way, and all of them at once.
+            "if !eda_runtime::http::sent(v, \"quantity\") { refused.missing(at, \"quantity\", None); }",
+            "const LANG: eda_runtime::fields::Lang = eda_runtime::fields::Lang::Fr;",
+            "body.insert(\"fields\".into(), serde_json::json!(self.fields));",
+            "check_parcel_body(&mut input, \"\", &mut refused); refused.done()?;",
+        ] {
+            assert!(http.contains(expected), "{expected}\n\n{http}");
+        }
+        // Only the services that receive such a field build what checks it.
+        let orders = file(&files, "services/orders/Cargo.toml");
+        assert!(orders.contains("\"patterns\"") && orders.contains("\"time-zones\""));
+        let payments = file(&files, "services/payments/Cargo.toml");
+        assert!(!payments.contains("\"patterns\"") && !payments.contains("\"time-zones\""));
+        // An RPC: `invalid argument`, before its flow.
+        let grpc = squeezed(&files, "services/orders/src/transport/grpc.rs");
+        assert!(
+            grpc.contains("check_cancel_order_request(&mut input, \"\", &mut refused); refused.done().map_err(refused_status)?; flows::rpc::cancel_order(&self.ctx, input)"),
+            "{grpc}"
+        );
+        assert!(grpc.contains("flows::rpc::create_order(&self.ctx, request.into_inner())"));
+    }
+
+    #[test]
+    fn the_new_rules_are_in_the_openapi_document() {
+        let mut p = sample::orders();
+        sample::add_field_rules(&mut p);
+        let files = generate(&p).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&file(&files, "services/orders/openapi.json")).unwrap();
+        let body = &doc["paths"]["/parcels"]["post"]["requestBody"]["content"]["application/json"]
+            ["schema"]["properties"];
+        assert_eq!(body["ship_on"]["format"], "date");
+        let currencies = body["currency"]["enum"].as_array().unwrap();
+        assert!(currencies.contains(&"EUR".into()));
+        assert_eq!(
+            body["references"]["items"]["pattern"],
+            "^(?:[A-Z]{2}-[0-9]{1,8})$"
+        );
+        let line = &doc["components"]["schemas"]["ParcelLine"]["properties"];
+        assert_eq!(line["quantity"]["minimum"], 1);
+        assert_eq!(line["weight_kg"]["exclusiveMinimum"], 0);
+        assert_eq!(line["unit"]["enum"], serde_json::json!(["piece", "box"]));
+        assert!(line["barcode"]["pattern"].is_string());
+        assert_eq!(
+            doc["components"]["schemas"]["ErrorBody"]["properties"]["fields"]["type"],
+            "array"
+        );
+    }
+
+    #[test]
+    fn a_service_in_between_hands_on_the_fields_another_refused() {
+        let mut p = sample::showcase();
+        let ctx_of = |p: &Project| {
+            let files = generate(p).unwrap();
+            let found = files
+                .iter()
+                .find(|f| f.path.ends_with("app/ctx.rs") && f.content.contains("fn call_failed"));
+            found.expect("a service calls another").content.clone()
+        };
+        let ctx = ctx_of(&p);
+        assert!(
+            ctx.contains("Refused::from_details(status.details())"),
+            "{ctx}"
+        );
+        assert!(ctx.contains("tonic::Status::with_details(tonic::Code::InvalidArgument"));
+        // Without any of the new features, nothing of it is generated.
+        p.validation = Default::default();
+        for f in p.messages.iter_mut().flat_map(|m| &mut m.fields) {
+            f.normalize.clear();
+            f.rule_messages.clear();
+        }
+        p.messages.retain(|m| !m.name.starts_with("Parcel"));
+        p.services[0].routes.retain(|r| r.name != "create_parcel");
+        for m in &mut p.messages {
+            if m.name == "CancelOrderRequest" {
+                m.fields.iter_mut().for_each(|f| f.rules.clear());
+            }
+        }
+        for f in generate(&p).unwrap() {
+            if f.path.starts_with("services/") {
+                assert!(!f.content.contains("eda_runtime::fields"), "{}", f.path);
+                assert!(!f.content.contains("CHAMP_INVALIDE"), "{}", f.path);
+            }
+        }
     }
 
     #[test]

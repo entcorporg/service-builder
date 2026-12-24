@@ -115,9 +115,14 @@ fn route_error(status: u16, body: &[u8]) -> Error {
         }
         .to_owned()
     });
+    // The refused fields of the input, when the route names them.
+    let fields = v.get("fields").cloned().and_then(|f| async_graphql::Value::from_json(f).ok());
     Error::new(message).extend_with(move |_, e| {
         e.set("code", code.clone());
         e.set("status", status);
+        if let Some(fields) = &fields {
+            e.set("fields", fields.clone());
+        }
     })
 }
 
@@ -622,6 +627,8 @@ mod tests {
         assert_eq!(message_code("Not a code: x"), None);
         assert_eq!(message_code("a: x"), None);
         assert_eq!(message_code("STOCK_INSUFFISANT: x").as_deref(), Some("STOCK_INSUFFISANT"));
+        let fields = route_error(400, br#"{"error":"a: b","code":"CHAMP_INVALIDE","message":"a: b","fields":[{"path":"lines[0].quantity"}]}"#);
+        assert!(format!("{:?}", fields.extensions).contains("lines[0].quantity"));
         let plain = route_error(404, br#"{"error":"not found"}"#);
         assert_eq!(plain.message, "not found");
         assert_eq!(format!("{:?}", plain.extensions), format!("{:?}", route_error(404, b"").extensions));

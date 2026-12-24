@@ -6,8 +6,10 @@
 
 pub mod crypto;
 pub mod csv;
+pub mod currencies;
 pub mod db;
 pub mod dedup;
+pub mod fields;
 #[cfg(feature = "http-client")]
 pub mod http_client;
 pub mod jobs;

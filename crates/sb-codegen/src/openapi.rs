@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 
 use sb_model::names::route_params;
 use sb_model::{
-    BodyFormat, Field, FieldType, Project, RequestSource, Route, Rule, Service, SqlOp, Step,
+    BodyFormat, Field, FieldType, KnownList, Project, RequestSource, Route, Rule, Service, SqlOp,
+    Step,
 };
 use serde_json::{Map, Value, json};
 
@@ -46,7 +47,7 @@ pub fn openapi(project: &Project, service: &Service) -> Option<Value> {
     let mut components = Map::new();
     let mut all = schemas.used(project);
     all.insert(
-        error_name,
+        error_name.clone(),
         json!({
             "type": "object",
             "description": "Every error is answered as `{ \"error\": \"...\" }`. When the step that refuses names a machine code, the body also carries `code` (stable, to branch on) and `message` (the same text as `error`).",
@@ -58,6 +59,9 @@ pub fn openapi(project: &Project, service: &Service) -> Option<Value> {
             "required": ["error"],
         }),
     );
+    if project.names_refused_fields() {
+        all.insert(error_name.clone(), refused_fields(all[&error_name].clone()));
+    }
     components.insert("schemas".into(), Value::Object(all.into_iter().collect()));
     let mut doc = json!({
         "openapi": "3.1.0",
@@ -77,6 +81,25 @@ pub fn openapi(project: &Project, service: &Service) -> Option<Value> {
             json!([{ "url": format!("http://localhost:{port}"), "description": "Local" }]);
     }
     Some(doc)
+}
+
+/// The schema of an error, with the fields a 400 names.
+fn refused_fields(mut error: Value) -> Value {
+    error["properties"]["fields"] = json!({
+        "type": "array",
+        "description": "The refused fields of the request, with the code `CHAMP_INVALIDE`: 100 at most.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Where the field is in the request: `lines[0].quantity`." },
+                "rule": { "type": "string", "description": "The rule it breaks: `required`, `length`, `email`, `siren`, `siret`, `vatNumber`, `date`, `oneOf`, `range`, `pattern` or `gtin`." },
+                "params": { "type": "object", "description": "The parameters of the rule: `{ \"min\": 1 }`." },
+                "message": { "type": "string", "description": "What to tell the user, without the path." },
+            },
+            "required": ["path", "rule", "params", "message"],
+        },
+    });
+    error
 }
 
 /// The path that hands out a proof-of-work challenge (`eda_runtime::challenge`): what the ALTCHA widget reads.
@@ -173,7 +196,23 @@ impl Schemas {
 
     /// The schema of one field: its type, the rules as constraints, a list, and `null` when it may be left out.
     fn field(&mut self, f: &Field) -> Value {
+        let item = self.item(f);
+        let mut schema = if f.repeated {
+            json!({ "type": "array", "items": item })
+        } else {
+            item
+        };
+        if f.optional {
+            schema = nullable(schema);
+        }
+        schema
+    }
+
+    /// The schema of one value of a field: its type, the rules as constraints.
+    fn item(&mut self, f: &Field) -> Value {
         let mut item = self.scalar(&f.ty);
+        // An empty text is let through (see `field_checks`).
+        let blank = f.optional || f.lenient;
         for rule in &f.rules {
             match rule {
                 Rule::Length { min, max } => {
@@ -199,17 +238,87 @@ impl Schemas {
                         spaced(r"([A-Za-z]\s*){2}([0-9A-Za-z]\s*){2,13}", f.optional).into();
                     item["description"] = "An intra-community VAT number: a country code of two letters, then 2 to 13 letters or digits, spaces ignored.".into();
                 }
+                Rule::Date { min, max } => {
+                    item["format"] = "date".into();
+                    let from = min.iter().map(|d| format!("from {d}"));
+                    let to = max.iter().map(|d| format!("up to {d}"));
+                    let bounds: Vec<String> = from.chain(to).collect();
+                    if !bounds.is_empty() {
+                        item["description"] = format!("A date {}.", bounds.join(" ")).into();
+                    }
+                }
+                Rule::OneOf { values, list } => {
+                    let mut all: Vec<&str> = values.iter().map(String::as_str).collect();
+                    match list {
+                        Some(KnownList::Currencies) => {
+                            item["description"] = "A currency code of ISO 4217.".into();
+                            all.extend(crate::currencies::CURRENCIES);
+                        }
+                        // Several hundred names, that change with the versions of the database: not written out.
+                        Some(KnownList::TimeZones) => {
+                            item["description"] =
+                                "A time zone of the IANA database, such as `Europe/Paris`.".into();
+                        }
+                        None => {}
+                    }
+                    if !all.is_empty() {
+                        if blank {
+                            all.push("");
+                        }
+                        item["enum"] = json!(all);
+                    }
+                }
+                Rule::Range {
+                    min,
+                    max,
+                    exclusive_min,
+                    exclusive_max,
+                    max_decimals,
+                } => {
+                    for (bound, exclusive, open, closed) in [
+                        (min, exclusive_min, "exclusiveMinimum", "minimum"),
+                        (max, exclusive_max, "exclusiveMaximum", "maximum"),
+                    ] {
+                        if let Some(n) = bound {
+                            item[if *exclusive { open } else { closed }] = json!(n);
+                        }
+                    }
+                    // Not `multipleOf`: 0.07 is not a multiple of 0.01 for most validators.
+                    if let Some(n) = max_decimals {
+                        item["description"] = format!("Decimals: {n} at most.").into();
+                    }
+                }
+                Rule::Pattern { pattern } => {
+                    let or_empty = if blank { "?" } else { "" };
+                    let whole = format!("^(?:{pattern}){or_empty}$");
+                    // What only this engine reads (`(?i)`, `(?P<name>`, `\\A`) would be a wrong expression elsewhere.
+                    let shared = !pattern.replace("(?:", "").contains("(?")
+                        && !["\\A", "\\z", "[[:", "&&", "\\x{"]
+                            .iter()
+                            .any(|own| pattern.contains(own));
+                    if shared {
+                        item["pattern"] = whole.into();
+                    } else {
+                        item["description"] =
+                            format!("Matches the regular expression `{whole}` (syntax of the Rust crate `regex`).").into();
+                    }
+                }
+                Rule::Gtin => {
+                    item["pattern"] = spaced(r"([0-9]\s*){8}|([0-9]\s*){12,14}", blank).into();
+                    item["description"] = "The number of a bar code (EAN-8, UPC-A, EAN-13, GTIN-14) with its check digit, spaces ignored.".into();
+                }
             }
         }
-        let mut schema = if f.repeated {
-            json!({ "type": "array", "items": item })
-        } else {
-            item
-        };
-        if f.optional {
-            schema = nullable(schema);
+        if !f.normalize.is_empty() {
+            let how: Vec<&str> = f.normalize.iter().map(|n| n.as_str()).collect();
+            let before = item["description"].as_str().unwrap_or_default().to_string();
+            let text = format!(
+                "{before} Normalized before it is checked: {}.",
+                how.join(", ")
+            );
+            item["description"] = text.trim().into();
         }
-        schema
+        item
     }
 
     fn scalar(&mut self, ty: &FieldType) -> Value {
@@ -247,6 +356,9 @@ fn nullable(schema: Value) -> Value {
         Some(ty) if schema.get("$ref").is_none() => {
             let mut schema = schema;
             schema["type"] = json!([ty, "null"]);
+            if let Some(values) = schema.get_mut("enum").and_then(Value::as_array_mut) {
+                values.push(Value::Null);
+            }
             schema
         }
         _ => json!({ "anyOf": [schema, { "type": "null" }] }),
@@ -480,7 +592,11 @@ fn operation(
         let mut schema = schemas.field(f);
         // The place of a parameter says whether it is optional: `null` has no form there.
         if f.optional {
-            schema = schemas.scalar(&f.ty);
+            schema = if project.names_refused_fields() {
+                schemas.item(f)
+            } else {
+                schemas.scalar(&f.ty)
+            };
         }
         let mut parameter = json!({
             "name": name,

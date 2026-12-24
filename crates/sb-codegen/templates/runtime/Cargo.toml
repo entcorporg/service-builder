@@ -27,6 +27,7 @@ sha1.workspace = true
 zxcvbn = { workspace = true, optional = true }
 ammonia = { workspace = true, optional = true }
 sqids = { workspace = true, optional = true }
+regex = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
 webauthn-rs = { workspace = true, optional = true }
 webauthn-authenticator-rs = { workspace = true, optional = true }
@@ -53,6 +54,8 @@ html = ["dep:ammonia"]
 short-id = ["dep:sqids"]
 # Calendar arithmetic in a time zone (`localDate`, `startOfDay`, `addMonths`...) brings Jiff and the bundled zones in.
 time-zones = ["dep:jiff"]
+# A `pattern` rule brings the regular expressions in: only the services that receive a field that has one build them.
+patterns = ["dep:regex"]
 # Passkeys bring OpenSSL in: only the services that have a passkey step turn this on.
 webauthn = ["dep:webauthn-rs"]
 # The tests of the passkeys, against a software authenticator.

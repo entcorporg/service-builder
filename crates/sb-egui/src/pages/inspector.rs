@@ -166,8 +166,70 @@ fn project(app: &mut App, ui: &mut Ui) {
         app.edit(|p| p.openapi.path = v);
     }
 
+    refused_fields(app, ui);
     metrics(app, ui);
     fragments(app, ui, None);
+}
+
+/// How the services say that a field of a request is refused.
+fn refused_fields(app: &mut App, ui: &mut Ui) {
+    use sb_model::Language;
+    const NONE: &str = "Non réglée";
+    const FR: &str = "Français";
+    const EN: &str = "Anglais";
+    separator(ui);
+    let now = app.project().validation.clone();
+    let (language, warn) = section(
+        ui,
+        "Champs refusés",
+        "publish",
+        |_| {},
+        |ui| {
+            let language = field(
+                ui,
+                "Langue",
+                "La langue des messages des règles de champ. La réponse 400 donne alors aussi chaque champ refusé (chemin, règle, paramètres) à côté de « error ». Non réglée, un projet qui n’emploie que les premières règles garde ses réponses en anglais.",
+                |ui| {
+                    let shown = match now.language {
+                        None => NONE,
+                        Some(Language::Fr) => FR,
+                        Some(Language::En) => EN,
+                    };
+                    choice(
+                        ui,
+                        "refused-language",
+                        &[NONE, FR, EN].map(String::from),
+                        shown,
+                    )
+                },
+            );
+            let warn = field(
+                ui,
+                "Textes",
+                "Signale dans les problèmes les champs texte reçus par une route sans longueur maximale.",
+                |ui| {
+                    crate::widgets::check(
+                        ui,
+                        now.warn_unbounded_text,
+                        "Avertir d’un texte sans longueur maximale",
+                    )
+                },
+            );
+            (language, warn)
+        },
+    );
+    if let Some(v) = language {
+        app.edit(|p| {
+            p.validation.language = match v.as_str() {
+                FR => Some(Language::Fr),
+                EN => Some(Language::En),
+                _ => None,
+            }
+        });
+    }
+    if let Some(v) = warn {
+        app.edit(|p| p.validation.warn_unbounded_text = v);
+    }
 }
 
 /// Where the measures of the steps go: the exporters of the project, each one ticked or not.

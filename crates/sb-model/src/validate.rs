@@ -51,6 +51,124 @@ pub fn error_code_problem(code: &str) -> Option<String> {
     (!ok).then(|| format!("`{code}` is not an error code: letters, digits and `_`, starting with a letter, 64 characters at most (e.g. STOCK_INSUFFISANT)"))
 }
 
+/// Whether a text is a day that exists, written `YYYY-MM-DD`: what the `date` rule of the services accepts.
+pub fn is_date(text: &str) -> bool {
+    text.len() == 10
+        && text.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+        && !text.starts_with("0000")
+        && text.parse::<jiff::civil::Date>().is_ok()
+}
+
+/// Why nothing (or everything) would pass a rule, with the code of the error.
+fn rule_problem(rule: &Rule, ty: &FieldType) -> Option<(&'static str, String)> {
+    match rule {
+        Rule::Date { min, max } => {
+            let bad = [min, max].into_iter().flatten().find(|d| !is_date(d));
+            if let Some(d) = bad {
+                return Some(("E_RULE_DATE", format!("`{d}` is not a date (YYYY-MM-DD)")));
+            }
+            match (min, max) {
+                (Some(min), Some(max)) if min > max => {
+                    Some(("E_RULE_DATE", format!("no date is between {min} and {max}")))
+                }
+                _ => None,
+            }
+        }
+        Rule::OneOf { values, list } => {
+            let why = if values.is_empty() == list.is_none() {
+                "a `oneOf` rule has either `values` or a `list` (currencies, timeZones)".to_string()
+            } else if values.iter().any(|v| v.trim().is_empty()) {
+                "a value of `oneOf` is empty".to_string()
+            } else {
+                let twice = values
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, v)| values[..i].contains(v).then_some(v))?;
+                format!("`{twice}` is twice in the values of `oneOf`")
+            };
+            Some(("E_RULE_ONE_OF", why))
+        }
+        Rule::Range {
+            min,
+            max,
+            exclusive_min,
+            exclusive_max,
+            max_decimals,
+        } => {
+            let whole = ty.is_integer();
+            let why = if min.is_none() && max.is_none() && max_decimals.is_none() {
+                "a `range` needs `min`, `max` or `maxDecimals`".to_string()
+            } else if (*exclusive_min && min.is_none()) || (*exclusive_max && max.is_none()) {
+                "a bound that is not set cannot be exclusive".to_string()
+            } else if whole && max_decimals.is_some() {
+                "`maxDecimals` is for float and double: an integer has none".to_string()
+            } else if whole
+                && [min, max]
+                    .into_iter()
+                    .flatten()
+                    .any(|n| n.as_i64().is_none())
+            {
+                "the bounds of an integer field are integers".to_string()
+            } else if max_decimals.is_some_and(|d| d > 15) {
+                "`maxDecimals` is at most 15: a double holds no more".to_string()
+            } else if let (Some(lo), Some(hi)) = (min, max) {
+                let strict = *exclusive_min || *exclusive_max;
+                let empty = match (lo.as_i64(), hi.as_i64()) {
+                    (Some(lo), Some(hi)) if whole => {
+                        let gap = i64::from(*exclusive_min) + i64::from(*exclusive_max);
+                        lo.checked_add(gap).is_none_or(|lo| lo > hi)
+                    }
+                    _ => {
+                        let (lo, hi) = (lo.as_f64(), hi.as_f64());
+                        lo > hi || (strict && lo == hi)
+                    }
+                };
+                if !empty {
+                    return None;
+                }
+                format!("no number is between {lo} and {hi}")
+            } else {
+                return None;
+            };
+            Some(("E_RULE_RANGE", why))
+        }
+        Rule::Pattern { pattern } => {
+            let why = if pattern.is_empty() {
+                "the regular expression is empty".to_string()
+            } else if pattern.chars().count() > MAX_PATTERN_CHARS {
+                format!("the regular expression is longer than {MAX_PATTERN_CHARS} characters")
+            } else {
+                // Alone first: `a)(b` only makes sense once wrapped.
+                let compile = |text: &str| {
+                    regex::RegexBuilder::new(text)
+                        .size_limit(MAX_PATTERN_BYTES)
+                        .build()
+                };
+                let error = compile(pattern).and_then(|_| compile(&whole_pattern(pattern)));
+                match error {
+                    Ok(_) => return None,
+                    Err(regex::Error::CompiledTooBig(_)) => {
+                        "the regular expression is too large once compiled: shorten its repetitions"
+                            .to_string()
+                    }
+                    Err(e) => format!(
+                        "not a regular expression this rule can run (no look-around, no back-reference): {}",
+                        e.to_string().lines().last().unwrap_or_default()
+                    ),
+                }
+            };
+            Some(("E_RULE_PATTERN", why))
+        }
+        _ => None,
+    }
+}
+
 pub fn has_errors(diagnostics: &[Diagnostic]) -> bool {
     diagnostics.iter().any(|d| d.severity == Severity::Error)
 }
@@ -66,6 +184,7 @@ pub fn validate(project: &Project) -> Vec<Diagnostic> {
     c.project();
     c.messages();
     c.unused_rules();
+    c.unbounded_text();
     c.unused_sources();
     c.topics();
     c.services();
@@ -398,14 +517,50 @@ impl<'a> Checker<'a> {
     fn unused_rules(&mut self) {
         let received = self.project.received_schemas();
         for (i, m) in self.project.messages.iter().enumerate() {
-            let has_rules = m.fields.iter().any(|f| !f.rules.is_empty());
-            if has_rules && m.kind == MessageKind::Api && !received.contains(m.name.as_str()) {
+            let has_rules = m.fields.iter().any(Field::is_checked);
+            let by = match m.kind {
+                MessageKind::Api => "route",
+                MessageKind::Proto => "RPC",
+                _ => continue,
+            };
+            if has_rules && !received.contains(m.name.as_str()) {
                 self.warn(
                     "W_RULE_UNUSED",
                     format!("/messages/{i}"),
                     format!(
-                        "the rules of `{}` are never checked: no route receives it, directly or inside another schema",
+                        "the rules of `{}` are never checked: no {by} receives it, directly or inside another schema",
                         m.name
+                    ),
+                );
+            }
+        }
+    }
+
+    /// The texts a client can send as long as it likes, when the project asks for it: one warning per schema, which names them.
+    fn unbounded_text(&mut self) {
+        if !self.project.validation.warn_unbounded_text {
+            return;
+        }
+        let received = self.project.received_schemas();
+        for (i, m) in self.project.messages.iter().enumerate() {
+            if m.kind != MessageKind::Api || !received.contains(m.name.as_str()) {
+                continue;
+            }
+            let open: Vec<String> = m
+                .fields
+                .iter()
+                .filter(|f| f.ty == FieldType::String && f.source.is_none())
+                .filter(|f| !f.rules.iter().any(Rule::bounds_length))
+                .map(|f| format!("`{}`", f.name))
+                .collect();
+            if !open.is_empty() {
+                self.warn(
+                    "W_TEXT_UNBOUNDED",
+                    format!("/messages/{i}"),
+                    format!(
+                        "`{}` takes texts of any length: {} (add a `length` rule)",
+                        m.name,
+                        open.join(", ")
                     ),
                 );
             }
@@ -1035,33 +1190,64 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The rules of a field: only on the text fields of API schemas (the ones a route reads from a request), each
-    /// kind once, and a length that can be satisfied.
+    /// The rules of a field: only on what a request carries (API schemas for the routes, proto schemas for the RPCs), on a
+    /// type they apply to, each kind once, and rules that a value can satisfy.
     fn field_rules(&mut self, m: &Message, f: &Field, fp: &str) {
-        if f.rules.is_empty() {
+        self.rule_messages(f, fp);
+        if !f.is_checked() {
             return;
         }
         let rp = format!("{fp}/rules");
-        if m.kind != MessageKind::Api {
+        if !matches!(m.kind, MessageKind::Api | MessageKind::Proto) {
             self.error(
                 "E_RULE_KIND",
                 &rp,
                 format!(
-                    "field `{}` has rules, but `{}` is {}: only API schemas are checked, when a route receives them",
+                    "field `{}` has rules, but `{}` is {}: only what a route or an RPC receives is checked (API and proto schemas)",
                     f.name,
                     m.name,
                     kind_label(m.kind)
                 ),
             );
-        } else if !matches!(f.ty, FieldType::String | FieldType::Uuid) {
+        } else if let Some(rule) = f.rules.iter().find(|r| !r.applies_to(&f.ty)) {
             self.error(
                 "E_RULE_TYPE",
                 &rp,
                 format!(
-                    "field `{}` has rules, which only apply to text (string or uuid)",
-                    f.name
+                    "field `{}` cannot have the rule `{}`, which only applies to {}",
+                    f.name,
+                    rule.kind(),
+                    if matches!(rule, Rule::Range { .. }) {
+                        "numbers (int32, int64, float or double)"
+                    } else {
+                        "text (string or uuid)"
+                    }
                 ),
             );
+        }
+        if !f.normalize.is_empty() {
+            let np = format!("{fp}/normalize");
+            let has = |n| f.normalize.iter().filter(|x| **x == n).count();
+            if !matches!(f.ty, FieldType::String | FieldType::Uuid) {
+                self.error(
+                    "E_NORMALIZE",
+                    &np,
+                    format!(
+                        "field `{}` is not a text: there is nothing to normalize",
+                        f.name
+                    ),
+                );
+            } else if has(Normalize::Upper) + has(Normalize::Lower) > 1 || has(Normalize::Trim) > 1
+            {
+                self.error(
+                    "E_NORMALIZE",
+                    &np,
+                    format!(
+                        "field `{}`: `trim` once, and either `upper` or `lower`",
+                        f.name
+                    ),
+                );
+            }
         }
         let mut kinds = HashSet::new();
         for (i, rule) in f.rules.iter().enumerate() {
@@ -1079,6 +1265,30 @@ impl<'a> Checker<'a> {
                     "E_RULE_LENGTH",
                     format!("{rp}/{i}"),
                     format!("a length between {min} and {max} characters cannot be satisfied"),
+                );
+            }
+            if let Some((code, why)) = rule_problem(rule, &f.ty) {
+                self.error(code, format!("{rp}/{i}"), why);
+            }
+        }
+    }
+
+    /// A message of its own is for a rule the field has, or for its absence.
+    fn rule_messages(&mut self, f: &Field, fp: &str) {
+        for (rule, text) in &f.rule_messages {
+            let known = rule == "required" || f.rules.iter().any(|r| r.kind() == rule);
+            if !known || text.trim().is_empty() {
+                self.error(
+                    "E_RULE_MESSAGE",
+                    format!("{fp}/ruleMessages"),
+                    if known {
+                        format!("field `{}`: the message of `{rule}` is empty", f.name)
+                    } else {
+                        format!(
+                            "field `{}` has a message for `{rule}`, which is not one of its rules (nor `required`)",
+                            f.name
+                        )
+                    },
                 );
             }
         }
@@ -12867,7 +13077,7 @@ mod tests {
             .iter_mut()
             .find(|m| m.name == "SignupBody")
             .unwrap()
-            .kind = MessageKind::Proto;
+            .kind = MessageKind::Event;
         assert!(
             errors(&p).contains(&"E_RULE_KIND".to_string()),
             "{:?}",
@@ -12889,6 +13099,202 @@ mod tests {
         let mut p = with_signup();
         field_of(&mut p, "SignupBody", "password").rules = vec![Rule::Length { min: 0, max: 5 }];
         assert!(errors(&p).is_empty());
+    }
+
+    fn on(ty: FieldType, rule: serde_json::Value) -> Vec<String> {
+        let mut p = with_signup();
+        let f = field_of(&mut p, "SignupBody", "password");
+        f.ty = ty;
+        f.rules = vec![serde_json::from_value(rule).unwrap()];
+        errors(&p)
+            .into_iter()
+            .filter(|c| c.starts_with("E_RULE"))
+            .collect()
+    }
+
+    #[test]
+    fn a_rule_nothing_could_pass_is_refused() {
+        use serde_json::json;
+        let text = |rule| on(FieldType::String, rule);
+        let ok: Vec<String> = vec![];
+        for rule in [
+            json!({"rule": "date"}),
+            json!({"rule": "date", "min": "2024-02-29", "max": "2030-12-31"}),
+            json!({"rule": "oneOf", "values": ["a", "b"]}),
+            json!({"rule": "oneOf", "list": "currencies"}),
+            json!({"rule": "pattern", "pattern": "[A-Z]{2}|[0-9]+"}),
+            json!({"rule": "gtin"}),
+        ] {
+            assert_eq!(text(rule.clone()), ok, "{rule}");
+        }
+        for (rule, code) in [
+            (json!({"rule": "date", "min": "2023-02-29"}), "E_RULE_DATE"),
+            (json!({"rule": "date", "min": "2024-1-1"}), "E_RULE_DATE"),
+            (
+                json!({"rule": "date", "min": "2025-01-02", "max": "2025-01-01"}),
+                "E_RULE_DATE",
+            ),
+            (json!({"rule": "oneOf"}), "E_RULE_ONE_OF"),
+            (
+                json!({"rule": "oneOf", "values": ["a"], "list": "timeZones"}),
+                "E_RULE_ONE_OF",
+            ),
+            (
+                json!({"rule": "oneOf", "values": ["a", "a"]}),
+                "E_RULE_ONE_OF",
+            ),
+            (json!({"rule": "oneOf", "values": [""]}), "E_RULE_ONE_OF"),
+            (json!({"rule": "pattern", "pattern": ""}), "E_RULE_PATTERN"),
+            (
+                json!({"rule": "pattern", "pattern": "a)(b"}),
+                "E_RULE_PATTERN",
+            ),
+            (
+                json!({"rule": "pattern", "pattern": "(?=a)b"}),
+                "E_RULE_PATTERN",
+            ),
+            (
+                json!({"rule": "pattern", "pattern": "(\\w{500}){500}"}),
+                "E_RULE_PATTERN",
+            ),
+            (
+                json!({"rule": "pattern", "pattern": "a".repeat(501)}),
+                "E_RULE_PATTERN",
+            ),
+            (json!({"rule": "range", "min": 1}), "E_RULE_TYPE"),
+        ] {
+            assert_eq!(text(rule.clone()), [code], "{rule}");
+        }
+        for (ty, rule, code) in [
+            (
+                FieldType::Int32,
+                json!({"rule": "range", "min": 1, "max": 1}),
+                None,
+            ),
+            (
+                FieldType::Double,
+                json!({"rule": "range", "min": 0, "exclusiveMin": true, "maxDecimals": 3}),
+                None,
+            ),
+            (
+                FieldType::Double,
+                json!({"rule": "range", "min": 0.5, "max": 0.7}),
+                None,
+            ),
+            (
+                FieldType::Int64,
+                json!({"rule": "range"}),
+                Some("E_RULE_RANGE"),
+            ),
+            (
+                FieldType::Int64,
+                json!({"rule": "range", "min": 1.5}),
+                Some("E_RULE_RANGE"),
+            ),
+            (
+                FieldType::Int64,
+                json!({"rule": "range", "min": 1, "maxDecimals": 2}),
+                Some("E_RULE_RANGE"),
+            ),
+            (
+                FieldType::Int64,
+                json!({"rule": "range", "min": 1, "max": 2, "exclusiveMin": true, "exclusiveMax": true}),
+                Some("E_RULE_RANGE"),
+            ),
+            (
+                FieldType::Double,
+                json!({"rule": "range", "min": 1, "max": 1, "exclusiveMax": true}),
+                Some("E_RULE_RANGE"),
+            ),
+            (
+                FieldType::Double,
+                json!({"rule": "range", "max": 1, "exclusiveMin": true}),
+                Some("E_RULE_RANGE"),
+            ),
+            (
+                FieldType::Int32,
+                json!({"rule": "gtin"}),
+                Some("E_RULE_TYPE"),
+            ),
+        ] {
+            let found = on(ty, rule.clone());
+            assert_eq!(found.first().map(String::as_str), code, "{rule}");
+        }
+    }
+
+    #[test]
+    fn a_text_is_normalized_one_way_and_a_message_is_for_a_rule_of_the_field() {
+        let normalized = |ty: FieldType, how: Vec<Normalize>| {
+            let mut p = with_signup();
+            let f = field_of(&mut p, "SignupBody", "password");
+            f.rules.clear();
+            f.ty = ty;
+            f.normalize = how;
+            errors(&p).contains(&"E_NORMALIZE".to_string())
+        };
+        assert!(!normalized(
+            FieldType::String,
+            vec![Normalize::Trim, Normalize::Upper]
+        ));
+        assert!(normalized(
+            FieldType::String,
+            vec![Normalize::Lower, Normalize::Upper]
+        ));
+        assert!(normalized(FieldType::Int32, vec![Normalize::Trim]));
+
+        for (rule, text, ok) in [
+            ("length", "Trop court", true),
+            ("required", "Obligatoire", true),
+            ("email", "Pas une règle du champ", false),
+            ("length", " ", false),
+        ] {
+            let mut p = with_signup();
+            field_of(&mut p, "SignupBody", "password").rule_messages =
+                [(rule.to_string(), text.to_string())].into();
+            let refused = errors(&p).contains(&"E_RULE_MESSAGE".to_string());
+            assert_eq!(refused, !ok, "{rule}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_text_without_a_longest_length_is_a_warning_only_when_asked_for() {
+        let warned = |p: &Project| -> Vec<String> {
+            validate(p)
+                .into_iter()
+                .filter(|d| d.code == "W_TEXT_UNBOUNDED")
+                .map(|d| d.message)
+                .collect()
+        };
+        let mut p = with_signup();
+        field_of(&mut p, "SignupBody", "password").rules.clear();
+        assert!(warned(&p).is_empty());
+        p.validation.warn_unbounded_text = true;
+        let found = warned(&p);
+        let of_signup = found.iter().find(|m| m.contains("SignupBody")).unwrap();
+        assert!(of_signup.contains("`password`"), "{of_signup}");
+        assert!(!of_signup.contains("`email`"), "{of_signup}");
+        // What an answer carries is the service's own.
+        assert!(!found.iter().any(|m| m.contains("SignupAck")), "{found:?}");
+    }
+
+    #[test]
+    fn a_project_that_uses_nothing_new_keeps_its_answers() {
+        let p = with_signup();
+        assert!(!p.names_refused_fields());
+        // Neither setting is written in a project that does not have it.
+        let json = serde_json::to_string(&p).unwrap();
+        for key in ["\"validation\"", "\"normalize\"", "\"ruleMessages\""] {
+            assert!(!json.contains(key), "{key}");
+        }
+        let mut told = p.clone();
+        told.validation.language = Some(Language::Fr);
+        assert!(told.names_refused_fields());
+        let mut newer = p.clone();
+        field_of(&mut newer, "SignupBody", "password").rules = vec![Rule::Gtin];
+        assert!(newer.names_refused_fields());
+        let mut only_warned = p;
+        only_warned.validation.warn_unbounded_text = true;
+        assert!(!only_warned.names_refused_fields());
     }
 
     #[test]

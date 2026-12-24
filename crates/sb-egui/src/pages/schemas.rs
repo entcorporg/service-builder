@@ -4,7 +4,9 @@
 use eframe::egui::{self, Frame, Margin, RichText, Stroke, Ui, Vec2};
 use sb_app::rename;
 use sb_model::names::{is_pascal_ident, is_snake_ident, pascal};
-use sb_model::{Field, FieldType, Message, MessageKind, Project, RequestSource, Rule};
+use sb_model::{
+    Field, FieldType, KnownList, Message, MessageKind, Normalize, Project, RequestSource, Rule,
+};
 
 use super::canvas::{Sel, select};
 use super::common::{
@@ -137,7 +139,63 @@ fn next_tag(m: &Message) -> u32 {
 }
 
 /// A change of the rules of a field.
-type RulesChange = Box<dyn FnOnce(&mut Vec<Rule>)>;
+type RulesChange = Box<dyn FnOnce(&mut Field)>;
+
+/// A bound of a `range` as it is typed: `1`, `0.5`, `0,5`.
+fn bound(text: &str) -> Option<serde_json::Number> {
+    serde_json::from_str(&text.trim().replace(',', ".")).ok()
+}
+
+/// The rules a field can start with, by the name the list shows.
+fn starting_rules(ty: &FieldType) -> Vec<(&'static str, Rule)> {
+    [
+        ("Longueur", Rule::Length { min: 1, max: 128 }),
+        ("E-mail", Rule::Email),
+        ("SIREN", Rule::Siren),
+        ("SIRET", Rule::Siret),
+        ("N° de TVA", Rule::VatNumber),
+        (
+            "Date",
+            Rule::Date {
+                min: None,
+                max: None,
+            },
+        ),
+        (
+            "Liste de valeurs",
+            Rule::OneOf {
+                values: vec!["valeur".into()],
+                list: None,
+            },
+        ),
+        (
+            "Bornes",
+            Rule::Range {
+                min: Some(0.into()),
+                max: None,
+                exclusive_min: false,
+                exclusive_max: false,
+                max_decimals: None,
+            },
+        ),
+        (
+            "Motif",
+            Rule::Pattern {
+                pattern: "[A-Z0-9]+".into(),
+            },
+        ),
+        ("Code-barres (GTIN)", Rule::Gtin),
+    ]
+    .into_iter()
+    .filter(|(_, r)| r.applies_to(ty))
+    .collect()
+}
+
+const NORMALIZED: [(&str, Normalize); 3] = [
+    ("sans espaces autour", Normalize::Trim),
+    ("en majuscules", Normalize::Upper),
+    ("en minuscules", Normalize::Lower),
+];
 
 fn is_text(ty: &FieldType) -> bool {
     matches!(ty, FieldType::String | FieldType::Uuid)
@@ -514,8 +572,13 @@ fn field_row(
                         if matches!(x.ty, FieldType::Message { .. }) {
                             x.optional = false;
                         }
+                        let ty = x.ty.clone();
+                        x.rules.retain(|r| r.applies_to(&ty));
+                        let left: Vec<&str> = x.rules.iter().map(Rule::kind).collect();
+                        x.rule_messages
+                            .retain(|k, _| k == "required" || left.contains(&k.as_str()));
                         if !is_text(&x.ty) {
-                            x.rules.clear();
+                            x.normalize.clear();
                             x.source = None;
                         }
                     });
@@ -524,15 +587,25 @@ fn field_row(
             });
         });
     });
-    if m.kind == MessageKind::Api && is_text(&f.ty) {
+    // What an RPC receives has rules too.
+    let called = project
+        .services
+        .iter()
+        .flat_map(|s| &s.rpcs)
+        .any(|r| r.request == m.name);
+    let ruled = is_text(&f.ty) || f.ty.is_number();
+    if m.kind == MessageKind::Proto && ruled && ((top && called) || f.is_checked()) {
+        rules_row(app, ui, &m.name, index, f);
+    }
+    if m.kind == MessageKind::Api && ruled {
         // Sources and rules are about what a route receives: a schema that is only an answer has neither.
         let routes = || project.services.iter().flat_map(|s| &s.routes);
         let received = routes().any(|r| r.request == m.name);
         let only_answer = top && !received && routes().any(|r| r.response == m.name);
-        if top && (received || f.source.is_some()) && !f.repeated && !f.optional {
+        if top && is_text(&f.ty) && (received || f.source.is_some()) && !f.repeated && !f.optional {
             source_row(app, ui, project, &m.name, index, f);
         }
-        if !only_answer || !f.rules.is_empty() {
+        if !only_answer || f.is_checked() {
             rules_row(app, ui, &m.name, index, f);
         }
     }
@@ -618,7 +691,7 @@ fn source_row(
     });
 }
 
-/// What a request must satisfy, checked before any step runs (text fields of API schemas).
+/// What a request must satisfy, checked before any step runs, and what is done to a text before that.
 fn rules_row(app: &mut App, ui: &mut Ui, message: &str, index: usize, f: &Field) {
     let mut pending: Option<RulesChange> = None;
     ui.horizontal_wrapped(|ui| {
@@ -630,6 +703,38 @@ fn rules_row(app: &mut App, ui: &mut Ui, message: &str, index: usize, f: &Field)
                 .extra_letter_spacing(0.7)
                 .color(FAINT),
         );
+        // A short entry inside a rule, applied when it is left.
+        let short = |ui: &mut Ui, what: &str, width: f32, value: &str, hint: &str| {
+            ui.allocate_ui(Vec2::new(width, 22.0), |ui| {
+                commit_entry(ui, (what, message, index), value, true, hint, true)
+            })
+            .inner
+        };
+        for (label, n) in NORMALIZED {
+            if !f.normalize.contains(&n) {
+                continue;
+            }
+            Frame::new()
+                .fill(PANEL2)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(6)
+                .inner_margin(Margin {
+                    left: 8,
+                    right: 2,
+                    top: 2,
+                    bottom: 2,
+                })
+                .show(ui, |ui| {
+                    ui.label(RichText::new(label).size(SM)).on_hover_text(
+                        "Fait avant de vérifier les règles : les étapes reçoivent le texte ainsi.",
+                    );
+                    if icon_btn(ui, "x", &format!("Ne plus mettre {} {label}", f.name), false)
+                        .clicked()
+                    {
+                        pending = Some(Box::new(move |x| x.normalize.retain(|y| *y != n)));
+                    }
+                });
+        }
         for (i, r) in f.rules.iter().enumerate() {
             Frame::new()
                 .fill(PANEL2)
@@ -659,8 +764,8 @@ fn rules_row(app: &mut App, ui: &mut Ui, message: &str, index: usize, f: &Field)
                                 })
                                 .inner
                             {
-                                pending = Some(Box::new(move |rules| {
-                                    rules[i] = Rule::Length { min: v as u32, max };
+                                pending = Some(Box::new(move |x| {
+                                    x.rules[i] = Rule::Length { min: v as u32, max };
                                 }));
                             }
                             ui.label(RichText::new("à").size(SM));
@@ -676,8 +781,8 @@ fn rules_row(app: &mut App, ui: &mut Ui, message: &str, index: usize, f: &Field)
                                 })
                                 .inner
                             {
-                                pending = Some(Box::new(move |rules| {
-                                    rules[i] = Rule::Length { min, max: v as u32 };
+                                pending = Some(Box::new(move |x| {
+                                    x.rules[i] = Rule::Length { min, max: v as u32 };
                                 }));
                             }
                             ui.label(RichText::new("car.").font(mono(XS)).color(FAINT));
@@ -694,6 +799,161 @@ fn rules_row(app: &mut App, ui: &mut Ui, message: &str, index: usize, f: &Field)
                         Rule::VatNumber => {
                             ui.label(RichText::new("N° de TVA").size(SM));
                         }
+                        Rule::Gtin => {
+                            ui.label(RichText::new("Code-barres (GTIN)").size(SM));
+                        }
+                        Rule::Date { min, max } => {
+                            let (min, max) = (min.clone(), max.clone());
+                            let text = |v: String| Some(v).filter(|v| !v.is_empty());
+                            ui.label(RichText::new("date du").size(SM));
+                            let lo = min.as_deref().unwrap_or_default();
+                            if let Some(v) = short(ui, "rule-from", 92.0, lo, "AAAA-MM-JJ") {
+                                let max = max.clone();
+                                pending = Some(Box::new(move |x| {
+                                    x.rules[i] = Rule::Date { min: text(v), max };
+                                }));
+                            }
+                            ui.label(RichText::new("au").size(SM));
+                            let hi = max.as_deref().unwrap_or_default();
+                            if let Some(v) = short(ui, "rule-to", 92.0, hi, "AAAA-MM-JJ") {
+                                pending = Some(Box::new(move |x| {
+                                    x.rules[i] = Rule::Date { min, max: text(v) };
+                                }));
+                            }
+                        }
+                        Rule::OneOf { values, list } => {
+                            const OWN: &str = "valeurs";
+                            const CURRENCIES: &str = "devises";
+                            const ZONES: &str = "fuseaux";
+                            ui.label(RichText::new("parmi").size(SM));
+                            let now = match list {
+                                None => OWN,
+                                Some(KnownList::Currencies) => CURRENCIES,
+                                Some(KnownList::TimeZones) => ZONES,
+                            };
+                            let options = [OWN, CURRENCIES, ZONES].map(String::from);
+                            if let Some(v) = ui
+                                .allocate_ui(Vec2::new(92.0, 24.0), |ui| {
+                                    choice(ui, ("rule-list", message, index), &options, now)
+                                })
+                                .inner
+                            {
+                                let list = match v.as_str() {
+                                    CURRENCIES => Some(KnownList::Currencies),
+                                    ZONES => Some(KnownList::TimeZones),
+                                    _ => None,
+                                };
+                                let values = match list {
+                                    None => vec!["valeur".to_string()],
+                                    Some(_) => vec![],
+                                };
+                                pending = Some(Box::new(move |x| {
+                                    x.rules[i] = Rule::OneOf { values, list };
+                                }));
+                            }
+                            if list.is_none()
+                                && let Some(v) =
+                                    short(ui, "rule-values", 170.0, &values.join(", "), "a, b, c")
+                            {
+                                let values = v
+                                    .split(',')
+                                    .map(|v| v.trim().to_string())
+                                    .filter(|v| !v.is_empty())
+                                    .collect();
+                                pending = Some(Box::new(move |x| {
+                                    x.rules[i] = Rule::OneOf { values, list: None };
+                                }));
+                            }
+                        }
+                        Rule::Range {
+                            min,
+                            max,
+                            exclusive_min,
+                            exclusive_max,
+                            max_decimals,
+                        } => {
+                            // Every change starts from the rule as it is.
+                            let mut next = r.clone();
+                            let mut changed = false;
+                            for (what, sign, open, bound_now, strict) in [
+                                ("rule-min", "≥", ">", min, exclusive_min),
+                                ("rule-max", "≤", "<", max, exclusive_max),
+                            ] {
+                                let low = what == "rule-min";
+                                let shown = if *strict { open } else { sign };
+                                if ui
+                                    .button(RichText::new(shown).size(SM))
+                                    .on_hover_text("Borne comprise ou exclue")
+                                    .clicked()
+                                    && bound_now.is_some()
+                                    && let Rule::Range {
+                                        exclusive_min,
+                                        exclusive_max,
+                                        ..
+                                    } = &mut next
+                                {
+                                    let side = if low { exclusive_min } else { exclusive_max };
+                                    *side = !*side;
+                                    changed = true;
+                                }
+                                let text =
+                                    bound_now.as_ref().map(ToString::to_string).unwrap_or_default();
+                                if let Some(v) = short(ui, what, 60.0, &text, "—")
+                                    && (v.is_empty() || bound(&v).is_some())
+                                    && let Rule::Range {
+                                        min,
+                                        max,
+                                        exclusive_min,
+                                        exclusive_max,
+                                        ..
+                                    } = &mut next
+                                {
+                                    let (side, strict) = if low {
+                                        (min, exclusive_min)
+                                    } else {
+                                        (max, exclusive_max)
+                                    };
+                                    *side = bound(&v);
+                                    *strict = *strict && side.is_some();
+                                    changed = true;
+                                }
+                            }
+                            if !f.ty.is_integer() {
+                                let text = max_decimals.map(|n| n.to_string()).unwrap_or_default();
+                                if let Some(v) = short(ui, "rule-decimals", 40.0, &text, "—")
+                                    && (v.is_empty() || v.parse::<u32>().is_ok())
+                                    && let Rule::Range { max_decimals, .. } = &mut next
+                                {
+                                    *max_decimals = v.parse().ok();
+                                    changed = true;
+                                }
+                                ui.label(RichText::new("décimales").font(mono(XS)).color(FAINT));
+                            }
+                            if changed {
+                                pending = Some(Box::new(move |x| x.rules[i] = next));
+                            }
+                        }
+                        Rule::Pattern { pattern } => {
+                            ui.label(RichText::new("motif").size(SM)).on_hover_text(
+                                "Une expression régulière que le texte entier doit suivre (sans ^ ni $).",
+                            );
+                            if let Some(v) = short(ui, "rule-pattern", 170.0, pattern, "[A-Z0-9]+") {
+                                pending = Some(Box::new(move |x| {
+                                    x.rules[i] = Rule::Pattern { pattern: v };
+                                }));
+                            }
+                        }
+                    }
+                    let kind = r.kind();
+                    let said = f.rule_messages.get(kind).map_or("", String::as_str);
+                    if let Some(v) = short(ui, &format!("rule-said-{kind}"), 120.0, said, "message…") {
+                        pending = Some(Box::new(move |x| {
+                            if v.is_empty() {
+                                x.rule_messages.remove(kind);
+                            } else {
+                                x.rule_messages.insert(kind.to_string(), v);
+                            }
+                        }));
                     }
                     if icon_btn(
                         ui,
@@ -703,40 +963,47 @@ fn rules_row(app: &mut App, ui: &mut Ui, message: &str, index: usize, f: &Field)
                     )
                     .clicked()
                     {
-                        pending = Some(Box::new(move |rules| {
-                            rules.remove(i);
+                        pending = Some(Box::new(move |x| {
+                            let gone = x.rules.remove(i);
+                            x.rule_messages.remove(gone.kind());
                         }));
                     }
                 });
         }
-        let left: Vec<(&str, Rule)> = [
-            ("Longueur", Rule::Length { min: 1, max: 128 }),
-            ("E-mail", Rule::Email),
-            ("SIREN", Rule::Siren),
-            ("SIRET", Rule::Siret),
-            ("N° de TVA", Rule::VatNumber),
-        ]
-        .into_iter()
-        .filter(|(_, r)| !f.rules.iter().any(|x| x.kind() == r.kind()))
-        .collect();
-        if !left.is_empty() {
+        let left: Vec<(&str, Rule)> = starting_rules(&f.ty)
+            .into_iter()
+            .filter(|(_, r)| !f.rules.iter().any(|x| x.kind() == r.kind()))
+            .collect();
+        // One case at most: the other one is offered once it is taken off.
+        let cased = f.normalize.iter().any(|n| *n != Normalize::Trim);
+        let texts: Vec<(&str, Normalize)> = NORMALIZED
+            .into_iter()
+            .filter(|(_, n)| is_text(&f.ty) && !f.normalize.contains(n))
+            .filter(|(_, n)| *n == Normalize::Trim || !cased)
+            .collect();
+        if !left.is_empty() || !texts.is_empty() {
             let prompt = "+ règle…".to_string();
             let mut options = vec![prompt.clone()];
             options.extend(left.iter().map(|(l, _)| (*l).to_string()));
+            options.extend(texts.iter().map(|(l, _)| (*l).to_string()));
             if let Some(v) = ui
                 .allocate_ui(Vec2::new(100.0, 24.0), |ui| {
                     choice(ui, ("rule-add", message, index), &options, &prompt)
                 })
                 .inner
-                && let Some((_, rule)) = left.iter().find(|(l, _)| *l == v)
             {
-                let rule = rule.clone();
-                pending = Some(Box::new(move |rules| rules.push(rule)));
+                if let Some((_, rule)) = left.iter().find(|(l, _)| *l == v) {
+                    let rule = rule.clone();
+                    pending = Some(Box::new(move |x| x.rules.push(rule)));
+                } else if let Some((_, n)) = texts.iter().find(|(l, _)| *l == v) {
+                    let n = *n;
+                    pending = Some(Box::new(move |x| x.normalize.push(n)));
+                }
             }
         }
     });
     if let Some(apply) = pending {
-        change(app, message, index, |x| apply(&mut x.rules));
+        change(app, message, index, apply);
     }
 }
 

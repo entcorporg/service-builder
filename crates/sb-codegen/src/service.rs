@@ -22,8 +22,8 @@ use sb_model::typing::{Literal, Scope, TypeRef};
 use sb_model::{Assignment, OnFail, PdfAlign, PdfFormat, PdfSeparatorKind, Weakness};
 use sb_model::{
     BodyFormat, CSV_MAX_BODY_BYTES, Column, ColumnType, CsvMode, DEFAULT_HTTP_PORT, Expr,
-    FieldType, HttpMethod, Message, Project, RequestSource, Rule, Service, SqlOp, Step, csv_list,
-    sql_row_name,
+    FieldType, HttpMethod, KnownList, Language, Message, Project, RequestSource, Rule, Service,
+    SqlOp, Step, csv_list, sql_row_name,
 };
 
 use crate::expr::{
@@ -302,8 +302,20 @@ fn cargo_toml(project: &Project, service: &Service) -> String {
     if service.uses_short_ids() {
         features.push("\"short-id\"");
     }
-    if service.uses_time_zones() {
+    let zones = |r: &Rule| {
+        matches!(
+            r,
+            Rule::OneOf {
+                list: Some(KnownList::TimeZones),
+                ..
+            }
+        )
+    };
+    if service.uses_time_zones() || project.receives_rule(service, zones) {
         features.push("\"time-zones\"");
+    }
+    if project.receives_rule(service, |r| matches!(r, Rule::Pattern { .. })) {
+        features.push("\"patterns\"");
     }
     if service.uses_pdf() {
         features.push("\"pdf\"");
@@ -1105,6 +1117,12 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
         c.line("/// The error of a call to `service`. One that did not reach it (stopped, restarting) is a 503 the client can try again;");
         c.line("/// what the service answered itself stays the error it is.");
         c.open("pub fn call_failed(service: &str, status: tonic::Status) -> anyhow::Error");
+        if project.names_refused_fields() {
+            c.line("// The fields it refused are told as they are: a 400 for a route, `invalid argument` for an RPC.");
+            c.open("if status.code() == tonic::Code::InvalidArgument && let Some(refused) = eda_runtime::fields::Refused::from_details(status.details())");
+            c.line("return refused.into();");
+            c.close();
+        }
         c.open("if status.code() == tonic::Code::Unavailable");
         c.line("let error = eda_runtime::resilience::unanswered(service, &status.to_string());");
         c.open("return match relayed_wait(&status)");
@@ -1128,6 +1146,11 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
         c.line("/// What an RPC of this service answers for the error of its flow: `unavailable` when a service it calls is not there, so");
         c.line("/// that its caller can say 503 too; any other error is its own.");
         c.open("pub fn status_of(e: &anyhow::Error) -> tonic::Status");
+        if project.names_refused_fields() {
+            c.open("if let Some(refused) = e.downcast_ref::<eda_runtime::fields::Refused>()");
+            c.line(format!("return {REFUSED_STATUS};"));
+            c.close();
+        }
         c.line("let down = e.downcast_ref::<eda_runtime::http::HttpError>().filter(|h| h.code.as_deref() == Some(eda_runtime::resilience::UNAVAILABLE));");
         c.open("let Some(down) = down else");
         c.line("return tonic::Status::internal(format!(\"{e:#}\"));");
@@ -1141,6 +1164,9 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
 }
 
 // ---- transport/ ------------------------------------------------------------------------
+
+/// What an RPC answers when fields of its request are refused (`refused`).
+const REFUSED_STATUS: &str = "tonic::Status::with_details(tonic::Code::InvalidArgument, refused.to_string(), refused.to_details().into())";
 
 /// The tonic server: translates requests and errors, then calls `flows::rpc`.
 fn grpc_rs(project: &Project, service: &Service) -> String {
@@ -1201,9 +1227,31 @@ fn grpc_rs(project: &Project, service: &Service) -> String {
         ));
         c.line("let trace = trace_of(&request);");
         c.open("async");
+        // Only a project that names the refused fields has rules on what an RPC receives.
+        let checked = project.has_rules(&r.request);
+        if checked {
+            let cleaned = project.rules_clean(&r.request);
+            let (m, by) = if cleaned {
+                ("mut ", "&mut ")
+            } else {
+                ("", "&")
+            };
+            c.line(format!("let {m}input = request.into_inner();"));
+            c.line(NEW_REFUSED);
+            c.line(format!(
+                "{}({by}input, \"\", &mut refused);",
+                rules_fn(&r.request)
+            ));
+            c.line("refused.done().map_err(refused_status)?;");
+        }
         c.line(format!(
-            "flows::rpc::{}(&self.ctx, request.into_inner())",
-            snake(&r.name)
+            "flows::rpc::{}(&self.ctx, {})",
+            snake(&r.name),
+            if checked {
+                "input"
+            } else {
+                "request.into_inner()"
+            }
         ));
         c.line("    .await");
         c.line("    .map(Response::new)");
@@ -1221,6 +1269,16 @@ fn grpc_rs(project: &Project, service: &Service) -> String {
     }
     c.close();
     c.blank();
+    let received = project.schemas_within(service.rpcs.iter().map(|r| r.request.as_str()));
+    if received.iter().any(|n| project.has_rules(n)) {
+        lang_const(&mut c, project);
+        c.blank();
+        c.open("fn refused_status(refused: Refused) -> Status");
+        c.line(REFUSED_STATUS);
+        c.close();
+        rules_rs(&mut c, project, received);
+        c.blank();
+    }
     c.line("/// The trace the call runs in (`eda_runtime::trace`): the one its `traceparent` metadata names, a new one without it.");
     c.open("fn trace_of<T>(request: &Request<T>) -> eda_runtime::trace::Trace");
     c.line("let parent = request.metadata().get(eda_runtime::trace::HEADER).and_then(|v| v.to_str().ok());");
@@ -1669,6 +1727,9 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
         c.close();
     }
 
+    // The projects that name every refused field have an error of their own for it; the others keep a text.
+    let named = project.names_refused_fields();
+    let refuse = if named { "" } else { ".map_err(invalid)" };
     let mut handlers = vec![];
     for (r, module) in service.routes.iter().zip(&modules) {
         let mut handler = Code::new();
@@ -1758,10 +1819,7 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
             if needs {
                 c.line("let body: serde_json::Value = serde_json::from_slice(&body)");
                 c.line("    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;");
-                c.line(format!(
-                    "{}(&body).map_err(invalid)?;",
-                    required_fn(&r.name)
-                ));
+                c.line(format!("{}(&body){refuse}?;", required_fn(&r.name)));
                 c.line(format!(
                     "let {m}input: pb::{} = serde_json::from_value(body)",
                     r.request
@@ -1793,10 +1851,7 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
                 list.json_key()
             ));
             if needs {
-                c.line(format!(
-                    "{}(&body).map_err(invalid)?;",
-                    required_fn(&r.name)
-                ));
+                c.line(format!("{}(&body){refuse}?;", required_fn(&r.name)));
             }
             c.line(format!(
                 "let {m}input: pb::{} = serde_json::from_value(body).map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;",
@@ -1804,16 +1859,22 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
             ));
         } else if checked {
             // What a client left out is refused by name; what it sent is then read as the schema.
-            c.line(format!(
-                "{}(&body).map_err(invalid)?;",
-                required_fn(&r.name)
-            ));
+            c.line(format!("{}(&body){refuse}?;", required_fn(&r.name)));
             c.line(format!(
                 "let {m}input: pb::{} = serde_json::from_value(body).map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;",
                 r.request
             ));
         }
-        if query_checked {
+        if query_checked && named {
+            c.line(NEW_REFUSED);
+            for (field, f) in &required {
+                c.line(format!(
+                    "if !eda_runtime::http::query_has(raw_query.as_deref(), {field:?}) {{ refused.missing(\"\", {field:?}, {}); }}",
+                    said(f, "required")
+                ));
+            }
+            c.line("refused.done()?;");
+        } else if query_checked {
             for (field, _) in &required {
                 c.line(format!(
                     "if !eda_runtime::http::query_has(raw_query.as_deref(), {field:?}) {{ return Err(invalid(\"{field} : is required\".into())); }}"
@@ -1858,13 +1919,36 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
                 .is_some_and(|f| f.lenient)
             {
                 c.line(format!("input.{field} = {read}.unwrap_or_default();"));
+            } else if named {
+                let (place, key) = match source {
+                    RequestSource::Header { name } => ("header", name),
+                    RequestSource::Cookie { name } => ("cookie", name),
+                    RequestSource::RawBody => unreachable!("handled above"),
+                };
+                let f = project
+                    .message(&r.request)
+                    .and_then(|m| m.field(field))
+                    .expect("a field of the request");
+                c.line(format!(
+                    "input.{field} = {read}.ok_or_else(|| Refused::missing_in(LANG, {:?}, {place:?}, {key:?}, {}))?;",
+                    f.json_key(),
+                    said(f, "required")
+                ));
             } else {
                 c.line(format!(
                     "input.{field} = {read}.ok_or_else(|| invalid(\"{field} : is required (sent in the {what})\".into()))?;"
                 ));
             }
         }
-        if project.has_rules(&r.request) {
+        if project.has_rules(&r.request) && named {
+            c.line(NEW_REFUSED);
+            c.line(format!(
+                "{}({}input, \"\", &mut refused);",
+                rules_fn(&r.request),
+                if cleaned { "&mut " } else { "&" }
+            ));
+            c.line("refused.done()?;");
+        } else if project.has_rules(&r.request) {
             // The rules of the schema, before any step: the first that fails is a 400.
             c.line(format!(
                 "{}({}input).map_err(invalid)?;",
@@ -1992,34 +2076,67 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
                     .is_some_and(|f| !f.lenient)
             })
     }) || service.routes.iter().any(|r| project.has_rules(&r.request));
-    if needs_invalid {
+    if needs_invalid && named {
+        c.blank();
+        lang_const(&mut c, project);
+    } else if needs_invalid {
         c.blank();
         c.open("fn invalid(message: String) -> ApiError");
         c.line("ApiError::new(StatusCode::BAD_REQUEST, message)");
         c.close();
     }
     required_rs(&mut c, project, service);
-    rules_rs(&mut c, project, service);
+    let received = project.schemas_within(service.routes.iter().map(|r| r.request.as_str()));
+    rules_rs(&mut c, project, received);
 
     c.blank();
     c.line("/// Errors are answered as `{ \"error\": \"...\" }`, plus `\"code\"` and `\"message\"` when the flow names a code. A flow picks the");
     c.line("/// status with `eda_runtime::http::HttpError`; a 5xx, like anything that is not an `HttpError`, answers a generic text");
     c.line("/// and keeps the details in the logs. A write the database refuses (a value already used, a foreign key) is a 409.");
+    if named {
+        c.line("/// A request whose fields are refused is a 400 that names each of them in `\"fields\"` (see `eda_runtime::fields`).");
+    }
     c.open("struct ApiError");
     c.line("status: StatusCode,");
     c.line("message: String,");
     c.line("retry_after: Option<u64>,");
     c.line("code: Option<String>,");
+    if named {
+        c.line("fields: Vec<eda_runtime::fields::Field>,");
+    }
     c.close();
     c.blank();
     c.open("impl ApiError");
     c.open("fn new(status: StatusCode, message: impl Into<String>) -> Self");
-    c.line("Self { status, message: message.into(), retry_after: None, code: None }");
+    let no_fields = if named { ", fields: vec![]" } else { "" };
+    c.line(format!(
+        "Self {{ status, message: message.into(), retry_after: None, code: None{no_fields} }}"
+    ));
     c.close();
     c.close();
     c.blank();
+    if named {
+        c.open("impl From<eda_runtime::fields::Refused> for ApiError");
+        c.open("fn from(refused: eda_runtime::fields::Refused) -> Self");
+        c.open("Self");
+        c.line("status: StatusCode::BAD_REQUEST,");
+        c.line("message: refused.to_string(),");
+        c.line("retry_after: None,");
+        c.line("code: Some(eda_runtime::fields::CODE.to_string()),");
+        c.line("fields: refused.fields().to_vec(),");
+        c.close();
+        c.close();
+        c.close();
+        c.blank();
+    }
     c.open("impl From<anyhow::Error> for ApiError");
     c.open("fn from(error: anyhow::Error) -> Self");
+    if named {
+        c.line("// The fields an RPC of another service refused.");
+        c.open("if let Some(refused) = error.downcast_ref::<eda_runtime::fields::Refused>()");
+        c.line("return refused.clone().into();");
+        c.close();
+    }
     c.open("match error.downcast_ref::<eda_runtime::http::HttpError>()");
     c.open("Some(e) =>");
     c.line(
@@ -2028,14 +2145,14 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     c.open("if status.is_server_error()");
     c.line("tracing::error!(status = e.status, \"HTTP flow failed: {}\", e.message);");
     c.line("let message = if status == StatusCode::INTERNAL_SERVER_ERROR { \"internal error\".to_string() } else { status.canonical_reason().unwrap_or(\"server error\").to_lowercase() };");
-    c.line("return Self { status, message, retry_after: e.retry_after, code: e.code.clone() };");
+    c.line(format!("return Self {{ status, message, retry_after: e.retry_after, code: e.code.clone(){no_fields} }};"));
     c.close();
-    c.line("Self { status, message: e.message.clone(), retry_after: e.retry_after, code: e.code.clone() }");
+    c.line(format!("Self {{ status, message: e.message.clone(), retry_after: e.retry_after, code: e.code.clone(){no_fields} }}"));
     c.close();
     c.open("None =>");
     c.open("if let Some(e) = eda_runtime::db::refusal(&error)");
     c.line("tracing::warn!(\"write refused by the database: {error:#}\");");
-    c.line("return Self { status: StatusCode::CONFLICT, message: e.message, retry_after: None, code: e.code };");
+    c.line(format!("return Self {{ status: StatusCode::CONFLICT, message: e.message, retry_after: None, code: e.code{no_fields} }};"));
     c.close();
     c.line("tracing::error!(\"HTTP handler failed: {error:#}\");");
     c.line("Self::new(StatusCode::INTERNAL_SERVER_ERROR, \"internal error\")");
@@ -2046,11 +2163,23 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     c.blank();
     c.open("impl IntoResponse for ApiError");
     c.open("fn into_response(self) -> Response");
-    c.line("let mut body = HashMap::from([(\"error\", self.message.clone())]);");
-    c.open("if let Some(code) = self.code");
-    c.line("body.insert(\"code\", code);");
-    c.line("body.insert(\"message\", self.message);");
-    c.close();
+    if named {
+        c.line("let mut body = serde_json::Map::new();");
+        c.line("body.insert(\"error\".into(), self.message.clone().into());");
+        c.open("if let Some(code) = self.code");
+        c.line("body.insert(\"code\".into(), code.into());");
+        c.line("body.insert(\"message\".into(), self.message.into());");
+        c.close();
+        c.open("if !self.fields.is_empty()");
+        c.line("body.insert(\"fields\".into(), serde_json::json!(self.fields));");
+        c.close();
+    } else {
+        c.line("let mut body = HashMap::from([(\"error\", self.message.clone())]);");
+        c.open("if let Some(code) = self.code");
+        c.line("body.insert(\"code\", code);");
+        c.line("body.insert(\"message\", self.message);");
+        c.close();
+    }
     c.line("let mut response = (self.status, Json(body)).into_response();");
     c.open("if let Some(seconds) = self.retry_after");
     c.line("response.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from(seconds));");
@@ -2291,33 +2420,211 @@ fn rules_fn(message: &str) -> String {
     format!("check_{}", snake(message))
 }
 
-/// One function per schema the routes of the service receive and that has rules, its own or inside it.
-fn rules_rs(c: &mut Code, project: &Project, service: &Service) {
-    let received: BTreeSet<&str> = service
-        .routes
+/// What a handler starts its checks with, when the project names every refused field.
+const NEW_REFUSED: &str = "let mut refused = Refused::new(LANG);";
+
+/// The language of the messages, for the checks of a file.
+fn lang_const(c: &mut Code, project: &Project) {
+    c.line("use eda_runtime::fields::Refused;");
+    c.blank();
+    c.line("/// The language the refused fields are told in.");
+    c.line(format!(
+        "const LANG: eda_runtime::fields::Lang = eda_runtime::fields::Lang::{};",
+        match project.validation.language {
+            Some(Language::Fr) => "Fr",
+            Some(Language::En) | None => "En",
+        }
+    ));
+}
+
+/// The message the project gives to a rule of the field, as an argument of the runtime.
+fn said(f: &sb_model::Field, rule: &str) -> String {
+    match f.rule_messages.get(rule) {
+        Some(text) => format!("Some({text:?})"),
+        None => "None".into(),
+    }
+}
+
+/// The bound of a `range`, as a literal of the type it is checked in (`i64` or `f64`).
+fn bound(n: &Option<serde_json::Number>, integer: bool) -> String {
+    match n {
+        None => "None".into(),
+        Some(n) if integer => format!("Some({}_i64)", n.as_i64().unwrap_or_default()),
+        Some(n) => format!("Some({:?}_f64)", n.as_f64().unwrap_or_default()),
+    }
+}
+
+/// The checks of a value `v` against the rules of its field: normalized first, then up to the first rule it breaks.
+fn field_checks(f: &sb_model::Field) -> String {
+    let mut out: Vec<String> = f
+        .normalize
         .iter()
-        .flat_map(|r| {
-            // The request, and the schemas nested in it.
-            let mut names = vec![r.request.as_str()];
-            let mut i = 0;
-            while i < names.len() {
-                if let Some(m) = project.message(names[i]) {
-                    for f in &m.fields {
-                        if let FieldType::Message { name } = &f.ty
-                            && !names.contains(&name.as_str())
-                        {
-                            names.push(name);
-                        }
-                    }
-                }
-                i += 1;
-            }
-            names
+        .map(|n| match n {
+            sb_model::Normalize::Trim => "eda_runtime::validation::trim(v);".to_string(),
+            n => format!("eda_runtime::fields::{}(v);", n.as_str()),
         })
-        .filter(|n| project.has_rules(n))
         .collect();
-    if received.is_empty() {
-        return;
+    let text = |o: &Option<String>| format!("{:?}", o.as_deref());
+    for rule in &f.rules {
+        // What a rule removes before it checks.
+        match rule {
+            Rule::Email => out.push("eda_runtime::validation::trim(v);".into()),
+            Rule::Siret | Rule::VatNumber | Rule::Gtin => {
+                out.push("eda_runtime::validation::compact(v);".into());
+            }
+            _ => {}
+        }
+        let call = match rule {
+            Rule::Length { min, max } => format!("length(v, {min}, {max})"),
+            Rule::Email => "email(v)".into(),
+            Rule::Siren => "siren(v)".into(),
+            Rule::Siret => "siret(v)".into(),
+            Rule::VatNumber => "vat_number(v)".into(),
+            Rule::Gtin => "gtin(v)".into(),
+            Rule::Date { min, max } => format!("date(v, {}, {})", text(min), text(max)),
+            Rule::OneOf {
+                list: Some(KnownList::Currencies),
+                ..
+            } => "currency(v)".into(),
+            Rule::OneOf {
+                list: Some(KnownList::TimeZones),
+                ..
+            } => "time_zone(v)".into(),
+            Rule::OneOf { values, list: None } => format!("one_of(v, &{values:?})"),
+            Rule::Pattern { pattern } => {
+                out.insert(
+                    0,
+                    format!(
+                        "static PATTERN: eda_runtime::fields::Pattern = eda_runtime::fields::Pattern::new({pattern:?});"
+                    ),
+                );
+                "pattern(v, &PATTERN)".into()
+            }
+            Rule::Range {
+                min,
+                max,
+                exclusive_min,
+                exclusive_max,
+                max_decimals,
+            } => {
+                let value = match f.ty {
+                    FieldType::Int32 => "i64::from(*v)",
+                    FieldType::Float => "eda_runtime::fields::decimal(*v)",
+                    _ => "*v",
+                };
+                let integer = f.ty.is_integer();
+                format!(
+                    "range({value}, &eda_runtime::fields::Range {{ min: {}, max: {}, exclusive_min: {exclusive_min}, exclusive_max: {exclusive_max}, max_decimals: {max_decimals:?} }})",
+                    bound(min, integer),
+                    bound(max, integer)
+                )
+            }
+        };
+        let say = match f.rule_messages.get(rule.kind()) {
+            Some(message) => format!(".map_err(|b| b.say({message:?}))"),
+            None => String::new(),
+        };
+        let check = format!("eda_runtime::fields::{call}{say}?;");
+        // A form sends an optional field left blank as an empty text.
+        let blank = match rule {
+            Rule::Siret | Rule::VatNumber => f.optional,
+            Rule::Date { .. } | Rule::OneOf { .. } | Rule::Pattern { .. } | Rule::Gtin => {
+                f.optional || f.lenient
+            }
+            _ => false,
+        };
+        out.push(if blank {
+            format!("if !v.is_empty() {{ {check} }}")
+        } else {
+            check
+        });
+    }
+    out.join(" ")
+}
+
+/// One function per schema that has rules, its own or inside it, which notes every field that breaks one.
+fn fields_rs(c: &mut Code, project: &Project, received: BTreeSet<&str>) {
+    for name in received {
+        let Some(m) = project.message(name) else {
+            continue;
+        };
+        c.blank();
+        c.line(format!(
+            "/// The rules of `{name}`: every field that breaks one is noted, with `at` before its name."
+        ));
+        c.open(format!(
+            "fn {}(m: {}pb::{name}, at: &str, refused: &mut Refused)",
+            rules_fn(name),
+            if project.rules_clean(name) {
+                "&mut "
+            } else {
+                "&"
+            }
+        ));
+        for f in &m.fields {
+            let (field, key) = (&f.name, f.json_key());
+            // The key is written inside a format string.
+            let path = key.replace('{', "{{").replace('}', "}}");
+            if let FieldType::Message { name: inner } = &f.ty {
+                if !project.has_rules(inner) {
+                    continue;
+                }
+                let check = rules_fn(inner);
+                let (iter, by) = if project.rules_clean(inner) {
+                    ("iter_mut", "&mut ")
+                } else {
+                    ("iter", "&")
+                };
+                if f.repeated {
+                    let at = format!("{{at}}{path}[{{i}}].");
+                    c.line(format!(
+                        "for (i, item) in m.{field}.{iter}().enumerate() {{ {check}(item, &format!({at:?}), refused); }}"
+                    ));
+                } else {
+                    let at = format!("{{at}}{path}.");
+                    c.line(format!(
+                        "if let Some(item) = {by}m.{field} {{ {check}(item, &format!({at:?}), refused); }}"
+                    ));
+                }
+                continue;
+            }
+            if !f.is_checked() {
+                continue;
+            }
+            let checks = field_checks(f);
+            let (iter, by) = if !f.normalize.is_empty() || f.rules.iter().any(Rule::cleans) {
+                ("iter_mut", "&mut ")
+            } else {
+                ("iter", "&")
+            };
+            if f.repeated {
+                c.line(format!(
+                    "for (i, v) in m.{field}.{iter}().enumerate() {{ refused.item(at, {key:?}, i, v, |v| {{ {checks} Ok(()) }}); }}"
+                ));
+            } else if f.optional {
+                if f.rules.iter().any(|r| matches!(r, Rule::Date { .. })) {
+                    c.line(format!(
+                        "eda_runtime::fields::blank_is_absent(&mut m.{field});"
+                    ));
+                }
+                c.line(format!(
+                    "if let Some(v) = {by}m.{field} {{ refused.field(at, {key:?}, v, |v| {{ {checks} Ok(()) }}); }}"
+                ));
+            } else {
+                c.line(format!(
+                    "refused.field(at, {key:?}, {by}m.{field}, |v| {{ {checks} Ok(()) }});"
+                ));
+            }
+        }
+        c.close();
+    }
+}
+
+/// One function per schema of `received` that has rules, its own or inside it.
+fn rules_rs(c: &mut Code, project: &Project, mut received: BTreeSet<&str>) {
+    received.retain(|n| project.has_rules(n));
+    if project.names_refused_fields() {
+        return fields_rs(c, project, received);
     }
     for name in received {
         let Some(m) = project.message(name) else {
@@ -2367,6 +2674,12 @@ fn rules_rs(c: &mut Code, project: &Project, service: &Service) {
                 .iter()
                 .map(|rule| {
                     let call = match rule {
+                        // The projects that have them name every refused field (`fields_rs`).
+                        Rule::Date { .. }
+                        | Rule::OneOf { .. }
+                        | Rule::Range { .. }
+                        | Rule::Pattern { .. }
+                        | Rule::Gtin => unreachable!("checked by `fields_rs`"),
                         Rule::Length { min, max } => {
                             format!("eda_runtime::validation::length({field:?}, v, {min}, {max})")
                         }
@@ -2498,7 +2811,13 @@ fn needs_presence_check(project: &Project, route: &sb_model::Route, params: &[St
 /// schema, with their path in the message (`company.name`, `lines[2].sku`).
 fn require_field(c: &mut Code, project: &Project, f: &sb_model::Field) {
     let name = f.json_key();
-    if !f.optional && !f.lenient {
+    let named = project.names_refused_fields();
+    if !f.optional && !f.lenient && named {
+        c.line(format!(
+            "if !eda_runtime::http::sent(v, {name:?}) {{ refused.missing(at, {name:?}, {}); }}",
+            said(f, "required")
+        ));
+    } else if !f.optional && !f.lenient {
         c.line(format!(
             "if !eda_runtime::http::sent(v, {name:?}) {{ return Err(\"{name} : is required\".into()); }}"
         ));
@@ -2507,7 +2826,18 @@ fn require_field(c: &mut Code, project: &Project, f: &sb_model::Field) {
         && message_requires(project, inner, &mut vec![])
     {
         let check = required_fn(&snake(inner));
-        if f.repeated {
+        let path = name.replace('{', "{{").replace('}', "}}");
+        if named && f.repeated {
+            let at = format!("{{at}}{path}[{{i}}].");
+            c.line(format!(
+                "for (i, item) in v.get({name:?}).and_then(|a| a.as_array()).into_iter().flatten().enumerate() {{ {check}_nested(item, &format!({at:?}), refused); }}"
+            ));
+        } else if named {
+            let at = format!("{{at}}{path}.");
+            c.line(format!(
+                "if let Some(item) = v.get({name:?}).filter(|o| o.is_object()) {{ {check}_nested(item, &format!({at:?}), refused); }}"
+            ));
+        } else if f.repeated {
             c.line(format!(
                 "for (i, item) in v.get({name:?}).and_then(|a| a.as_array()).into_iter().flatten().enumerate() {{ {check}_nested(item).map_err(|e| format!(\"{name}[{{i}}].{{e}}\"))?; }}"
             ));
@@ -2556,14 +2886,22 @@ fn required_rs(c: &mut Code, project: &Project, service: &Service) {
             continue;
         };
         c.blank();
+        let named = project.names_refused_fields();
         c.open(format!(
-            "fn {}_nested(v: &serde_json::Value) -> Result<(), String>",
-            required_fn(&snake(&name))
+            "fn {}_nested(v: &serde_json::Value{}",
+            required_fn(&snake(&name)),
+            if named {
+                ", at: &str, refused: &mut Refused)"
+            } else {
+                ") -> Result<(), String>"
+            }
         ));
         for f in &m.fields {
             require_field(c, project, f);
         }
-        c.line("Ok(())");
+        if !named {
+            c.line("Ok(())");
+        }
         c.close();
     }
 }
@@ -2581,9 +2919,15 @@ fn required_route(c: &mut Code, project: &Project, r: &sb_model::Route) {
         "/// What the body of `{}` has to carry, by name: a field left out is a 400, not a default value.",
         r.name
     ));
+    let named = project.names_refused_fields();
     c.open(format!(
-        "fn {function}(v: &serde_json::Value) -> Result<(), String>"
+        "fn {function}(v: &serde_json::Value) -> Result<(), {}>",
+        if named { "Refused" } else { "String" }
     ));
+    if named {
+        c.line("let mut found = Refused::new(LANG);");
+        c.line("let (at, refused) = (\"\", &mut found);");
+    }
     for f in m
         .fields
         .iter()
@@ -2591,7 +2935,7 @@ fn required_route(c: &mut Code, project: &Project, r: &sb_model::Route) {
     {
         require_field(c, project, f);
     }
-    c.line("Ok(())");
+    c.line(if named { "found.done()" } else { "Ok(())" });
     c.close();
     let mut full = serde_json::Map::new();
     for f in m
@@ -2627,9 +2971,11 @@ fn required_route(c: &mut Code, project: &Project, r: &sb_model::Route) {
     c.open(format!("for field in {fields:?}"));
     c.line("let mut left_out = full.clone();");
     c.line("left_out.as_object_mut().unwrap().remove(field);");
-    c.line(format!(
-        "assert_eq!({function}(&left_out), Err(format!(\"{{field}} : is required\")));"
-    ));
+    c.line(if named {
+        format!("assert_eq!({function}(&left_out).unwrap_err().fields()[0].path, field);")
+    } else {
+        format!("assert_eq!({function}(&left_out), Err(format!(\"{{field}} : is required\")));")
+    });
     c.line("// `null` is as good as absent; an empty text is a value.");
     c.line("let mut nulled = full.clone();");
     c.line("nulled[field] = serde_json::Value::Null;");

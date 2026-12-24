@@ -985,6 +985,121 @@ pub fn add_sealed_text(p: &mut Project) {
     });
 }
 
+/// Adds to the first service a route whose request has the other rules, in an object and in a list: a date, closed lists (its own
+/// values, the currencies, the time zones), numbers within bounds, a pattern, bar codes, texts normalized before they are checked,
+/// a message of its own. An RPC checks what it receives too, and the project answers in French.
+pub fn add_field_rules(p: &mut Project) {
+    let ruled = |name: &str, ty: FieldType, rules: Vec<Rule>| {
+        let mut f = field(name, ty);
+        f.rules = rules;
+        f
+    };
+    let text = |name: &str, rule: Rule| ruled(name, FieldType::String, vec![rule]);
+    let range =
+        |min: serde_json::Number, exclusive_min: bool, max_decimals: Option<u32>| Rule::Range {
+            min: Some(min),
+            max: None,
+            exclusive_min,
+            exclusive_max: false,
+            max_decimals,
+        };
+    let mut ship_on = text(
+        "ship_on",
+        Rule::Date {
+            min: Some("2020-01-01".into()),
+            max: None,
+        },
+    );
+    ship_on.optional = true;
+    let mut currency = text(
+        "currency",
+        Rule::OneOf {
+            values: vec![],
+            list: Some(KnownList::Currencies),
+        },
+    );
+    currency.normalize = vec![Normalize::Trim, Normalize::Upper];
+    let time_zone = text(
+        "time_zone",
+        Rule::OneOf {
+            values: vec![],
+            list: Some(KnownList::TimeZones),
+        },
+    );
+    let mut references = text(
+        "references",
+        Rule::Pattern {
+            pattern: "[A-Z]{2}-[0-9]{1,8}".into(),
+        },
+    );
+    references.repeated = true;
+    let mut quantity = ruled(
+        "quantity",
+        FieldType::Int32,
+        vec![range(1.into(), false, None)],
+    );
+    quantity.rule_messages = [("range".to_string(), "au moins un article".to_string())].into();
+    let mut barcode = text("barcode", Rule::Gtin);
+    barcode.optional = true;
+    let mut lines = msg_field("lines", "ParcelLine");
+    lines.repeated = true;
+    p.messages.push(api(
+        "ParcelLine",
+        vec![
+            quantity,
+            ruled(
+                "weight_kg",
+                FieldType::Double,
+                vec![range(0.into(), true, Some(3))],
+            ),
+            barcode,
+            text(
+                "unit",
+                Rule::OneOf {
+                    values: vec!["piece".into(), "box".into()],
+                    list: None,
+                },
+            ),
+        ],
+    ));
+    p.messages.push(api(
+        "ParcelBody",
+        vec![ship_on, currency, time_zone, references, lines],
+    ));
+    p.messages
+        .push(api("ParcelAck", vec![field("currency", FieldType::String)]));
+    p.services[0].routes.push(Route {
+        response_format: Default::default(),
+        body_format: Default::default(),
+        csv_mode: Default::default(),
+        internal: false,
+        name: "create_parcel".into(),
+        method: HttpMethod::Post,
+        path: "/parcels".into(),
+        request: "ParcelBody".into(),
+        response: "ParcelAck".into(),
+        status: 201,
+        steps: vec![Step::Respond {
+            id: "parcel1".into(),
+            fields: vec![set("currency", path("input.currency"))],
+            status: None,
+            cookies: vec![],
+            headers: vec![],
+            metric: None,
+        }],
+    });
+    if let Some(reason) = p
+        .messages
+        .iter_mut()
+        .find(|m| m.name == "CancelOrderRequest")
+        .and_then(|m| m.fields.iter_mut().find(|f| f.name == "reason"))
+    {
+        reason.rules = vec![Rule::Length { min: 1, max: 500 }];
+        reason.normalize = vec![Normalize::Trim];
+    }
+    p.validation.language = Some(Language::Fr);
+}
+
 /// Adds to the first service a sign-up route whose request carries rules: an e-mail, a password of 10 to 128
 /// characters (the bound that keeps a huge one away from argon2), an optional SIREN, SIRET and VAT number, a list of contact
 /// e-mails and a nested company. The route reads none of them by hand: the generated handler checks them
@@ -1176,6 +1291,7 @@ pub fn showcase() -> Project {
     add_raw_archive(&mut p);
     add_sealed_text(&mut p);
     add_signup(&mut p);
+    add_field_rules(&mut p);
     add_challenge(&mut p);
     add_login(&mut p);
     add_jwt(&mut p);

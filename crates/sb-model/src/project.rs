@@ -49,6 +49,36 @@ pub struct Project {
     /// Where the measures of the steps that have a `metric` go.
     #[serde(default, skip_serializing_if = "MetricsConfig::is_default")]
     pub metrics: MetricsConfig,
+    /// How the services say that a field of a request is refused.
+    #[serde(default, skip_serializing_if = "ValidationConfig::is_default")]
+    pub validation: ValidationConfig,
+}
+
+/// What the services answer when a field of a request breaks a rule, and what the editor says about the fields that have none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidationConfig {
+    /// The language of the messages of the rules. Setting it also gives the 400 its full form: `code` (`CHAMP_INVALIDE`) and
+    /// `fields`, every refused field with its path, its rule and the parameters of the rule, next to `error`. A project that
+    /// uses a rule newer than `vatNumber`, `normalize` or `ruleMessages` has that form too, in English unless told otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<Language>,
+    /// Warns (`W_TEXT_UNBOUNDED`) about the text fields a client sends that no rule limits in length.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warn_unbounded_text: bool,
+}
+
+impl ValidationConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum Language {
+    Fr,
+    En,
 }
 
 /// Where the services send what their measured steps tell (a step is measured when it has a `metric` name): each run
@@ -243,10 +273,18 @@ pub struct Field {
     /// editor assigns it once. Untagged fields are numbered by the generator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<u32>,
-    /// What a request has to satisfy, checked by the HTTP routes before any step runs. Only on text fields of
-    /// API schemas; the first rule that fails is a 400.
+    /// What a request has to satisfy, checked before any step runs: by the HTTP routes for an API schema (a 400), by the RPCs
+    /// for a proto schema (`invalid argument`). On text fields, and `range` on numbers; each element of a list is checked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
+    /// What is done to a text before its rules are checked, so that the steps get one form of it (`trim`, `upper`, `lower`): a
+    /// code or an address written in another case is then the same for a unique index or a rate limit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub normalize: Vec<Normalize>,
+    /// The text to answer instead of the one of a rule, by rule (`{"range": "La quantité doit être positive"}`); `required` is
+    /// the one of a field that was not sent. Written as it is, whatever the language of the project.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub rule_messages: std::collections::BTreeMap<String, String>,
     /// Where an HTTP route reads this field instead of the body or the query string: a request header or a cookie.
     /// Only on text fields of API schemas. The route always overwrites it (empty when the request lacks it), so
     /// that what a client sends in the body can never stand for a header.
@@ -278,12 +316,64 @@ impl Field {
             optional: false,
             tag: None,
             rules: vec![],
+            normalize: vec![],
+            rule_messages: Default::default(),
             source: None,
             lenient: false,
             json_name: None,
         }
     }
+
+    /// Whether receiving this field means doing something: a rule to check, a text to normalize.
+    pub fn is_checked(&self) -> bool {
+        !self.rules.is_empty() || !self.normalize.is_empty()
+    }
 }
+
+/// What is done to a text before its rules are checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum Normalize {
+    // The spaces around it are removed. (Plain comments: see `PdfFormat`.)
+    Trim,
+    Upper,
+    Lower,
+}
+
+impl Normalize {
+    /// The name of the function of the runtime.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Normalize::Trim => "trim",
+            Normalize::Upper => "upper",
+            Normalize::Lower => "lower",
+        }
+    }
+}
+
+/// A closed list too long to be written in a project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum KnownList {
+    // The active currencies of ISO 4217 (`EUR`).
+    Currencies,
+    // The time zones of the IANA database (`Europe/Paris`).
+    TimeZones,
+}
+
+impl KnownList {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KnownList::Currencies => "currencies",
+            KnownList::TimeZones => "timeZones",
+        }
+    }
+}
+
+/// The longest regular expression of a `pattern` rule, in characters.
+pub const MAX_PATTERN_CHARS: usize = 500;
+/// The most memory a compiled `pattern` can take: what bounds the time it needs per character.
+pub const MAX_PATTERN_BYTES: usize = 256 * 1024;
 
 /// A part of an HTTP request other than its body, that fills a field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -411,7 +501,7 @@ pub const MAX_PDF_COLUMNS: usize = 12;
 /// The largest length of a PDF block, in millimetres: the long side of an A4 page.
 pub const MAX_PDF_LENGTH_MM: u32 = 297;
 
-/// A rule on a text field.
+/// A rule on a field: a text, or a number for `range`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "rule", rename_all = "camelCase")]
 pub enum Rule {
@@ -429,6 +519,43 @@ pub enum Rule {
     /// An intra-community VAT number: a country code of two letters, then 2 to 13 letters or digits. The spaces, inside too,
     /// are removed from the value the steps get; the case is kept. An optional field may be empty.
     VatNumber,
+    /// A day that exists, written `YYYY-MM-DD`, from `min` to `max` (included, written the same way) when they are set. An
+    /// optional field left blank reaches the steps as absent.
+    Date {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<String>,
+    },
+    /// One of a closed list, to the letter (see `normalize` for the case): the `values`, or a `list` that is provided. An
+    /// optional field may be empty.
+    OneOf {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        values: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        list: Option<KnownList>,
+    },
+    /// A number from `min` to `max`, which are themselves refused when `exclusiveMin` or `exclusiveMax` says so, with at most
+    /// `maxDecimals` decimals (float and double).
+    #[serde(rename_all = "camelCase")]
+    Range {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<serde_json::Number>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<serde_json::Number>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exclusive_min: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exclusive_max: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_decimals: Option<u32>,
+    },
+    /// The whole text matches a regular expression (no `^` nor `$` to write). The time it takes grows with the length of the
+    /// text and nothing else: no look-around, no back-reference. An optional field may be empty.
+    Pattern { pattern: String },
+    /// The number of a bar code: EAN-8, UPC-A, EAN-13 or GTIN-14, with its check digit. The spaces, inside too, are removed
+    /// from the value the steps get. An optional field may be empty.
+    Gtin,
 }
 
 impl Rule {
@@ -440,13 +567,49 @@ impl Rule {
             Rule::Siren => "siren",
             Rule::Siret => "siret",
             Rule::VatNumber => "vatNumber",
+            Rule::Date { .. } => "date",
+            Rule::OneOf { .. } => "oneOf",
+            Rule::Range { .. } => "range",
+            Rule::Pattern { .. } => "pattern",
+            Rule::Gtin => "gtin",
         }
     }
 
-    /// Whether checking a value also removes spaces from it, so that the steps get what was checked.
+    /// Whether checking a value also changes it (spaces removed, a blank date made absent), so that the steps get what was
+    /// checked.
     pub fn cleans(&self) -> bool {
-        matches!(self, Rule::Email | Rule::Siret | Rule::VatNumber)
+        matches!(
+            self,
+            Rule::Email | Rule::Siret | Rule::VatNumber | Rule::Date { .. } | Rule::Gtin
+        )
     }
+
+    /// Whether a field of this type can have the rule.
+    pub fn applies_to(&self, ty: &FieldType) -> bool {
+        if matches!(self, Rule::Range { .. }) {
+            ty.is_number()
+        } else {
+            matches!(ty, FieldType::String | FieldType::Uuid)
+        }
+    }
+
+    /// Whether what passes the rule has a bounded length.
+    pub fn bounds_length(&self) -> bool {
+        !matches!(self, Rule::Pattern { .. })
+    }
+
+    /// The rules a project could have before the answer named every field: they alone do not change it.
+    fn is_first_generation(&self) -> bool {
+        matches!(
+            self,
+            Rule::Length { .. } | Rule::Email | Rule::Siren | Rule::Siret | Rule::VatNumber
+        )
+    }
+}
+
+/// The text of a `pattern` rule as the services compile it: it has to match the whole value.
+pub fn whole_pattern(pattern: &str) -> String {
+    format!("^(?:{pattern})$")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -480,6 +643,14 @@ pub enum FieldType {
 impl FieldType {
     pub fn is_message(&self) -> bool {
         matches!(self, FieldType::Message { .. })
+    }
+
+    pub fn is_integer(&self) -> bool {
+        matches!(self, FieldType::Int32 | FieldType::Int64)
+    }
+
+    pub fn is_number(&self) -> bool {
+        self.is_integer() || matches!(self, FieldType::Float | FieldType::Double)
     }
 
     /// A dictionary of `value`.
@@ -4411,6 +4582,7 @@ impl Project {
             openapi: Default::default(),
             fragments: Vec::new(),
             metrics: Default::default(),
+            validation: Default::default(),
         }
     }
 
@@ -4485,20 +4657,33 @@ impl Project {
         out
     }
 
-    /// The API schemas a route receives, directly or inside another one: the only ones whose field rules are
-    /// ever checked. Sorted, so that what is generated from it is stable.
+    /// The API schemas a route receives and the proto schemas an RPC receives, directly or inside another one: the only ones
+    /// whose field rules are ever checked. Sorted, so that what is generated from it is stable.
     pub fn received_schemas(&self) -> std::collections::BTreeSet<&str> {
         let mut seen = std::collections::BTreeSet::new();
-        let mut todo: Vec<&str> = self
-            .services
-            .iter()
-            .flat_map(|s| s.routes.iter().map(|r| r.request.as_str()))
-            .collect();
+        for s in &self.services {
+            seen.extend(self.schemas_within(s.routes.iter().map(|r| r.request.as_str())));
+            seen.extend(self.schemas_within(s.rpcs.iter().map(|r| r.request.as_str())));
+        }
+        seen.retain(|n| {
+            self.message(n)
+                .is_some_and(|m| matches!(m.kind, MessageKind::Api | MessageKind::Proto))
+        });
+        seen
+    }
+
+    /// These schemas and the ones nested in them.
+    pub fn schemas_within<'a>(
+        &'a self,
+        names: impl Iterator<Item = &'a str>,
+    ) -> std::collections::BTreeSet<&'a str> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut todo: Vec<&str> = names.collect();
         while let Some(name) = todo.pop() {
             let Some(m) = self.message(name) else {
                 continue;
             };
-            if m.kind != MessageKind::Api || !seen.insert(m.name.as_str()) {
+            if !seen.insert(m.name.as_str()) {
                 continue;
             }
             todo.extend(m.fields.iter().filter_map(|f| match &f.ty {
@@ -4511,12 +4696,38 @@ impl Project {
 
     /// Whether checking a `name` means running rules: its own, or those of a schema nested in it.
     pub fn has_rules(&self, name: &str) -> bool {
-        self.any_field(name, &|f| !f.rules.is_empty())
+        self.any_field(name, &Field::is_checked)
     }
 
     /// Whether checking a `name` also cleans it: an e-mail address is kept without the spaces around it, a SIRET without any.
     pub fn rules_clean(&self, name: &str) -> bool {
-        self.any_field(name, &|f| f.rules.iter().any(Rule::cleans))
+        self.any_field(name, &|f| {
+            !f.normalize.is_empty() || f.rules.iter().any(Rule::cleans)
+        })
+    }
+
+    /// Whether a refused request is answered field by field (`code`, `fields`): the project sets a language, or has something
+    /// that came with that answer. The others keep the text they have always answered.
+    pub fn names_refused_fields(&self) -> bool {
+        self.validation.language.is_some()
+            || self.messages.iter().any(|m| {
+                m.fields.iter().any(|f| {
+                    !f.normalize.is_empty()
+                        || !f.rule_messages.is_empty()
+                        || !f.rules.iter().all(Rule::is_first_generation)
+                        || (m.kind == MessageKind::Proto && !f.rules.is_empty())
+                })
+            })
+    }
+
+    /// Whether a rule of a schema the service receives is `wanted`.
+    pub fn receives_rule(&self, service: &Service, wanted: impl Fn(&Rule) -> bool) -> bool {
+        let routes = service.routes.iter().map(|r| r.request.as_str());
+        let rpcs = service.rpcs.iter().map(|r| r.request.as_str());
+        self.schemas_within(routes.chain(rpcs))
+            .into_iter()
+            .filter_map(|n| self.message(n))
+            .any(|m| m.fields.iter().flat_map(|f| &f.rules).any(&wanted))
     }
 
     /// Whether a field of the schema, or of one nested in it, is `wanted`.

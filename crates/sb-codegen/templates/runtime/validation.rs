@@ -129,7 +129,11 @@ mod tests {
     fn email_rules() {
         assert!(email("email", "a@b.fr").is_ok());
         assert!(email("email", " a@b.fr ").is_ok(), "trimmed");
-        for good in ["jean.o'neil+tag@mail.my-shop.co.uk", "a_b@1and1.fr", "rené@société.fr"] {
+        for good in [
+            "jean.o'neil+tag@mail.my-shop.co.uk",
+            "a_b@1and1.fr",
+            "rené@société.fr",
+        ] {
             assert!(email("email", good).is_ok(), "{good}");
         }
         for bad in [
@@ -163,7 +167,12 @@ mod tests {
 
     #[test]
     fn trimming_only_removes_what_is_around() {
-        for (sent, kept) in [(" a@b.fr\n", "a@b.fr"), ("a@b.fr", "a@b.fr"), ("a b", "a b"), ("  ", "")] {
+        for (sent, kept) in [
+            (" a@b.fr\n", "a@b.fr"),
+            ("a@b.fr", "a@b.fr"),
+            ("a b", "a b"),
+            ("  ", ""),
+        ] {
             let mut value = sent.to_string();
             trim(&mut value);
             assert_eq!(value, kept);
@@ -189,9 +198,16 @@ mod tests {
     #[test]
     fn siren_needs_nine_digits_and_the_luhn_check() {
         assert!(siren("siren", "732829320").is_ok(), "a public SIREN");
-        assert_eq!(siren("siren", "732829321").unwrap_err(), "siren: invalid check digit");
+        assert_eq!(
+            siren("siren", "732829321").unwrap_err(),
+            "siren: invalid check digit"
+        );
         for bad in ["12345678", "1234567890", "73282932a", "", "٧٣٢٨٢٩٣٢٠"] {
-            assert_eq!(siren("siren", bad).unwrap_err(), "siren: 9 digits expected", "{bad}");
+            assert_eq!(
+                siren("siren", bad).unwrap_err(),
+                "siren: 9 digits expected",
+                "{bad}"
+            );
         }
     }
 
@@ -201,27 +217,69 @@ mod tests {
         compact(&mut spaced);
         assert_eq!(spaced, "73282932000074");
         assert!(siret("siret", &spaced).is_ok());
-        assert_eq!(siret("siret", "73282932000075").unwrap_err(), "siret: invalid check digit");
-        for bad in ["", "732829320", "7328293200007", "732829320000740", "7328293200007a", "-3282932000074"] {
-            assert_eq!(siret("siret", bad).unwrap_err(), "siret: 14 digits expected", "{bad}");
+        assert_eq!(
+            siret("siret", "73282932000075").unwrap_err(),
+            "siret: invalid check digit"
+        );
+        for bad in [
+            "",
+            "732829320",
+            "7328293200007",
+            "732829320000740",
+            "7328293200007a",
+            "-3282932000074",
+        ] {
+            assert_eq!(
+                siret("siret", bad).unwrap_err(),
+                "siret: 14 digits expected",
+                "{bad}"
+            );
         }
     }
 
     #[test]
     fn the_establishments_of_la_poste_have_their_own_check() {
-        assert!(siret("siret", "35600000000048").is_ok(), "the head office: Luhn");
-        assert!(siret("siret", "35600000000015").is_ok(), "a sum of 20, not Luhn");
+        assert!(
+            siret("siret", "35600000000048").is_ok(),
+            "the head office: Luhn"
+        );
+        assert!(
+            siret("siret", "35600000000015").is_ok(),
+            "a sum of 20, not Luhn"
+        );
         assert!(siret("siret", "35600000000007").is_err(), "neither");
-        assert!(siret("siret", "73282932000004").is_err(), "a sum of 40, but another company");
+        assert!(
+            siret("siret", "73282932000004").is_err(),
+            "a sum of 40, but another company"
+        );
     }
 
     #[test]
     fn a_vat_number_is_a_country_then_two_to_thirteen_characters() {
-        for good in ["FR40303265045", "fr40303265045", "ESX1234567X", "RO12", "XI123456789012A"] {
+        for good in [
+            "FR40303265045",
+            "fr40303265045",
+            "ESX1234567X",
+            "RO12",
+            "XI123456789012A",
+        ] {
             assert!(vat_number("vat", good).is_ok(), "{good}");
         }
-        for bad in ["", "FR", "FR1", "40303265045", "F140303265045", "FR12345678901234", "FR40-303265045", "FRé1"] {
-            assert_eq!(vat_number("vat", bad).unwrap_err(), "vat: invalid VAT number", "{bad}");
+        for bad in [
+            "",
+            "FR",
+            "FR1",
+            "40303265045",
+            "F140303265045",
+            "FR12345678901234",
+            "FR40-303265045",
+            "FRé1",
+        ] {
+            assert_eq!(
+                vat_number("vat", bad).unwrap_err(),
+                "vat: invalid VAT number",
+                "{bad}"
+            );
         }
     }
 }

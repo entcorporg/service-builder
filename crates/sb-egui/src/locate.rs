@@ -126,7 +126,7 @@ pub fn place(project: &Project, pointer: &str) -> Place {
         if i == 0 && matches!(key, "pods" | "openapi" | "outbox") {
             target = Target::Infra;
         }
-        if i == 0 && matches!(key, "fragments" | "metrics") {
+        if i == 0 && matches!(key, "fragments" | "metrics" | "validation") {
             target = Target::Project;
         }
         if let (2, Target::Service(service)) = (i, &target)
