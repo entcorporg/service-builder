@@ -29,6 +29,7 @@ pub mod challenge;
 pub mod logic;
 #[cfg(feature = "live")]
 pub mod live;
+mod outage;
 pub mod outbox;
 #[cfg(feature = "password-strength")]
 pub mod password;
@@ -429,6 +430,7 @@ pub mod http {
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -502,16 +504,16 @@ pub async fn ensure_topics(brokers: &str, specs: &[TopicSpec]) -> Result<()> {
 }
 
 pub struct Producer {
-    inner: FutureProducer,
+    inner: FutureProducer<outage::Told>,
 }
 
 impl Producer {
     pub fn new(brokers: &str) -> Result<Self> {
-        let inner: FutureProducer = ClientConfig::new()
+        let inner: FutureProducer<outage::Told> = ClientConfig::new()
             .set("bootstrap.servers", brokers)
             .set("enable.idempotence", "true")
             .set("message.timeout.ms", "10000")
-            .create()
+            .create_with_context(outage::Told)
             .context("cannot create Kafka producer")?;
         Ok(Self { inner })
     }
@@ -591,6 +593,8 @@ impl Producer {
 /// ([`retry::Kind`]). Meanwhile its partition is paused, so that its events stay in order; the others go on, and Kafka is
 /// still polled: however long the wait, the consumer keeps its place in the group.
 ///
+/// While Kafka is away the consumer waits for it, and goes on as soon as the client is connected again ([`outage`]).
+///
 /// Each record is handled in the trace its `traceparent` header names (a new one without it): the logs of the handler
 /// carry its `trace_id`, and so do the events it queues. A parked record keeps the header.
 pub async fn consume<M, F, Fut>(
@@ -620,6 +624,12 @@ where
     // The records that wait for their next attempt, one per paused partition.
     let mut held: HashMap<i32, Held> = HashMap::new();
     let mut handed_out = consumer.context().changes();
+    let mut outage = outage::Outage::default();
+    let back = |outage: &mut outage::Outage| {
+        if let Some((errors, lasted)) = outage.over() {
+            tracing::info!("{group_id}: Kafka is back, reading {topic} ({errors} errors in {lasted:.1?})");
+        }
+    };
     loop {
         let due = held.values().map(|h| h.due).min();
         let received = tokio::select! {
@@ -627,6 +637,10 @@ where
             biased;
             () = until(due) => None,
             record = consumer.recv() => Some(record.map(|r| r.detach())),
+            () = until(outage.quiet_at()) => {
+                back(&mut outage);
+                continue;
+            }
         };
         // The partitions were handed out again: whoever has them now starts from the committed offset, so from the records
         // held here.
@@ -636,12 +650,28 @@ where
             held.clear();
         }
         let mut work = match received {
+            // Never sleep here: the errors of the whole outage are queued before the events that follow it, and `recv` waits
+            // once there are none left.
+            Some(Err(e)) if outage::is_away(&e) => {
+                let reason = consumer.context().reason();
+                match outage.failed(Instant::now()) {
+                    Some(outage::Line::Away) => {
+                        tracing::error!("{group_id}: Kafka is away, {topic} waits for it: {e}: {reason}");
+                    }
+                    Some(outage::Line::StillAway { errors, lasted }) => {
+                        tracing::warn!("{group_id}: Kafka is still away, {topic} waits for it ({errors} errors in {lasted:.0?}): {e}: {reason}");
+                    }
+                    None => {}
+                }
+                continue;
+            }
             Some(Err(e)) => {
-                tracing::error!("Kafka error on {topic}: {e}");
+                tracing::error!("Kafka error on {topic}: {e}: {}", consumer.context().reason());
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
             Some(Ok(record)) => {
+                back(&mut outage);
                 if let Some(waiting) = held.get_mut(&record.partition()) {
                     // Paused, yet it was already on its way: it is asked again once the one before is done.
                     waiting.skipped = true;
@@ -753,19 +783,33 @@ fn position(record: &OwnedMessage, offset: Offset) -> Result<TopicPartitionList>
     Ok(list)
 }
 
-/// Counts how many times the partitions of a consumer were handed out or taken back.
+/// Counts how many times the partitions of a consumer were handed out or taken back, and keeps what its last error says.
 #[derive(Default)]
 struct Partitions {
     changes: AtomicU64,
+    reason: Mutex<String>,
 }
 
 impl Partitions {
     fn changes(&self) -> u64 {
         self.changes.load(Ordering::Acquire)
     }
+
+    fn reason(&self) -> String {
+        self.reason.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
 }
 
-impl rdkafka::ClientContext for Partitions {}
+impl rdkafka::ClientContext for Partitions {
+    fn log(&self, level: rdkafka::config::RDKafkaLogLevel, facility: &str, message: &str) {
+        outage::client_log(level, facility, message);
+    }
+
+    /// `recv` returns the same error right after, without its reason: [`consume`] tells both.
+    fn error(&self, _: rdkafka::error::KafkaError, reason: &str) {
+        *self.reason.lock().unwrap_or_else(|p| p.into_inner()) = reason.to_string();
+    }
+}
 
 impl ConsumerContext for Partitions {
     fn pre_rebalance(&self, _: &BaseConsumer<Self>, _: &Rebalance<'_>) {

@@ -411,6 +411,7 @@ mod tests {
                 "runtime/src/live.rs",
                 "runtime/src/logic.rs",
                 "runtime/src/metrics.rs",
+                "runtime/src/outage.rs",
                 "runtime/src/outbox.rs",
                 "runtime/src/password.rs",
                 "runtime/src/pdf.rs",

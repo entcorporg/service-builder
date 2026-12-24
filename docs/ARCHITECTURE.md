@@ -1393,6 +1393,11 @@ comptés contre l'événement. Bornes : 1 à 1000 essais, attente d'une heure au
 - **Ordre.** Seule la partition de l'événement attend (`pause`), les autres avancent. Kafka reste interrogé pendant l'attente :
   le consumer ne sort pas de son groupe, même après `max.poll.interval.ms` (5 min). À un rééquilibrage, l'attente est oubliée et
   le nouveau détenteur reprend à la position validée, donc à cet événement.
+- **Kafka absent.** Le client se reconnecte seul et empile une erreur par connexion manquée, dans la même file que les
+  événements : `consume()` les lit sans attendre entre elles (`eda_runtime::outage`), donc reprend dès le retour de Kafka. Le
+  journal dit la coupure une fois par consumer (`Kafka is away`), la rappelle au plus une fois par minute, et dit sa fin
+  (`Kafka is back`) au premier événement lu ou après 45 s sans erreur. Le détail des connexions manquées est au niveau `debug`
+  (`RUST_LOG=info,librdkafka=debug`). Les autres erreurs de Kafka (droits, topic absent) restent écrites une à une.
 - **Un événement qui échoue par un bogue retient sa partition** le temps de ses essais. Baisser `attempts` si le débit compte
   plus que la patience.
 - **En file d'erreurs**, l'événement garde sa clé, ses octets et son `traceparent`, avec les en-têtes `x-origin: consumer`,

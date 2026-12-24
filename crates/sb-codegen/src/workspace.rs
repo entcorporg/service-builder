@@ -12,6 +12,7 @@ const RUNTIME_LIB: &str = include_str!("../templates/runtime/lib.rs");
 const RUNTIME_OUTBOX: &str = include_str!("../templates/runtime/outbox.rs");
 const RUNTIME_DB: &str = include_str!("../templates/runtime/db.rs");
 const RUNTIME_DEAD_LETTERS: &str = include_str!("../templates/runtime/dead_letters.rs");
+const RUNTIME_OUTAGE: &str = include_str!("../templates/runtime/outage.rs");
 const RUNTIME_RETRY: &str = include_str!("../templates/runtime/retry.rs");
 const RUNTIME_DEDUP: &str = include_str!("../templates/runtime/dedup.rs");
 const RUNTIME_JWT: &str = include_str!("../templates/runtime/jwt.rs");
@@ -74,6 +75,7 @@ pub fn files(project: &Project) -> Vec<GeneratedFile> {
         GeneratedFile::new("runtime/src/csv.rs", RUNTIME_CSV),
         GeneratedFile::new("runtime/src/dead_letters.rs", RUNTIME_DEAD_LETTERS),
         GeneratedFile::new("runtime/src/dedup.rs", RUNTIME_DEDUP),
+        GeneratedFile::new("runtime/src/outage.rs", RUNTIME_OUTAGE),
         GeneratedFile::new("runtime/src/retry.rs", RUNTIME_RETRY),
         GeneratedFile::new("runtime/src/jobs.rs", RUNTIME_JOBS),
         GeneratedFile::new("runtime/src/jwt.rs", RUNTIME_JWT),

@@ -25,6 +25,7 @@ use rdkafka::error::KafkaError;
 use rdkafka::message::{Headers as _, Message as _, OwnedMessage};
 use rdkafka::{Offset, TopicPartitionList};
 
+use crate::outage::Told;
 use crate::Producer;
 
 pub const TOPIC: &str = "x-topic";
@@ -295,7 +296,7 @@ struct Backlog {
     waiting: BTreeMap<(i32, i64), Parked>,
 }
 
-fn reader(brokers: &str) -> Result<BaseConsumer> {
+fn reader(brokers: &str) -> Result<BaseConsumer<Told>> {
     ClientConfig::new()
         .set("bootstrap.servers", brokers)
         // Named because the client wants a name: never joined (partitions are assigned) and never committed to.
@@ -304,7 +305,7 @@ fn reader(brokers: &str) -> Result<BaseConsumer> {
         .set("enable.auto.offset.store", "false")
         .set("enable.partition.eof", "true")
         .set("auto.offset.reset", "earliest")
-        .create()
+        .create_with_context(Told)
         .context("cannot create the Kafka consumer")
 }
 
@@ -314,7 +315,7 @@ impl Backlog {
     }
 
     /// Reads what was written since the last time, to the end.
-    fn read(&mut self, consumer: &BaseConsumer) -> Result<()> {
+    fn read(&mut self, consumer: &BaseConsumer<Told>) -> Result<()> {
         let name = dead_letter_topic(self.topic);
         let metadata = consumer.fetch_metadata(Some(&name), KAFKA_TIMEOUT)?;
         let partitions: Vec<i32> =
