@@ -429,7 +429,7 @@ pub mod http {
     }
 }
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -544,11 +544,28 @@ pub async fn ensure_topics(brokers: &str, specs: &[TopicSpec]) -> Result<()> {
     }
 }
 
+/// The producers of this process, by broker address.
+static PRODUCERS: Mutex<BTreeMap<String, Producer>> = Mutex::new(BTreeMap::new());
+
+#[derive(Clone)]
 pub struct Producer {
     inner: FutureProducer<outage::Told>,
 }
 
 impl Producer {
+    /// The producer of this process, created the first time it is asked for. A producer has threads of its own, which take
+    /// CPU time even when nothing is published: one per consumer would cost more than the consumers.
+    pub fn shared(brokers: &str) -> Result<Self> {
+        let mut producers = PRODUCERS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(producer) = producers.get(brokers) {
+            return Ok(producer.clone());
+        }
+        let producer = Self::new(brokers)?;
+        producers.insert(brokers.to_string(), producer.clone());
+        Ok(producer)
+    }
+
+    /// A producer apart from the shared one, closed with its last clone.
     pub fn new(brokers: &str) -> Result<Self> {
         let inner: FutureProducer<outage::Told> = ClientConfig::new()
             .set("bootstrap.servers", brokers)
@@ -659,7 +676,6 @@ where
         .context("cannot create Kafka consumer")?;
     consumer.subscribe(&[topic])?;
     dead_letters::register(topic, group_id);
-    let dlq = Producer::new(brokers)?;
     tracing::info!("consuming {topic} as group {group_id}");
 
     // The records that wait for their next attempt, one per paused partition.
@@ -763,9 +779,12 @@ where
                 // Never drop a record silently: keep trying until the dead-letter topic accepts it.
                 // This blocks the consumer, which is the safe choice for at-least-once delivery.
                 let summary = retry::summary(&e);
-                while let Err(e) =
-                    dead_letters::park(&dlq, record, group_id, tries, &summary, &trace.traceparent()).await
-                {
+                let traceparent = trace.traceparent();
+                let park = async || {
+                    let dlq = Producer::shared(brokers)?;
+                    dead_letters::park(&dlq, record, group_id, tries, &summary, &traceparent).await
+                };
+                while let Err(e) = park().await {
                     tracing::error!("cannot publish to {topic}.dlq: {e:#}; retrying");
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
@@ -808,6 +827,62 @@ impl Held {
             paused: false,
             skipped: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod producer_tests {
+    use super::*;
+
+    /// Against the cluster the client library simulates.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_consumers_share_one_producer_created_when_an_event_is_parked() {
+        let kafka = rdkafka::mocking::MockCluster::new(1).unwrap();
+        for topic in ["paid", "paid.dlq", "sent", "sent.dlq"] {
+            kafka.create_topic(topic, 1, 1).unwrap();
+        }
+        let brokers = kafka.bootstrap_servers();
+        let shared = || PRODUCERS.lock().unwrap().contains_key(&brokers);
+        let (seen, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let consumers = ["paid", "sent"].map(|topic| {
+            let (brokers, seen) = (brokers.clone(), seen.clone());
+            tokio::spawn(async move {
+                let handler = move |_: ()| std::future::ready(seen.send(topic).map_err(Into::into));
+                consume::<(), _, _>(&brokers, "stock", topic, Retry::default(), handler).await
+            })
+        });
+        let publisher = Producer::new(&brokers).unwrap();
+        for topic in ["paid", "sent"] {
+            publisher.publish(topic, None, &()).await.unwrap();
+        }
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(30), events.recv()).await.expect("an event").unwrap();
+        }
+        assert!(!shared(), "nothing was parked yet");
+
+        // Not protobuf: parked at once.
+        for topic in ["paid", "sent"] {
+            publisher.publish_bytes(topic, None, &[0xff]).await.unwrap();
+        }
+        let parked: StreamConsumer = ClientConfig::new()
+            .set("bootstrap.servers", &brokers)
+            .set("group.id", "test")
+            .set("auto.offset.reset", "earliest")
+            .create()
+            .unwrap();
+        parked.subscribe(&["paid.dlq", "sent.dlq"]).unwrap();
+        for _ in 0..2 {
+            let record = tokio::time::timeout(Duration::from_secs(30), parked.recv()).await.expect("a parked event").unwrap();
+            assert_eq!(record.payload(), Some(&[0xff][..]));
+        }
+        assert!(shared());
+        let (one, other) = (Producer::shared(&brokers).unwrap(), Producer::shared(&brokers).unwrap());
+        let native = |p: &Producer| {
+            use rdkafka::producer::Producer as _;
+            p.inner.client().native_ptr()
+        };
+        assert_eq!(native(&one), native(&other));
+        consumers.iter().for_each(|c| c.abort());
     }
 }
 

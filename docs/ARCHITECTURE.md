@@ -185,7 +185,8 @@ flowchart LR
 - **Contrats** : un seul `.proto` (package = nom du projet). `protox` le compile en Rust pur, donc **pas de `protoc`**
   à installer. Les noms de topics deviennent des constantes (`topics::ORDERS_CREATED`).
 - **Runtime** (`crates/sb-codegen/templates/runtime`) : écrit tel quel dans chaque export. Il contient tout ce qui
-  n'a pas à varier : producer idempotent, création des topics au démarrage (avec attente du broker),
+  n'a pas à varier : producer idempotent (un seul par processus, `Producer::shared`, créé au premier envoi : chacun a ses
+  threads, qui coûtent du CPU même au repos), création des topics au démarrage (avec attente du broker),
   `consume()` at-least-once avec [reprises et DLQ](#reprises-et-files-derreurs-des-consumers), et l'[outbox](#persistance-et-outbox).
 - **Un service = un binaire**, organisé par responsabilité :
 

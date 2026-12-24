@@ -420,7 +420,7 @@ pub mod topic {
         let mut producer: Option<crate::Producer> = None;
         loop {
             if producer.is_none() {
-                producer = crate::Producer::new(&brokers)
+                producer = crate::Producer::shared(&brokers)
                     .inspect_err(|error| tracing::warn!(topic, %error, "jwks: cannot reach the broker"))
                     .ok();
             }
