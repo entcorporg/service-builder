@@ -9,8 +9,8 @@ use sb_app::scope::Var;
 use sb_app::stepform::{self, Kind};
 use sb_model::{
     Assignment, CmpOp, Column, Cookie, Expr, Field, JwksSource, ResponseHeader, SameSite,
-    SqlCondition, SqlJoin, SqlJoinKind, SqlJoinOn, SqlMissing, SqlOnConflict, SqlSort, SqlTest,
-    Step, Table, Weakness,
+    SqlCondition, SqlJoin, SqlJoinKind, SqlJoinOn, SqlMissing, SqlOnConflict, SqlOrderFrom,
+    SqlSort, SqlTest, Step, Table, Weakness,
 };
 use serde_json::Value;
 
@@ -72,8 +72,8 @@ pub fn has_editor(kind: &str, key: &str, spec_kind: &Kind, table: bool) -> bool 
         ("sql", "table") => true,
         (
             "sql",
-            "columns" | "conflict" | "columnAs" | "orderBy" | "joins" | "thenBy" | "cursor"
-            | "onConflict",
+            "columns" | "conflict" | "columnAs" | "orderBy" | "joins" | "thenBy" | "orderFrom"
+            | "cursor" | "onConflict",
         ) => table,
         ("sql", "computed" | "groupBy" | "measures" | "aggregates" | "children" | "filter") => {
             table
@@ -126,9 +126,10 @@ pub fn structured(
         ("include", "fragment") => fragment_pick(app, ui, id, service, text),
         ("sql", "columns" | "conflict") => columns_ticks(ui, &query?, text),
         ("sql", "columnAs") => column_as(ui, id, &v, text),
-        ("sql", "orderBy") => order_pick(ui, id, &query?, text),
+        ("sql", "orderBy") => order_pick(ui, id, &row_choices(&query?, &v), text),
         ("sql", "joins") => joins(app, ui, id, service, &query?, text),
-        ("sql", "thenBy") => then_by(ui, id, &query?, text),
+        ("sql", "thenBy") => then_by(ui, id, &row_choices(&query?, &v), text),
+        ("sql", "orderFrom") => order_from(app, ui, id, &row_choices(&query?, &v), text, vars),
         ("sql", "cursor") => cursor(app, ui, id, &query?, &v, text, vars),
         ("sql", "where") => conditions(app, ui, id, query.as_ref(), text, vars),
         ("sql", "missing") => missing(app, ui, id, text, vars),
@@ -146,15 +147,7 @@ pub fn structured(
             super::stepshape::measures(app, ui, id, &cols, text, vars)
         }
         ("sql", "filter") => {
-            let mut cols = query?.choices();
-            // A select also names what it computes for each row.
-            if v["op"] == "select" {
-                for key in ["computed", "aggregates"] {
-                    let fields = v[key].as_array().into_iter().flatten();
-                    cols.extend(fields.filter_map(|f| f["field"].as_str().map(String::from)));
-                }
-            }
-            super::stepshape::filter(app, ui, id, &cols, text, vars)
+            super::stepshape::filter(app, ui, id, &row_choices(&query?, &v), text, vars)
         }
         ("sql", "aggregates") => {
             super::stepshape::aggregates(app, ui, id, service, &query?, text, vars)
@@ -205,6 +198,18 @@ pub fn structured(
         }
     };
     Some(out)
+}
+
+/// The columns of a query, and in a select what it computes for each row: what a filter and a sort can name.
+fn row_choices(q: &Query, step: &Value) -> Vec<String> {
+    let mut out = q.choices();
+    if step["op"] == "select" {
+        for key in ["computed", "aggregates"] {
+            let fields = step[key].as_array().into_iter().flatten();
+            out.extend(fields.filter_map(|f| f["field"].as_str().map(String::from)));
+        }
+    }
+    out
 }
 
 fn table_of(app: &App, service: usize, step: &Value) -> Option<Table> {
@@ -649,6 +654,7 @@ pub(super) fn conditions(
                 SqlTest::Contains | SqlTest::StartsWith => f.ty = sb_model::FieldType::String,
                 _ => {}
             }
+            f.optional = c.optional && !f.repeated;
             f
         });
         let mut value = |ui: &mut Ui, reserve: f32| -> Option<Expr> {
@@ -679,6 +685,8 @@ pub(super) fn conditions(
                 super::assignments::pick(ui, (id, "op", i), &test_name(&c), &names, 110.0)
             {
                 set_test(&mut list[i], &v);
+                list[i].ignore_accents &= list[i].test.is_search();
+                list[i].optional &= list[i].test.has_value();
                 changed = true;
             }
             if !narrow && c.test.has_value() {
@@ -694,6 +702,23 @@ pub(super) fn conditions(
         if let Some(e) = new_value {
             list[i].value = e;
             changed = true;
+        }
+        if c.test.has_value() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                if let Some(on) =
+                    widgets::check(ui, c.optional, "seulement si la valeur est donnée")
+                {
+                    list[i].optional = on;
+                    changed = true;
+                }
+                if c.test.is_search()
+                    && let Some(on) = widgets::check(ui, c.ignore_accents, "sans les accents")
+                {
+                    list[i].ignore_accents = on;
+                    changed = true;
+                }
+            });
         }
     }
     if let Some(i) = remove {
@@ -1454,10 +1479,10 @@ pub(super) fn column_as(ui: &mut Ui, id: egui::Id, step: &Value, text: &str) -> 
     out
 }
 
-fn order_pick(ui: &mut Ui, id: egui::Id, q: &Query, text: &str) -> Option<String> {
+fn order_pick(ui: &mut Ui, id: egui::Id, choices: &[String], text: &str) -> Option<String> {
     let none = "aucun tri".to_string();
     let mut options = vec![none.clone()];
-    options.extend(q.choices());
+    options.extend_from_slice(choices);
     let current = if text.trim().is_empty() {
         none.clone()
     } else {
@@ -1692,16 +1717,14 @@ pub(super) fn joins(
 }
 
 /// The sort keys after the first one.
-pub(super) fn then_by(ui: &mut Ui, id: egui::Id, q: &Query, text: &str) -> Option<String> {
+pub(super) fn then_by(ui: &mut Ui, id: egui::Id, choices: &[String], text: &str) -> Option<String> {
     let mut list = parse::<Vec<SqlSort>>(text);
-    let choices = q.choices();
     let mut changed = false;
     let mut remove = None;
     for (i, k) in list.clone().into_iter().enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if let Some(v) =
-                super::assignments::pick(ui, (id, "col", i), &k.column, &choices, 160.0)
+            if let Some(v) = super::assignments::pick(ui, (id, "col", i), &k.column, choices, 160.0)
             {
                 list[i].column = v;
                 changed = true;
@@ -1729,6 +1752,104 @@ pub(super) fn then_by(ui: &mut Ui, id: egui::Id, q: &Query, text: &str) -> Optio
         changed = true;
     }
     changed.then(|| push(&list))
+}
+
+/// The sorts a request picks among: the text that names one, the names with what each sorts on, and the direction.
+fn order_from(
+    app: &mut App,
+    ui: &mut Ui,
+    id: egui::Id,
+    columns: &[String],
+    text: &str,
+    vars: &[Var],
+) -> Option<String> {
+    let current: Option<SqlOrderFrom> = serde_json::from_str(text).ok().flatten();
+    let mut on = current.is_some();
+    if ui
+        .checkbox(&mut on, "la requête choisit le tri dans une liste")
+        .on_hover_text("Sans choix de sa part, les lignes suivent le tri du bloc.")
+        .changed()
+    {
+        return Some(if on {
+            push(&SqlOrderFrom {
+                key: expr_of(None),
+                choices: columns
+                    .first()
+                    .map(|c| (c.replace('.', "_"), c.clone()))
+                    .into_iter()
+                    .collect(),
+                descending: None,
+            })
+        } else {
+            "null".into()
+        });
+    }
+    let mut from = current?;
+    let mut changed = false;
+    let mut optional = Field::new("sort", sb_model::FieldType::String);
+    optional.optional = true;
+    ui.horizontal(|ui| {
+        small(ui, "Nom du tri");
+        let edited = fill(ui, 0.0, |ui| {
+            let id = (id, "key");
+            expr_editor(app, ui, id, Some(&optional), false, Some(&from.key), vars)
+        });
+        if let Some(e) = edited.flatten() {
+            from.key = e;
+            changed = true;
+        }
+    });
+    for (i, (name, column)) in from.choices.clone().into_iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if let Some(v) = widgets::text_field_hint(ui, (id, "name", i), &name, 110.0, "nom")
+                && !v.is_empty()
+                && !from.choices.contains_key(&v)
+            {
+                from.choices.remove(&name);
+                from.choices.insert(v, column.clone());
+                changed = true;
+            }
+            if let Some(v) = super::assignments::pick(ui, (id, "sorts", i), &column, columns, 160.0)
+            {
+                from.choices.insert(name.clone(), v);
+                changed = true;
+            }
+            if icon_btn(ui, "trash", "Retirer ce tri", true).clicked() {
+                from.choices.remove(&name);
+                changed = true;
+            }
+        });
+    }
+    if link(ui, "+ Ajouter un tri").clicked()
+        && let Some(first) = columns.first()
+    {
+        let free = columns
+            .iter()
+            .find(|c| !from.choices.values().any(|v| v == *c))
+            .unwrap_or(first);
+        let mut name = free.replace('.', "_");
+        while from.choices.contains_key(&name) {
+            name.push('_');
+        }
+        from.choices.insert(name, free.clone());
+        changed = true;
+    }
+    ui.horizontal(|ui| {
+        small(ui, "Décroissant si");
+        let mut flag = Field::new("descending", sb_model::FieldType::Bool);
+        flag.optional = true;
+        let edited = fill(ui, 0.0, |ui| {
+            let id = (id, "down");
+            let now = from.descending.as_ref();
+            expr_editor(app, ui, id, Some(&flag), true, now, vars)
+        });
+        if let Some(e) = edited {
+            from.descending = e;
+            changed = true;
+        }
+    });
+    changed.then(|| push(&from))
 }
 
 /// The cursor: the value of each sort key for the row after which the page starts.

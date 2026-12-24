@@ -2226,9 +2226,14 @@ pub enum Step {
         /// joined one): `known_accounts.email` → `email`. The key is one of `columns`.
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         column_as: std::collections::BTreeMap<String, String>,
-        /// Select: more sort keys, after `orderBy`.
+        /// Select: more sort keys, after `orderBy`. Like it, each names a column, or a computed field or an aggregate per
+        /// row by its `field`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         then_by: Vec<SqlSort>,
+        /// Select: the first sort key picked by the request in a closed list, `orderBy` being the one used when it gives
+        /// none. `thenBy` follows it. Not with a `cursor`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order_from: Option<SqlOrderFrom>,
         /// Select, a list: the page size asked by the flow (a request field). It is held between 1 and `limit`, which is
         /// then the largest page and the size when the flow gives none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3651,6 +3656,7 @@ pub struct SqlChild {
 
 /// `column <op> value`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct SqlCondition {
     /// A column of the table, or `table.column` for a joined one.
     pub column: String,
@@ -3662,6 +3668,14 @@ pub struct SqlCondition {
     /// value, or null. The last two ignore `value`.
     #[serde(default, skip_serializing_if = "SqlTest::is_compare")]
     pub test: SqlTest,
+    /// `contains` and `startsWith` on a text column: accents do not count either (`equerre` finds `Équerre`, `oeillet`
+    /// finds `œillet`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignore_accents: bool,
+    /// A filter the request may leave out: without a value (absent, an empty text, an empty list) the condition keeps every
+    /// row, its alternatives included. Not on an update or a delete, nor on an alternative.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
     /// Alternatives: the condition holds when it does, or when any of these does (`(a OR b OR c)`). Each alternative may
     /// have its own. The conditions of the `where` stay AND-ed together.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3685,9 +3699,10 @@ pub enum SqlTest {
     Compare,
     /// The column is one of a list of values (`= ANY(list)`).
     In,
-    /// A text column contains the value, ignoring case. `%` and `_` in the value are plain characters.
+    /// A column contains the value, ignoring case: a text, or a uuid or a whole number as it is written. `%` and `_` in the
+    /// value are plain characters.
     Contains,
-    /// A text column starts with the value, ignoring case. `%` and `_` in the value are plain characters.
+    /// A column starts with the value, as `contains` reads it.
     StartsWith,
     /// The column is null.
     IsNull,
@@ -3703,6 +3718,11 @@ impl SqlTest {
     /// Whether the condition reads a value.
     pub fn has_value(self) -> bool {
         !matches!(self, SqlTest::IsNull | SqlTest::IsNotNull)
+    }
+
+    /// Whether it searches a text.
+    pub fn is_search(self) -> bool {
+        matches!(self, SqlTest::Contains | SqlTest::StartsWith)
     }
 }
 
@@ -3762,6 +3782,21 @@ pub struct SqlSort {
     pub column: String,
     #[serde(default)]
     pub descending: bool,
+}
+
+/// The first sort key of a select, picked by the request among those the author lists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SqlOrderFrom {
+    /// The name of the sort (a text of the flow). Absent or empty: the `orderBy` of the step. A name that is not one of
+    /// `choices` is refused with a 400.
+    pub key: Expr,
+    /// What each name sorts on: a column (`table.column` for a joined one), or the `field` of a computed field or of an
+    /// aggregate per row. An index on the column serves the sort.
+    pub choices: std::collections::BTreeMap<String, String>,
+    /// Whether the sort goes down (a bool of the flow), whichever key it is. Left out or absent: `descending` of the step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descending: Option<Expr>,
 }
 
 /// One column a select reads, resolved against the tables of the step.
@@ -3838,6 +3873,8 @@ impl SqlCondition {
             op,
             value,
             test: SqlTest::Compare,
+            ignore_accents: false,
+            optional: false,
             or: Vec::new(),
         }
     }

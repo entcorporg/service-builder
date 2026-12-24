@@ -15,6 +15,7 @@ mod http_call;
 mod sql_shape;
 
 use crate::project::*;
+use crate::sqlshape::{SqlRead, SqlSortKey};
 use crate::typing::{
     Scope, TemplatePart, TypeRef, coerce_literal, infer_literal, parse_template, resolve_path,
 };
@@ -2871,6 +2872,15 @@ impl<'a> Checker<'a> {
         for (i, c) in conditions.iter().enumerate() {
             self.sql_where(env, scope, table, joins, c, &format!("{path}/where/{i}"));
         }
+        if matches!(op, SqlOp::Update | SqlOp::Delete)
+            && let Some(i) = conditions.iter().position(|c| c.optional)
+        {
+            self.error(
+                "E_SQL_OPTIONAL",
+                format!("{path}/where/{i}/optional"),
+                "without a value this condition would be left out, and the write would touch rows it should not: only a read has optional conditions",
+            );
+        }
         self.sql_filter(env, scope, path, step);
         self.tenant_in_sql(t, scope, path, step);
         if !joins.is_empty() {
@@ -2894,8 +2904,9 @@ impl<'a> Checker<'a> {
                         "tick at least one column to read",
                     );
                 }
+                let read = step.sql_read().expect("an SQL step");
                 if let Some(o) = order_by
-                    && env.service.sql_column(table, joins, o).is_none()
+                    && env.service.sql_sort_key(&read, o).is_none()
                 {
                     self.error(
                         "E_UNKNOWN_COLUMN",
@@ -3380,6 +3391,7 @@ impl<'a> Checker<'a> {
     fn sql_read_only_fields(step: &Step) -> bool {
         let Step::Sql {
             then_by,
+            order_from,
             limit_from,
             offset,
             cursor,
@@ -3392,6 +3404,7 @@ impl<'a> Checker<'a> {
             return false;
         };
         !then_by.is_empty()
+            || order_from.is_some()
             || limit_from.is_some()
             || offset.is_some()
             || !cursor.is_empty()
@@ -3410,6 +3423,31 @@ impl<'a> Checker<'a> {
         c: &SqlCondition,
         cp: &str,
     ) {
+        if let Some(i) =
+            c.or.iter()
+                .position(|alt| alt.all().iter().any(|a| a.optional))
+        {
+            self.error(
+                "E_SQL_OPTIONAL",
+                format!("{cp}/or/{i}"),
+                "an alternative without a value holds for no row already: `optional` goes on the condition that carries `or`",
+            );
+        }
+        self.sql_alternative(env, scope, table, joins, c, cp, c.optional);
+    }
+
+    /// A condition, then its alternatives. `absent`: the values may be missing, the condition they stand in is optional.
+    #[allow(clippy::too_many_arguments)]
+    fn sql_alternative(
+        &mut self,
+        env: &Env,
+        scope: &Scope,
+        table: &str,
+        joins: &[SqlJoin],
+        c: &SqlCondition,
+        cp: &str,
+        absent: bool,
+    ) {
         match env.service.sql_column(table, joins, &c.column) {
             None => self.error(
                 "E_UNKNOWN_COLUMN",
@@ -3417,7 +3455,7 @@ impl<'a> Checker<'a> {
                 Self::unknown_sql_column(table, joins, &c.column),
             ),
             Some((ct, col, left)) => {
-                self.sql_test(scope, c, col, left, cp);
+                self.sql_test(scope, c, col, left, cp, absent);
                 if ct.name != *table && ct.tenant_column.as_deref() == Some(col.name.as_str()) {
                     self.error(
                         "E_TENANT_MANUAL",
@@ -3431,14 +3469,49 @@ impl<'a> Checker<'a> {
             }
         }
         for (i, alt) in c.or.iter().enumerate() {
-            self.sql_where(env, scope, table, joins, alt, &format!("{cp}/or/{i}"));
+            self.sql_alternative(
+                env,
+                scope,
+                table,
+                joins,
+                alt,
+                &format!("{cp}/or/{i}"),
+                absent,
+            );
         }
     }
 
     /// A condition of a `where`: its value is typed after the column (or a list of them, or a text), by what is tested.
-    fn sql_test(&mut self, scope: &Scope, c: &SqlCondition, col: &Column, left: bool, path: &str) {
+    fn sql_test(
+        &mut self,
+        scope: &Scope,
+        c: &SqlCondition,
+        col: &Column,
+        left: bool,
+        path: &str,
+        absent: bool,
+    ) {
         let value = format!("{path}/value");
+        if c.optional && (!c.test.has_value() || matches!(c.value, Expr::Now)) {
+            self.error(
+                "E_SQL_OPTIONAL",
+                format!("{path}/optional"),
+                "this condition reads no value of the request: it cannot be left out for want of one",
+            );
+        }
+        if c.ignore_accents && !(c.test.is_search() && col.ty == ColumnType::String) {
+            self.error(
+                "E_SQL_TEST_VALUE",
+                format!("{path}/ignoreAccents"),
+                "accents are only ignored by `contains` and `startsWith`, on a text column",
+            );
+        }
         match c.test {
+            SqlTest::Compare if absent && !matches!(c.value, Expr::Now) => {
+                let mut want = Self::column_type(col);
+                want.optional = true;
+                self.check_expr(scope, &c.value, Some(&want), &value);
+            }
             SqlTest::Compare => self.sql_value(scope, &c.value, col, &value),
             SqlTest::In => {
                 if matches!(c.value, Expr::Now) {
@@ -3452,12 +3525,15 @@ impl<'a> Checker<'a> {
                 self.check_expr(scope, &c.value, Some(&list), &value);
             }
             SqlTest::Contains | SqlTest::StartsWith => {
-                if col.ty != ColumnType::String {
+                if !matches!(
+                    col.ty,
+                    ColumnType::String | ColumnType::Uuid | ColumnType::Int32 | ColumnType::Int64
+                ) {
                     self.error(
                         "E_SQL_TEST_VALUE",
                         format!("{path}/test"),
                         format!(
-                            "a text search needs a text column: `{}` is {}",
+                            "a text search needs a text, a uuid or a whole number: `{}` is {}",
                             col.name,
                             col.ty.sql()
                         ),
@@ -3467,12 +3543,9 @@ impl<'a> Checker<'a> {
                     self.error("E_SQL_TEST_VALUE", &value, "`now()` is not a text");
                     return;
                 }
-                self.check_expr(
-                    scope,
-                    &c.value,
-                    Some(&TypeRef::scalar(FieldType::String)),
-                    &value,
-                );
+                let mut want = TypeRef::scalar(FieldType::String);
+                want.optional = absent;
+                self.check_expr(scope, &c.value, Some(&want), &value);
             }
             SqlTest::IsNull | SqlTest::IsNotNull => {
                 if !col.nullable && !left {
@@ -3607,6 +3680,7 @@ impl<'a> Checker<'a> {
             into,
             order_by,
             then_by,
+            order_from,
             limit,
             limit_from,
             offset,
@@ -3620,12 +3694,23 @@ impl<'a> Checker<'a> {
         else {
             return;
         };
+        let read = step.sql_read().expect("an SQL step");
         for (i, k) in then_by.iter().enumerate() {
-            if env.service.sql_column(table, joins, &k.column).is_none() {
+            if env.service.sql_sort_key(&read, &k.column).is_none() {
                 self.error(
                     "E_UNKNOWN_COLUMN",
                     format!("{path}/thenBy/{i}/column"),
                     Self::unknown_sql_column(table, joins, &k.column),
+                );
+            }
+        }
+        if let Some(from) = order_from {
+            self.sql_order_from(env, scope, path, &read, from, order_by.is_some());
+            if !cursor.is_empty() {
+                self.error(
+                    "E_SQL_ORDER_FROM",
+                    format!("{path}/cursor"),
+                    "a cursor holds the values of a fixed sort: page a sort the request picks with `offset`",
                 );
             }
         }
@@ -3688,6 +3773,14 @@ impl<'a> Checker<'a> {
             let mut unique_per_table: HashMap<&str, Vec<&str>> = HashMap::new();
             for (i, (k, e)) in keys.iter().zip(cursor).enumerate() {
                 let Some((kt, kc, left)) = env.service.sql_column(table, joins, k) else {
+                    // An unknown name is reported where it is written.
+                    if env.service.sql_sort_key(&read, k).is_some() {
+                        self.error(
+                            "E_SQL_CURSOR_COLUMN",
+                            format!("{path}/cursor/{i}"),
+                            format!("`{k}` is computed by the select: a cursor compares columns, page this sort with `offset`"),
+                        );
+                    }
                     continue;
                 };
                 if kc.nullable || left {
@@ -3757,6 +3850,76 @@ impl<'a> Checker<'a> {
         }
         if let Some(v) = last_bind {
             self.check_var_name(v, &format!("{path}/lastBind"));
+        }
+    }
+
+    /// The sorts a request picks among: each names a column or a value the select computes, and not both.
+    fn sql_order_from(
+        &mut self,
+        env: &Env,
+        scope: &Scope,
+        path: &str,
+        read: &SqlRead,
+        from: &SqlOrderFrom,
+        fallback: bool,
+    ) {
+        let base = format!("{path}/orderFrom");
+        let optional = |ty| {
+            let mut want = TypeRef::scalar(ty);
+            want.optional = true;
+            want
+        };
+        let text = optional(FieldType::String);
+        self.check_expr(scope, &from.key, Some(&text), &format!("{base}/key"));
+        if let Some(e) = &from.descending {
+            let flag = optional(FieldType::Bool);
+            self.check_expr(scope, e, Some(&flag), &format!("{base}/descending"));
+        }
+        if !fallback {
+            self.error(
+                "E_SQL_ORDER_FROM",
+                format!("{path}/orderBy"),
+                "say how the rows are sorted when the request picks nothing (`orderBy`)",
+            );
+        }
+        if from.choices.is_empty() {
+            self.error(
+                "E_SQL_ORDER_FROM",
+                format!("{base}/choices"),
+                "give at least one sort: its name, and the column it sorts on",
+            );
+        }
+        for (name, column) in &from.choices {
+            let at = format!("{base}/choices/{name}");
+            if name.trim().is_empty() {
+                self.error(
+                    "E_SQL_ORDER_FROM",
+                    &at,
+                    "a sort needs a name: an empty one already means `orderBy`",
+                );
+            }
+            match env.service.sql_sort_key(read, column) {
+                None => self.error(
+                    "E_UNKNOWN_COLUMN",
+                    &at,
+                    Self::unknown_sql_column(read.table, read.joins, column),
+                ),
+                Some(SqlSortKey::Column(t, _))
+                    if (read.computed.iter().map(|c| &c.field))
+                        .chain(read.aggregates.iter().map(|a| &a.field))
+                        .any(|f| f == column) =>
+                {
+                    self.error(
+                        "E_SQL_ORDER_FROM",
+                        &at,
+                        format!(
+                            "`{column}` is both a column and a field the select computes: write `{}.{column}` for the column, or rename the field",
+                            t.name
+                        ),
+                    );
+                }
+                Some(_) => {}
+            }
         }
     }
 
@@ -14715,12 +14878,194 @@ mod tests {
     }
 
     #[test]
+    fn a_sort_is_picked_in_a_closed_list_or_names_a_computed_field() {
+        let path = |p: &str| Expr::Path { path: p.into() };
+        let picked = |edit: &dyn Fn(&mut Step)| {
+            let mut p = with_reads();
+            let step = reads_step(&mut p);
+            if let Step::Sql {
+                cursor,
+                order_from,
+                offset,
+                ..
+            } = step
+            {
+                cursor.clear();
+                *offset = Some(Expr::Literal { value: 0.into() });
+                *order_from = Some(SqlOrderFrom {
+                    key: path("input.after_id"),
+                    choices: [("title", "title"), ("author", "authors.name")]
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .into(),
+                    descending: None,
+                });
+            }
+            edit(step);
+            validate(&p)
+                .into_iter()
+                .map(|d| (d.code, d.path.rsplit('/').next().unwrap().to_string()))
+                .collect::<Vec<_>>()
+        };
+        let of = |code: &str, at: &str| vec![(code.to_string(), at.to_string())];
+        assert_eq!(picked(&|_| ()), vec![]);
+        let from = |s: &mut Step, edit: &dyn Fn(&mut SqlOrderFrom)| {
+            if let Step::Sql {
+                order_from: Some(from),
+                ..
+            } = s
+            {
+                edit(from);
+            }
+        };
+        let d = picked(&|s| from(s, &|f| drop(f.choices.insert("x".into(), "nope".into()))));
+        assert_eq!(d, of("E_UNKNOWN_COLUMN", "x"));
+        let d = picked(&|s| from(s, &|f| f.choices.clear()));
+        assert_eq!(d, of("E_SQL_ORDER_FROM", "choices"));
+        let d = picked(&|s| from(s, &|f| f.descending = Some(path("input.search"))));
+        assert_eq!(d[0].1, "descending", "{d:?}");
+        // The keys of a cursor are those of one sort.
+        let d = picked(&|s| {
+            if let Step::Sql { cursor, offset, .. } = s {
+                *offset = None;
+                *cursor = vec![path("input.after_title"), path("input.after_id")];
+            }
+        });
+        assert_eq!(d, of("E_SQL_ORDER_FROM", "cursor"));
+        let d = picked(&|s| {
+            if let Step::Sql { order_by, .. } = s {
+                *order_by = None;
+            }
+        });
+        assert!(
+            d.contains(&("E_SQL_ORDER_FROM".into(), "orderBy".into())),
+            "{d:?}"
+        );
+        // A computed field sorts, but carries no cursor; a choice does not hesitate between it and a column.
+        let computed = |s: &mut Step, field: &str| {
+            if let Step::Sql {
+                computed, columns, ..
+            } = s
+            {
+                columns.retain(|c| c != field);
+                computed.push(SqlComputed {
+                    field: field.into(),
+                    expr: SqlExpr::Column {
+                        column: "title".into(),
+                    },
+                });
+            }
+        };
+        let d = picked(&|s| {
+            computed(s, "title");
+            from(s, &|f| {
+                drop(f.choices.insert("title".into(), "posts.title".into()))
+            });
+        });
+        assert_eq!(d, vec![]);
+        let d = picked(&|s| computed(s, "title"));
+        assert_eq!(d, of("E_SQL_ORDER_FROM", "title"));
+        let d = picked(&|s| {
+            computed(s, "sort_text");
+            if let Step::Sql {
+                order_by,
+                then_by,
+                order_from,
+                offset,
+                cursor,
+                ..
+            } = s
+            {
+                (*order_by, *order_from, *offset) = (Some("sort_text".into()), None, None);
+                then_by[0].column = "sort_text".into();
+                *cursor = vec![path("input.after_title"), path("input.after_id")];
+            }
+        });
+        let codes: Vec<&str> = d.iter().map(|(c, _)| c.as_str()).collect();
+        assert!(!codes.contains(&"E_UNKNOWN_COLUMN"), "{d:?}");
+        assert_eq!(
+            codes
+                .iter()
+                .filter(|c| **c == "E_SQL_CURSOR_COLUMN")
+                .count(),
+            2,
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn a_condition_may_be_left_out_by_a_request_that_gives_no_value() {
+        let codes = |edit: &dyn Fn(&mut SqlCondition), op: SqlOp| {
+            let mut p = with_reads();
+            let absent = || Expr::Path {
+                path: "input.after_title".into(),
+            };
+            let mut c = SqlCondition::new("title", CmpOp::Eq, absent());
+            c.optional = true;
+            c.or = vec![SqlCondition::new("post_id", CmpOp::Eq, absent())];
+            edit(&mut c);
+            if op == SqlOp::Delete {
+                let mut delete = reads_step(&mut p).clone();
+                if let Step::Sql {
+                    id,
+                    op,
+                    bind,
+                    columns,
+                    many,
+                    into,
+                    conditions,
+                    order_by,
+                    then_by,
+                    limit,
+                    joins,
+                    limit_from,
+                    cursor,
+                    total_bind,
+                    more_bind,
+                    last_bind,
+                    ..
+                } = &mut delete
+                {
+                    *id = "gone".into();
+                    *op = SqlOp::Delete;
+                    (*bind, *into, *order_by) = (None, None, None);
+                    (*total_bind, *more_bind, *last_bind) = (None, None, None);
+                    (*many, *limit, *limit_from) = (false, None, None);
+                    columns.clear();
+                    joins.clear();
+                    then_by.clear();
+                    cursor.clear();
+                    *conditions = vec![c];
+                }
+                *reads_step(&mut p) = delete;
+            } else if let Step::Sql { conditions, .. } = reads_step(&mut p) {
+                conditions.push(c);
+            }
+            validate(&p)
+                .into_iter()
+                .filter(|d| d.path.contains("/where"))
+                .map(|d| d.code)
+                .collect::<Vec<_>>()
+        };
+        assert!(codes(&|_| (), SqlOp::Select).is_empty());
+        // Without the option, a value that may be missing does not fill a column that is never null.
+        assert!(!codes(&|c| c.optional = false, SqlOp::Select).is_empty());
+        assert_eq!(codes(&|_| (), SqlOp::Delete), ["E_SQL_OPTIONAL"]);
+        let codes = |edit| codes(edit, SqlOp::Select);
+        assert_eq!(codes(&|c| c.or[0].optional = true), ["E_SQL_OPTIONAL"]);
+        assert!(codes(&|c| c.test = SqlTest::IsNull).contains(&"E_SQL_OPTIONAL".to_string()));
+        assert_eq!(codes(&|c| c.ignore_accents = true), ["E_SQL_TEST_VALUE"]);
+        assert!(codes(&|c| (c.test, c.ignore_accents) = (SqlTest::Contains, true)).is_empty());
+    }
+
+    #[test]
     fn the_tests_of_a_condition_are_typed_by_what_they_do() {
         let broken = |test: SqlTest, column: &str, value: Expr| {
             let mut p = with_reads();
             if let Step::Sql { conditions, .. } = reads_step(&mut p) {
                 conditions.push(SqlCondition {
                     or: Vec::new(),
+                    ignore_accents: false,
+                    optional: false,
                     column: column.into(),
                     op: CmpOp::Eq,
                     value,

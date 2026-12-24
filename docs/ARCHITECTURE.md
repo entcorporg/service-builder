@@ -957,11 +957,27 @@ Le bloc **SQL** est un bloc de logique à part entière. Il lit une table du ser
   tenant d'une table jointe vient de la variable de même nom que la colonne, comme pour la table du bloc (`E_TENANT_SCOPE` si elle
   manque) ; filtrer soi-même sa colonne est refusé (`E_TENANT_MANUAL`).
 - **Tests de condition** (`test` sur chaque condition) : `compare` (défaut, avec `op`), `in` (appartient à une liste du flux,
-  `= ANY`), `contains` / `startsWith` (colonne texte, insensible à la casse ; les `%` et `_` de la valeur sont du texte, pas des
-  jokers), `isNull` / `isNotNull` (sans valeur). `E_SQL_TEST_VALUE`, `W_SQL_NEVER_NULL`.
+  `= ANY`), `contains` / `startsWith` (insensible à la casse ; les `%` et `_` de la valeur sont du texte, pas des jokers ;
+  colonne texte, ou uuid, int32 et int64 comparés tels qu'ils s'écrivent), `isNull` / `isNotNull` (sans valeur).
+  `E_SQL_TEST_VALUE`, `W_SQL_NEVER_NULL`.
+  `ignoreAccents: true` (`contains` et `startsWith` sur une colonne texte) : « equerre » trouve « Équerre », « oeillet » trouve
+  « œillet ». Les deux côtés sont décomposés (`normalize(…, NFD)`) et perdent leurs accents dans la requête, sans extension
+  PostgreSQL ; `ø` et `ß` restent ce qu'ils sont. Aucun index ordinaire ne sert une telle recherche.
+  `optional: true` : un filtre que la requête peut ne pas donner. Sans valeur (champ absent, texte vide, liste vide ou faite de
+  textes vides, comme `split("", ",")`), la condition garde toutes les lignes, ses alternatives comprises
+  (`($1 IS NULL OR a OR b)`) ; dans une alternative, une valeur absente ne correspond à rien. Refusé (`E_SQL_OPTIONAL`) sur un
+  `update` ou un `delete`, qui toucheraient alors toutes les lignes, sur une alternative, et sans valeur à lire (`isNull`, `now`).
   Une condition peut porter `or` : une liste d'alternatives (elles-mêmes conditions, imbriquables) ; elle devient `(a OR b OR c)` au milieu des `AND` du `where`. Chaque alternative est validée comme une condition à part.
 - **Upsert** : `op: upsert` + `conflict` (colonnes de la clé unique) = `INSERT … ON CONFLICT (clé) DO UPDATE SET` : les autres colonnes écrites prennent la nouvelle valeur (`EXCLUDED`), sauf la clé primaire : la ligne existante garde son identifiant, que d'autres lignes peuvent référencer. Une colonne à écrire seulement à l'insertion s'omet des `values` et prend son `default`. Sur une table à tenant, une ligne d'un autre tenant portant la clé n'est jamais écrasée (`WHERE table.tenant = EXCLUDED.tenant`). Refusé sur une table à suppression douce (`E_SQL_UPSERT_SOFT_DELETE`). La clé doit correspondre à un index unique de la table.
-- **Tri sur plusieurs colonnes** : `orderBy` + `descending`, puis `thenBy` (colonne, sens).
+- **Tri sur plusieurs colonnes** : `orderBy` + `descending`, puis `thenBy` (colonne, sens). Dans un select (pas dans ses
+  `children`), chacun peut aussi nommer le `field` d'un champ calculé ou d'un agrégat par ligne ; un tel tri ne porte pas de
+  curseur (`E_SQL_CURSOR_COLUMN`).
+- **Tri choisi par la requête** : `orderFrom` : `{key, choices, descending}`. `key` est un texte du flux, `choices` une liste fermée
+  (`{"product": "products.name", "quantity": "signed_qty"}` : nom du tri → colonne, champ calculé ou agrégat), `descending` un
+  booléen du flux qui vaut pour toutes les clés (absent : celui de l'étape). Clé absente ou vide : `orderBy`, obligatoire ; clé
+  inconnue : 400 qui cite les noms acceptés. `thenBy` suit, avec ses propres sens. Le `ORDER BY` est choisi à l'exécution parmi
+  des fragments écrits par le générateur (le texte reçu n'entre jamais dans la requête) et nomme la colonne elle-même : son index
+  sert, ce qu'un `CASE` dans le tri empêcherait. Se pagine par `offset`, pas par `cursor`. `E_SQL_ORDER_FROM`.
 - **Pagination** (une liste, avec `limit`, la plus grande page) : `limitFrom` (taille demandée par le flux, ramenée entre 1 et
   `limit` ; absente, c'est `limit`), `offset` (lignes sautées, plafonné à 1 000 000) **ou** `cursor` (pagination par clé : une valeur
   par clé de tri, celles de la dernière ligne de la page précédente ; une valeur absente, donc un champ optionnel, lit la première

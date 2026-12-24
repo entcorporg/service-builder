@@ -77,6 +77,17 @@ fn each_condition_column(v: &mut Value, f: &mut impl FnMut(&mut Value)) {
     }
 }
 
+/// Runs `f` on what each sort of an `orderFrom` sorts on.
+fn each_sort_choice(o: &mut serde_json::Map<String, Value>, f: impl FnMut(&mut Value)) {
+    if let Some(choices) = o
+        .get_mut("orderFrom")
+        .and_then(|from| from.get_mut("choices"))
+        .and_then(Value::as_object_mut)
+    {
+        choices.values_mut().for_each(f);
+    }
+}
+
 /// What a read names beyond its columns, joins and conditions: the columns of its computed fields, groups and measures,
 /// and what ties its aggregates and its children to it. `in_query` fixes a column name of the read itself; `in_table`
 /// gives the fixer of the names inside an aggregate over `table`, and renames a `refColumn` of that table.
@@ -421,6 +432,7 @@ fn requalify(o: &mut serde_json::Map<String, Value>, from: &str, to: &str) {
     if let Some(c) = o.get_mut("orderBy") {
         fix(c);
     }
+    each_sort_choice(o, fix);
     for k in o
         .get_mut("thenBy")
         .and_then(Value::as_array_mut)
@@ -678,6 +690,7 @@ fn requalify_column(
     if let Some(c) = o.get_mut("orderBy") {
         fix(c);
     }
+    each_sort_choice(o, fix);
     for key in ["thenBy", "where"] {
         for k in o
             .get_mut(key)
@@ -818,6 +831,13 @@ fn drop_from_joins(o: &mut serde_json::Map<String, Value>, table: &str, column: 
     }
     if let Some(c) = o.get_mut("thenBy").and_then(Value::as_array_mut) {
         c.retain(|k| !qualified_gone(&k["column"]));
+    }
+    if let Some(c) = o
+        .get_mut("orderFrom")
+        .and_then(|from| from.get_mut("choices"))
+        .and_then(Value::as_object_mut)
+    {
+        c.retain(|_, v| !qualified_gone(v));
     }
 }
 
@@ -1278,6 +1298,40 @@ mod tests {
         let item = p.messages.iter().find(|m| m.name == "PostItem").unwrap();
         assert!(item.fields.iter().any(|f| f.name == "authors_full_name"));
         assert_eq!(errors(&p), 0, "{:?}", sb_codegen::diagnose(&p));
+    }
+
+    #[test]
+    fn the_sorts_a_request_picks_among_follow_a_rename_and_a_drop() {
+        let mut p = sample::showcase();
+        for s in p.services[0].routes.iter_mut().flat_map(|r| &mut r.steps) {
+            if let Step::Sql {
+                table,
+                many: true,
+                order_from,
+                ..
+            } = s
+                && table == "posts"
+            {
+                let choices = [("by_title", "title"), ("by_author", "authors.name")];
+                *order_from = Some(sb_model::SqlOrderFrom {
+                    key: sb_model::Expr::Path {
+                        path: "input.search".into(),
+                    },
+                    choices: choices.map(|(k, v)| (k.into(), v.into())).into(),
+                    descending: None,
+                });
+            }
+        }
+        let sorts = |p: &Project| posts_step(p)["orderFrom"]["choices"].clone();
+        column(&mut p, "Orders", "posts", "title", "heading");
+        column(&mut p, "Orders", "authors", "name", "full_name");
+        table(&mut p, "Orders", "authors", "writers");
+        assert_eq!(
+            sorts(&p),
+            serde_json::json!({"by_title": "heading", "by_author": "writers.full_name"})
+        );
+        drop_column(&mut p, "Orders", "writers", "full_name");
+        assert_eq!(sorts(&p), serde_json::json!({"by_title": "heading"}));
     }
 
     #[test]

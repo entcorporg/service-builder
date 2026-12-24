@@ -424,6 +424,7 @@ fn field_name(key: &str) -> String {
         "joins" => "Jointures",
         "columnAs" => "Noms des champs",
         "thenBy" => "Tri secondaire",
+        "orderFrom" => "Tri choisi par la requête",
         "limitFrom" => "Taille de page (depuis le flux)",
         "offset" => "Décalage (lignes sautées)",
         "cursor" => "Curseur (page suivante)",
@@ -650,6 +651,7 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
                 spec.key.as_str(),
                 "joins"
                     | "thenBy"
+                    | "orderFrom"
                     | "limitFrom"
                     | "offset"
                     | "cursor"

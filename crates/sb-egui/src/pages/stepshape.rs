@@ -1534,7 +1534,7 @@ pub(super) fn children(
                 }
             });
             if c.order_by.is_some()
-                && let Some(v) = then_by(ui, id.with("then"), &sub, &push(&c.then_by))
+                && let Some(v) = then_by(ui, id.with("then"), &cols, &push(&c.then_by))
             {
                 next[i].then_by = parse::<Vec<SqlSort>>(&v);
                 changed = true;

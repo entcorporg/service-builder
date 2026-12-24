@@ -324,6 +324,15 @@ fn the_fields_that_shape_a_step_are_drawn() {
                 vec![
                     ("computed", every_kind.clone()),
                     (
+                        "orderFrom",
+                        json!({"key": {"kind": "path", "path": ""}, "choices": {"id": "id", "a": "a"}}),
+                    ),
+                    (
+                        "where",
+                        json!([{"column": "id", "test": "contains", "ignoreAccents": true, "optional": true,
+                        "value": {"kind": "path", "path": ""}}]),
+                    ),
+                    (
                         "aggregates",
                         json!([{"field": "n", "func": "avg", "table": table, "on": [{"column": "id", "refColumn": "id"}],
                         "expr": column, "where": [], "filter": compare}]),
@@ -362,6 +371,7 @@ fn the_fields_that_shape_a_step_are_drawn() {
     // The example has a step for each of them: nothing here is drawn by chance.
     for wanted in [
         "sql.computed",
+        "sql.orderFrom",
         "sql.aggregates",
         "sql.children",
         "sql.groupBy",

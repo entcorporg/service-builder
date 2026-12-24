@@ -568,6 +568,28 @@ impl Service {
     }
 }
 
+/// What a sort key of a select names.
+#[derive(Debug, Clone, Copy)]
+pub enum SqlSortKey<'a> {
+    Column(&'a Table, &'a Column),
+    /// A computed field or an aggregate per row, sorted on under the name the select gives it.
+    Field(&'a str),
+}
+
+impl Service {
+    /// What the sort key `name` of `read` stands for: a column first, a value the select computes otherwise.
+    pub fn sql_sort_key<'a>(&'a self, read: &SqlRead<'a>, name: &str) -> Option<SqlSortKey<'a>> {
+        if let Some((table, column, _)) = self.sql_column(read.table, read.joins, name) {
+            return Some(SqlSortKey::Column(table, column));
+        }
+        let computed = read.computed.iter().map(|c| c.field.as_str());
+        computed
+            .chain(read.aggregates.iter().map(|a| a.field.as_str()))
+            .find(|f| *f == name)
+            .map(SqlSortKey::Field)
+    }
+}
+
 /// The name of the table that stands for the computed fields and aggregates of a select inside its `filter`.
 pub const SQL_FIELD_TABLE: &str = "__field";
 

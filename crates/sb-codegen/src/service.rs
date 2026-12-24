@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sb_model::names::route_params;
 use sb_model::names::{shouty, snake, topic_const};
+use sb_model::sqlshape::SqlSortKey;
 use sb_model::transaction::{
     always_returns, gives_back, has_raw, only_reads, opens_here, slow_steps, writes_itself,
 };
@@ -5626,8 +5627,19 @@ fn column_type_ref(col: &Column) -> TypeRef {
     t
 }
 
+/// Where a statement leaves the sort the request picks, written when it runs.
+const SORT_MARK: &str = "{sort}";
+
 type SqlColumnOf<'a> =
     dyn Fn(&str) -> Result<(&'a sb_model::Table, &'a Column, bool), CodegenError> + 'a;
+
+/// A text without its accents, in lower case and with its ligatures written out, whatever the locale of the database and
+/// with no extension.
+fn unaccented(sql: &str) -> String {
+    format!(
+        "replace(replace(lower(regexp_replace(normalize({sql}, NFD), '[\\u0300-\\u036f]', '', 'g')), 'œ', 'oe'), 'æ', 'ae')"
+    )
+}
 
 /// One condition of a `WHERE`, with its alternatives: `(a OR b)` when it has some. The values it reads join `binds`.
 fn where_condition<'a>(
@@ -5638,22 +5650,48 @@ fn where_condition<'a>(
     qual: &dyn Fn(&str, &Column) -> String,
     binds: &mut Vec<String>,
 ) -> Result<String, CodegenError> {
+    alternative(project, scope, cond, resolve, qual, binds, cond.optional)
+}
+
+/// [`where_condition`], for a condition or an alternative of one. `absent`: the values may be missing, an empty text
+/// counting as none.
+fn alternative<'a>(
+    project: &Project,
+    scope: &Scope,
+    cond: &sb_model::SqlCondition,
+    resolve: &SqlColumnOf<'a>,
+    qual: &dyn Fn(&str, &Column) -> String,
+    binds: &mut Vec<String>,
+    absent: bool,
+) -> Result<String, CodegenError> {
     let (ct, column, _) = resolve(&cond.column)?;
     let lhs = qual(&ct.name, column);
+    let given = |text: &str| {
+        format!(
+            "{}.filter(|v: &String| !v.is_empty())",
+            crate::expr::grouped(text)
+        )
+    };
+    let is_text = column_rust(column).contains("String");
+    // How the statement knows that the request gave nothing.
+    let mut nothing = None;
 
     let piece = match cond.test {
         sb_model::SqlTest::Compare => {
             let right = if matches!(cond.value, Expr::Now) {
                 "now()".to_string()
             } else {
-                binds.push(lower_bound(
-                    project,
-                    scope,
-                    &cond.value,
-                    &column_type_ref(column),
-                )?);
+                let mut want = column_type_ref(column);
+                want.optional |= absent;
+                let value = lower_bound(project, scope, &cond.value, &want)?;
+                binds.push(if absent && is_text {
+                    given(&value)
+                } else {
+                    value
+                });
                 placeholder(binds.len(), column)
             };
+            nothing = Some(format!("{right} IS NULL"));
             Some(format!("{lhs} {} {right}", cond.sql_op()))
         }
         sb_model::SqlTest::In => {
@@ -5661,40 +5699,78 @@ fn where_condition<'a>(
                 repeated: true,
                 ..TypeRef::scalar(column.ty.field_type())
             };
-            binds.push(lower_bound(project, scope, &cond.value, &list)?);
+            let values = lower_bound(project, scope, &cond.value, &list)?;
+            // An empty text split into a list gives one empty text: the request named nothing.
+            binds.push(if absent && is_text {
+                format!(
+                    "{}.into_iter().filter(|v: &String| !v.is_empty()).collect::<Vec<String>>()",
+                    crate::expr::grouped(&values)
+                )
+            } else {
+                values
+            });
             let cast = if column.ty.is_text_cast() {
                 format!("::{}[]", column.ty.sql().to_lowercase())
             } else {
                 String::new()
             };
+            nothing = Some(format!("cardinality(${}{cast}) = 0", binds.len()));
             Some(format!("{lhs} = ANY(${}{cast})", binds.len()))
         }
         sb_model::SqlTest::Contains | sb_model::SqlTest::StartsWith => {
-            let text = lower(
-                project,
-                scope,
-                &cond.value,
-                &TypeRef::scalar(sb_model::FieldType::String),
-            )?;
+            let mut want = TypeRef::scalar(sb_model::FieldType::String);
+            want.optional = absent;
+            let text = if absent {
+                lower_bound(project, scope, &cond.value, &want)?
+            } else {
+                lower(project, scope, &cond.value, &want)?
+            };
             // `%` and `_` of the value are text, not wildcards: the escape character is the backslash.
             let escaped = format!(
                 r#"{}.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")"#,
-                crate::expr::receiver(&text)
+                if absent {
+                    "v".to_string()
+                } else {
+                    crate::expr::receiver(&text)
+                }
             );
-            binds.push(if cond.test == sb_model::SqlTest::Contains {
+            let pattern = if cond.test == sb_model::SqlTest::Contains {
                 format!(r#"format!("%{{}}%", {escaped})"#)
             } else {
                 format!(r#"format!("{{}}%", {escaped})"#)
+            };
+            binds.push(if absent {
+                format!("{}.map(|v| {pattern})", given(&text))
+            } else {
+                pattern
             });
-            Some(format!("{lhs} ILIKE ${} ESCAPE '\\'", binds.len()))
+            let value = format!("${}", binds.len());
+            nothing = Some(format!("{value}::text IS NULL"));
+            // A uuid or a number is searched as it is written.
+            let lhs = match column.ty {
+                ColumnType::String => lhs,
+                _ => format!("{lhs}::text"),
+            };
+            Some(if cond.ignore_accents {
+                format!(
+                    "{} LIKE {} ESCAPE '\\'",
+                    unaccented(&lhs),
+                    unaccented(&value)
+                )
+            } else {
+                format!("{lhs} ILIKE {value} ESCAPE '\\'")
+            })
         }
         sb_model::SqlTest::IsNull => Some(format!("{lhs} IS NULL")),
         sb_model::SqlTest::IsNotNull => Some(format!("{lhs} IS NOT NULL")),
     };
 
-    let mut parts = vec![piece.expect("every test gives a piece")];
+    let mut parts: Vec<String> = nothing.filter(|_| cond.optional).into_iter().collect();
+    parts.push(piece.expect("every test gives a piece"));
     for alt in &cond.or {
-        parts.push(where_condition(project, scope, alt, resolve, qual, binds)?);
+        parts.push(alternative(
+            project, scope, alt, resolve, qual, binds, absent,
+        )?);
     }
     Ok(if parts.len() == 1 {
         parts.remove(0)
@@ -5810,6 +5886,7 @@ fn sql_step(
         joins,
         column_as,
         then_by,
+        order_from,
         limit_from,
         offset,
         cursor,
@@ -6083,6 +6160,71 @@ fn sql_step(
         None => exprs,
     };
 
+    // A sort key, in the `ORDER BY`. When the request picks the sort, a column is written with its table: on its own, its
+    // name would be the one the select gives a value converted to text (a timestamp), which no index serves.
+    let sort_key = |name: &str| match service.sql_sort_key(&read, name) {
+        Some(SqlSortKey::Column(kt, kc)) if order_from.is_some() => {
+            Ok(format!("{}.{}", quoted(&kt.name), quoted(&kc.name)))
+        }
+        Some(SqlSortKey::Column(kt, kc)) => Ok(qual(&kt.name, kc)),
+        Some(SqlSortKey::Field(field)) => Ok(quoted(field)),
+        None => Err(CodegenError::Internal(format!(
+            "`{name}` is not a sort key of the query"
+        ))),
+    };
+    if let (SqlOp::Select, Some(from)) = (op, order_from) {
+        let v = bind.as_deref().unwrap_or("rows");
+        let mut text = TypeRef::scalar(FieldType::String);
+        text.optional = true;
+        // Only these fragments reach the statement, never the text of the request.
+        c.line(format!(
+            "let {v}_sql_sort: Option<String> = {};",
+            lower(project, scope, &from.key, &text)?
+        ));
+        c.open(format!(
+            "let {v}_sql_order: &str = match {v}_sql_sort.as_deref().unwrap_or(\"\")"
+        ));
+        let fallback = order_by
+            .as_deref()
+            .ok_or_else(|| CodegenError::Internal("a picked sort needs an `orderBy`".into()))?;
+        c.line(format!("\"\" => {:?},", sort_key(fallback)?));
+        for (name, column) in &from.choices {
+            c.line(format!("{name:?} => {:?},", sort_key(column)?));
+        }
+        let names: Vec<&str> = from.choices.keys().map(String::as_str).collect();
+        let names = names.join(", ");
+        let refusal = if project.validation.language == Some(Language::Fr) {
+            format!("tri inconnu, choisir parmi : {names}")
+        } else {
+            format!("unknown sort, pick one of: {names}")
+        };
+        c.line(format!(
+            "_ => return Err(eda_runtime::http::HttpError::new(400, {refusal:?}).into()),"
+        ));
+        c.close_with(";");
+        let mut flag = TypeRef::scalar(FieldType::Bool);
+        flag.optional = true;
+        c.line(match &from.descending {
+            Some(e) => format!(
+                "let {v}_sql_down: bool = {}.unwrap_or({descending});",
+                crate::expr::grouped(&lower(project, scope, e, &flag)?)
+            ),
+            None => format!("let {v}_sql_down: bool = {descending};"),
+        });
+    }
+    // The statement as `sqlx::query` takes it: the constant, or the constant with the sort the request picked.
+    let main_ref = |c: &mut Code, sql: &str| {
+        let reference = c.sql_ref(&main_name, sql);
+        if *op != SqlOp::Select || order_from.is_none() {
+            return reference;
+        }
+        let v = bind.as_deref().unwrap_or("rows");
+        c.line(format!(
+            "let {v}_sql_text = {reference}.replace({SORT_MARK:?}, &format!(\"{{{v}_sql_order}}{{}}\", if {v}_sql_down {{ \" DESC\" }} else {{ \"\" }}));"
+        ));
+        format!("&{v}_sql_text")
+    };
+
     // The page: a size and an offset asked by the flow, held to the bounds the author gave.
     let var = bind.as_deref();
     let paged_size = limit_from.is_some() || more_bind.is_some();
@@ -6200,11 +6342,14 @@ fn sql_step(
             if !sort.is_empty() {
                 let keys: Result<Vec<String>, CodegenError> = sort
                     .iter()
-                    .map(|(name, desc)| {
-                        let (kt, kc, _) = resolve(name)?;
+                    .enumerate()
+                    .map(|(i, (name, desc))| {
+                        if i == 0 && order_from.is_some() {
+                            return Ok(SORT_MARK.to_string());
+                        }
                         Ok(format!(
                             "{}{}",
-                            qual(&kt.name, kc),
+                            sort_key(name)?,
                             if *desc { " DESC" } else { "" }
                         ))
                     })
@@ -6248,7 +6393,7 @@ fn sql_step(
 
     // Nothing to read back: run it.
     if *op != SqlOp::Select && columns.is_empty() {
-        let q = query(&c.sql_ref(&main_name, &sql), &binds);
+        let q = query(&main_ref(c, &sql), &binds);
         c.line(if c.notes_changes && trace(step) == Trace::Count {
             format!("__changed |= {q}.execute(&mut *tx).await{ran}.rows_affected() > 0;")
         } else {
@@ -6293,7 +6438,7 @@ fn sql_step(
         scope.bind(total, TypeRef::scalar(sb_model::FieldType::Int64));
     }
     if let (Some(msg), Some(schema)) = (shaped, into) {
-        let q = query(&c.sql_ref(&main_name, &sql), &binds);
+        let q = query(&main_ref(c, &sql), &binds);
         sqlread::materialize(
             c,
             &sqlread::Ctx {
@@ -6340,7 +6485,7 @@ fn sql_step(
             let lit = fill(&ty, msg.fields.iter().map(|f| f.name.as_str()).collect());
             if let Some(more) = more_bind {
                 // One row more than the page was read: its presence is the answer, and it is not part of the page.
-                let q = query(&c.sql_ref(&main_name, &sql), &binds);
+                let q = query(&main_ref(c, &sql), &binds);
                 c.line(format!(
                     "let mut {var}_sql_raw = {q}.fetch_all(&mut *tx).await?;"
                 ));
@@ -6351,7 +6496,7 @@ fn sql_step(
                 c.line(format!("let {var}: Vec<{ty}> = {var}_sql_raw"));
                 scope.bind(more, TypeRef::scalar(sb_model::FieldType::Bool));
             } else {
-                let q = query(&c.sql_ref(&main_name, &sql), &binds);
+                let q = query(&main_ref(c, &sql), &binds);
                 c.line(format!("let {var}: Vec<{ty}> = {q}"));
                 c.line("    .fetch_all(&mut *tx)");
                 c.line(format!("    .await{ran}"));
@@ -6417,7 +6562,7 @@ fn sql_step(
                 }
                 c.line("}");
             }
-            let q = query(&c.sql_ref(&main_name, &sql), &binds);
+            let q = query(&main_ref(c, &sql), &binds);
             c.line(format!("let row = {q}"));
             c.line("    .fetch_optional(&mut *tx)");
             c.line(format!("    .await{ran}"));

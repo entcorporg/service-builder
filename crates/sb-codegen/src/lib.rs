@@ -1063,6 +1063,8 @@ mod tests {
                     path: "input.order_id".into(),
                 },
                 test: Default::default(),
+                ignore_accents: false,
+                optional: false,
                 or: vec![],
             }];
         }
@@ -5287,6 +5289,8 @@ mod tests {
             });
             conditions.push(SqlCondition {
                 or: Vec::new(),
+                ignore_accents: false,
+                optional: false,
                 column: "authors.name".into(),
                 op: sb_model::CmpOp::Eq,
                 value: Expr::Literal {
@@ -5296,6 +5300,8 @@ mod tests {
             });
             conditions.push(SqlCondition {
                 or: Vec::new(),
+                ignore_accents: false,
+                optional: false,
                 column: "post_id".into(),
                 op: sb_model::CmpOp::Eq,
                 value: Expr::Path {
@@ -5305,6 +5311,8 @@ mod tests {
             });
             // `(authors.name IS NULL OR post_id ILIKE ..)`: an alternative sits in parentheses inside the AND.
             conditions.push(SqlCondition {
+                ignore_accents: false,
+                optional: false,
                 or: vec![SqlCondition::new(
                     "post_id",
                     sb_model::CmpOp::Eq,

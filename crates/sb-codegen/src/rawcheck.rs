@@ -430,6 +430,7 @@ fn steps(base: &str, list: &[Step], out: &mut Vec<Diagnostic>) {
                 conditions,
                 values,
                 cursor,
+                order_from,
                 limit_from,
                 offset,
                 missing,
@@ -447,6 +448,12 @@ fn steps(base: &str, list: &[Step], out: &mut Vec<Diagnostic>) {
                 }
                 for (j, c) in cursor.iter().enumerate() {
                     expr(c, &format!("{path}/cursor/{j}"), out);
+                }
+                if let Some(from) = order_from {
+                    expr(&from.key, &format!("{path}/orderFrom/key"), out);
+                    if let Some(e) = &from.descending {
+                        expr(e, &format!("{path}/orderFrom/descending"), out);
+                    }
                 }
                 if let Some(e) = limit_from {
                     expr(e, &format!("{path}/limitFrom"), out);

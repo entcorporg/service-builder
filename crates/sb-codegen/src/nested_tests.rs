@@ -610,3 +610,160 @@ fn a_limit_on_children_needs_a_row_to_keep_and_an_order() {
     }
     assert!(codes(&unsorted) > 0);
 }
+
+/// The list of the showcase, searched, filtered and sorted as the request asks.
+fn searched() -> sb_model::Project {
+    use sb_model::{
+        CmpOp, Expr, Field, FieldType, Func, SqlCondition, SqlOrderFrom, SqlTest, Step,
+    };
+    let path = |p: &str| Expr::Path { path: p.into() };
+    let text = |t: &str| Expr::Literal { value: t.into() };
+    let call = |func, args| Expr::Call { func, args };
+    // `draft,received`, as a query string holds a list.
+    let statuses = || {
+        let given = call(Func::Default, vec![path("input.statuses"), text("")]);
+        call(Func::Split, vec![given, text(",")])
+    };
+    let mut p = sample::showcase();
+    let query = p
+        .messages
+        .iter_mut()
+        .find(|m| m.name == "PurchaseOrdersQuery")
+        .unwrap();
+    for (name, ty) in [
+        ("q", FieldType::String),
+        ("statuses", FieldType::String),
+        ("warehouse", FieldType::Uuid),
+        ("sort", FieldType::String),
+        ("down", FieldType::Bool),
+    ] {
+        let mut f = Field::new(name, ty);
+        f.optional = true;
+        query.fields.push(f);
+    }
+    for s in p.services[0].routes.iter_mut().flat_map(|r| &mut r.steps) {
+        if let Step::Sql {
+            id,
+            conditions,
+            order_from,
+            ..
+        } = s
+            && id == "n7"
+        {
+            let search = |column: &str, accents: bool| SqlCondition {
+                test: SqlTest::Contains,
+                ignore_accents: accents,
+                ..SqlCondition::new(column, CmpOp::Eq, path("input.q"))
+            };
+            *conditions = vec![
+                SqlCondition {
+                    optional: true,
+                    or: vec![search("number", false), search("po_id", false)],
+                    ..search("suppliers.name", true)
+                },
+                SqlCondition {
+                    optional: true,
+                    test: SqlTest::In,
+                    ..SqlCondition::new("status", CmpOp::Eq, statuses())
+                },
+                SqlCondition {
+                    optional: true,
+                    ..SqlCondition::new("warehouse_id", CmpOp::Eq, path("input.warehouse"))
+                },
+            ];
+            *order_from = Some(SqlOrderFrom {
+                key: path("input.sort"),
+                choices: [
+                    ("amount", "total_amount"),
+                    ("created", "created_at"),
+                    ("supplier", "suppliers.name"),
+                ]
+                .map(|(k, v)| (k.into(), v.into()))
+                .into(),
+                descending: Some(path("input.down")),
+            });
+        }
+    }
+    assert_eq!(sb_model::validate(&p), Vec::new());
+    p
+}
+
+#[test]
+fn an_optional_condition_keeps_every_row_when_the_request_gives_no_value() {
+    let files = generate(&searched()).unwrap();
+    // The page and its total keep the same rows.
+    for name in ["SELECT_PURCHASE_ORDERS_N7", "COUNT_PURCHASE_ORDERS_N7"] {
+        let q = query(text(&files, LIST_SQL), name);
+        for part in [
+            r#"WHERE ($3::text IS NULL OR replace("#,
+            r#" OR "purchase_orders"."number" ILIKE $4 ESCAPE '\' OR "purchase_orders"."po_id"::text ILIKE $5 ESCAPE '\')"#,
+            r#"(cardinality($6) = 0 OR "purchase_orders"."status" = ANY($6))"#,
+            r#"($7::uuid IS NULL OR "purchase_orders"."warehouse_id" = $7::uuid)"#,
+        ] {
+            assert!(q.contains(part), "{part}\n{q}");
+        }
+        // Accents are dropped on both sides.
+        let fold = r"regexp_replace(normalize(";
+        assert_eq!(q.matches(fold).count(), 2, "{q}");
+        assert!(q.contains(r"NFD), '[\u0300-\u036f]', '', 'g')"), "{q}");
+    }
+    let flow = text(&files, LIST_FLOW);
+    assert!(
+        flow.contains(".filter(|v: &String| !v.is_empty())"),
+        "{flow}"
+    );
+}
+
+#[test]
+fn the_request_picks_the_sort_in_a_closed_list() {
+    let mut p = searched();
+    p.validation.language = None;
+    let files = generate(&p).unwrap();
+    let select = query(text(&files, LIST_SQL), "SELECT_PURCHASE_ORDERS_N7");
+    assert!(select.contains(" ORDER BY {sort} LIMIT $"), "{select}");
+    let flow = text(&files, LIST_FLOW);
+    for part in [
+        r#""" => "\"purchase_orders\".\"number\"","#,
+        // A value the select computes, by its name in the row; a column, by its table: an index serves it.
+        r#""amount" => "\"total_amount\"","#,
+        r#""created" => "\"purchase_orders\".\"created_at\"","#,
+        r#""supplier" => "\"suppliers\".\"name\"","#,
+        "unknown sort, pick one of: amount, created, supplier",
+        "sqlx::query(&orders_sql_text)",
+    ] {
+        assert!(flow.contains(part), "{part}\n{flow}");
+    }
+    p.validation.language = Some(sb_model::Language::Fr);
+    let files = generate(&p).unwrap();
+    assert!(
+        text(&files, LIST_FLOW).contains("tri inconnu, choisir parmi : amount, created, supplier")
+    );
+}
+
+#[test]
+fn a_select_sorts_on_a_field_it_computes() {
+    let mut p = sample::showcase();
+    for s in p.services[0].routes.iter_mut().flat_map(|r| &mut r.steps) {
+        if let sb_model::Step::Sql {
+            id,
+            order_by,
+            then_by,
+            ..
+        } = s
+            && id == "n7"
+        {
+            *order_by = Some("progress".into());
+            *then_by = vec![sb_model::SqlSort {
+                column: "line_count".into(),
+                descending: true,
+            }];
+        }
+    }
+    assert_eq!(sb_model::validate(&p), Vec::new());
+    let files = generate(&p).unwrap();
+    let select = query(text(&files, LIST_SQL), "SELECT_PURCHASE_ORDERS_N7");
+    assert!(
+        select.contains(r#" ORDER BY "progress", "line_count" DESC LIMIT "#),
+        "{select}"
+    );
+}

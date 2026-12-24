@@ -362,6 +362,7 @@ pub fn orders() -> Project {
                         joins: vec![],
                         column_as: Default::default(),
                         then_by: vec![],
+                        order_from: None,
                         limit_from: None,
                         offset: None,
                         cursor: vec![],
@@ -430,6 +431,8 @@ pub fn orders() -> Project {
                         into: None,
                         conditions: vec![SqlCondition {
                             or: Vec::new(),
+                            ignore_accents: false,
+                            optional: false,
                             column: "order_id".into(),
                             op: CmpOp::Eq,
                             value: path("input.order_id"),
@@ -443,6 +446,7 @@ pub fn orders() -> Project {
                         joins: vec![],
                         column_as: Default::default(),
                         then_by: vec![],
+                        order_from: None,
                         limit_from: None,
                         offset: None,
                         cursor: vec![],
@@ -701,6 +705,8 @@ pub fn add_single_use_token(p: &mut Project) {
                 conditions: vec![
                     SqlCondition {
                         or: Vec::new(),
+                        ignore_accents: false,
+                        optional: false,
                         column: "token_hash".into(),
                         op: CmpOp::Eq,
                         value: path("token_hash"),
@@ -708,6 +714,8 @@ pub fn add_single_use_token(p: &mut Project) {
                     },
                     SqlCondition {
                         or: Vec::new(),
+                        ignore_accents: false,
+                        optional: false,
                         column: "kind".into(),
                         op: CmpOp::Eq,
                         value: lit("email"),
@@ -715,6 +723,8 @@ pub fn add_single_use_token(p: &mut Project) {
                     },
                     SqlCondition {
                         or: Vec::new(),
+                        ignore_accents: false,
+                        optional: false,
                         column: "used".into(),
                         op: CmpOp::Eq,
                         value: lit(false),
@@ -722,6 +732,8 @@ pub fn add_single_use_token(p: &mut Project) {
                     },
                     SqlCondition {
                         or: Vec::new(),
+                        ignore_accents: false,
+                        optional: false,
                         column: "expires_at".into(),
                         op: CmpOp::Gt,
                         value: Expr::Now,
@@ -741,6 +753,7 @@ pub fn add_single_use_token(p: &mut Project) {
                 joins: vec![],
                 column_as: Default::default(),
                 then_by: vec![],
+                order_from: None,
                 limit_from: None,
                 offset: None,
                 cursor: vec![],
@@ -794,6 +807,8 @@ pub fn add_cleaner_job(p: &mut Project) {
                 into: None,
                 conditions: vec![SqlCondition {
                     or: Vec::new(),
+                    ignore_accents: false,
+                    optional: false,
                     column: "expires_at".into(),
                     op: CmpOp::Le,
                     value: Expr::Now,
@@ -807,6 +822,7 @@ pub fn add_cleaner_job(p: &mut Project) {
                 joins: vec![],
                 column_as: Default::default(),
                 then_by: vec![],
+                order_from: None,
                 limit_from: None,
                 offset: None,
                 cursor: vec![],
@@ -1383,6 +1399,8 @@ pub fn add_login(p: &mut Project) {
         *limit = Some(1);
         *conditions = vec![SqlCondition {
             or: Vec::new(),
+            ignore_accents: false,
+            optional: false,
             column: "email".into(),
             op: CmpOp::Eq,
             value: path("input.email"),
@@ -1736,6 +1754,8 @@ pub fn add_totp(p: &mut Project) {
         conditions: if op == SqlOp::Select {
             vec![SqlCondition {
                 or: Vec::new(),
+                ignore_accents: false,
+                optional: false,
                 column: "account".into(),
                 op: CmpOp::Eq,
                 value: path("input.account"),
@@ -1752,6 +1772,7 @@ pub fn add_totp(p: &mut Project) {
         joins: vec![],
         column_as: Default::default(),
         then_by: vec![],
+        order_from: None,
         limit_from: None,
         offset: None,
         cursor: vec![],
@@ -2486,6 +2507,8 @@ pub fn add_cached_account(p: &mut Project) {
     let key = || template("me:{claims.sub}");
     let mine = || SqlCondition {
         or: Vec::new(),
+        ignore_accents: false,
+        optional: false,
         column: "account_id".into(),
         op: CmpOp::Eq,
         value: path("claims.sub"),
@@ -2513,6 +2536,7 @@ pub fn add_cached_account(p: &mut Project) {
         joins: vec![],
         column_as: Default::default(),
         then_by: vec![],
+        order_from: None,
         limit_from: None,
         offset: None,
         cursor: vec![],
@@ -3356,6 +3380,7 @@ pub fn add_notes(p: &mut Project) {
         joins: vec![],
         column_as: Default::default(),
         then_by: vec![],
+        order_from: None,
         limit_from: None,
         offset: None,
         cursor: vec![],
@@ -3376,6 +3401,8 @@ pub fn add_notes(p: &mut Project) {
     let by_id = || {
         vec![SqlCondition {
             or: Vec::new(),
+            ignore_accents: false,
+            optional: false,
             column: "note_id".into(),
             op: CmpOp::Eq,
             value: path("input.note_id"),
@@ -3682,6 +3709,8 @@ pub fn add_sql_reads(p: &mut Project) {
             into: Some("PostItem".into()),
             conditions: vec![SqlCondition {
                 or: Vec::new(),
+                ignore_accents: false,
+                optional: false,
                 column: "title".into(),
                 op: CmpOp::Eq,
                 value: call(Func::Lower, vec![path("input.search")]),
@@ -3706,6 +3735,7 @@ pub fn add_sql_reads(p: &mut Project) {
                 column: "post_id".into(),
                 descending: false,
             }],
+            order_from: None,
             // An absent page size is 20: an operation stands where a number is expected.
             limit_from: Some(call(Func::Default, vec![path("input.page_size"), lit(20)])),
             offset: None,
@@ -3774,6 +3804,7 @@ fn sql_read(id: &str, op: SqlOp, table: &str, bind: &str) -> Step {
         joins: vec![],
         column_as: Default::default(),
         then_by: vec![],
+        order_from: None,
         limit_from: None,
         offset: None,
         cursor: vec![],
@@ -5029,6 +5060,7 @@ pub fn add_basket_lines(p: &mut Project) {
                     joins: vec![],
                     column_as: Default::default(),
                     then_by: vec![],
+                    order_from: None,
                     limit_from: None,
                     offset: None,
                     cursor: vec![],
@@ -5100,6 +5132,8 @@ pub fn add_basket_lines(p: &mut Project) {
             into: Some("OrderLine".into()),
             conditions: vec![SqlCondition {
                 or: Vec::new(),
+                ignore_accents: false,
+                optional: false,
                 column: "order_id".into(),
                 op: CmpOp::Eq,
                 value: path("input.order_id"),
@@ -5113,6 +5147,7 @@ pub fn add_basket_lines(p: &mut Project) {
             joins: vec![],
             column_as: Default::default(),
             then_by: vec![],
+            order_from: None,
             limit_from: None,
             offset: None,
             cursor: vec![],
