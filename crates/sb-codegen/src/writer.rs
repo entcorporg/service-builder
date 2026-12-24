@@ -10,6 +10,8 @@ pub struct Code {
     pub publishes: bool,
     /// Whether the handler being written only reads the database: it then takes no `write_place`.
     pub reads_only: bool,
+    /// Whether the handler being written keeps in the cache what it read after a miss: it then remembers its reads.
+    pub cache_reads: bool,
     /// Whether the handler being written writes on some of its paths only: it starts as a read, and takes its `write_place`
     /// at the first step that writes.
     pub late_place: bool,

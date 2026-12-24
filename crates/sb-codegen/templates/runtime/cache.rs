@@ -19,9 +19,15 @@
 //! alone for a few seconds (the reads are misses), so that a server that is down does not slow every request down; the writes
 //! are always tried, an invalidation must not be skipped while the server is back.
 //!
-//! What this does not do: a read that missed and fills the cache can race a write that purges it (`GET` reads the row, a
-//! `PATCH` commits and purges, then the `GET` keeps the row it read): the stale object lives until its expiry. So does an
-//! object whose purge could not be sent. Choose the lifetime for that: it is the longest a reader can see an old object.
+//! **A read that fills the cache does not undo a purge.** A `GET` reads the row, a `PATCH` commits and purges, then the `GET`
+//! keeps the row it read: that object would be stale until its expiry. So each write of an entry also leaves a mark next to it
+//! (`cachev:<key>`, a random value kept two minutes), [`Reads::get`] takes the mark with the entry, in the same round trip, and
+//! what the flow keeps afterwards is written by a script only if the mark is still the one it saw. A flow that took longer than
+//! a mark lives, or whose read failed, does not fill the cache: it cannot tell. The next read does.
+//!
+//! What this does not do: an object whose purge could not be sent lives until its expiry, and so may one that a flow keeps
+//! without having read the cache first (`cacheSet` without a `cacheGet` of the same key). Choose the lifetime for that: it is
+//! the longest a reader can see an old object.
 //!
 //! The server is named by `DRAGONFLY_URL` (required when `APP_ENV=production`, `redis://localhost:6379` otherwise). Nothing is
 //! requested when the service starts, only checked; the connection is made at the first use and kept.
@@ -59,6 +65,33 @@ end
 return 0
 "#;
 
+/// How long the mark of a write stays: longer than a flow takes between its read of the cache and what it keeps.
+const MARK_MS: u64 = 120_000;
+/// Past this, a flow no longer trusts the mark it read: one set since may have expired already.
+const TRUST_READ: Duration = Duration::from_secs(100);
+
+/// Keeps an object only if nothing wrote its entry since it was read. `KEYS[1]` the entry, `KEYS[2]` its mark; `ARGV[1]` the
+/// mark that was read (empty: none), `ARGV[2]` whether the flow had written in the database (`1`), `ARGV[3]` the lifetime,
+/// `ARGV[4]` the new mark, `ARGV[5]` the lifetime of the mark, then the fields and their values, in pairs.
+///
+/// An object that was only read leaves everything as it is when it comes too late: many requests may miss at once, and purging
+/// would leave the entry empty as long as they do. After a write, the entry is purged then: what is there may be older than it.
+const FILL: &str = r#"
+local wrote = ARGV[2] == '1'
+if wrote then
+  local mark = redis.call('GET', KEYS[2]) or ''
+  redis.call('SET', KEYS[2], ARGV[4], 'PX', ARGV[5])
+  redis.call('DEL', KEYS[1])
+  if mark ~= ARGV[1] then return 0 end
+else
+  if (redis.call('GET', KEYS[2]) or '') ~= ARGV[1] then return 0 end
+  redis.call('DEL', KEYS[1])
+end
+redis.call('HSET', KEYS[1], unpack(ARGV, 6))
+redis.call('PEXPIRE', KEYS[1], ARGV[3])
+return 1
+"#;
+
 static CONNECTION: OnceCell<ConnectionManager> = OnceCell::const_new();
 /// Until when the reads leave the server alone, after a failure.
 static LEFT_ALONE_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
@@ -66,6 +99,11 @@ static LEFT_ALONE_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 /// Where an entry of the flows lives in the server: apart from the other keys of the project (`rl:` of the rate limits...).
 fn entry(key: &str) -> String {
     format!("cache:{key}")
+}
+
+/// Where the mark of an entry lives, from the name of the entry: what tells that it was written since a flow read it.
+fn mark_of(entry: &str) -> String {
+    format!("cachev:{}", entry.strip_prefix("cache:").unwrap_or(entry))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -94,25 +132,35 @@ fn object_of<T: DeserializeOwned>(fields: HashMap<String, String>) -> Option<T> 
 
 /// The object kept under `key`, or `None`: not there, expired, unreadable, or the server did not answer (see the top).
 pub async fn get<T: DeserializeOwned>(key: &str) -> Option<T> {
+    let mut entry_only = redis::pipe();
+    entry_only.cmd("HGETALL").arg(entry(key));
+    let (fields,): (HashMap<String, String>,) = ask(&entry_only).await?;
+    read_as(key, fields)
+}
+
+/// Asks the server for a read, unless it is left alone. `None` when it did not answer.
+async fn ask<T: redis::FromRedisValue>(request: &redis::Pipeline) -> Option<T> {
     if lock(&LEFT_ALONE_UNTIL).is_some_and(|until| Instant::now() < until) {
         return None;
     }
     let read = async {
         let mut connection = connection().await?;
-        let fields: HashMap<String, String> = redis::cmd("HGETALL").arg(entry(key)).query_async(&mut connection).await?;
-        Ok::<_, anyhow::Error>(fields)
+        Ok::<T, anyhow::Error>(request.query_async(&mut connection).await?)
     };
-    let fields = match tokio::time::timeout(ANSWER_WITHIN, read).await {
-        Ok(Ok(fields)) => fields,
+    match tokio::time::timeout(ANSWER_WITHIN, read).await {
+        Ok(Ok(answer)) => Some(answer),
         Ok(Err(error)) => {
             note_failure(&error);
-            return None;
+            None
         }
         Err(_) => {
             note_failure(&anyhow::anyhow!("the cache did not answer within {ANSWER_WITHIN:?}"));
-            return None;
+            None
         }
-    };
+    }
+}
+
+fn read_as<T: DeserializeOwned>(key: &str, fields: HashMap<String, String>) -> Option<T> {
     let found = !fields.is_empty();
     let object = object_of(fields);
     if found && object.is_none() {
@@ -121,14 +169,55 @@ pub async fn get<T: DeserializeOwned>(key: &str) -> Option<T> {
     object
 }
 
+/// What a run saw of an entry when it read it.
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    at: Instant,
+    /// The mark of the entry, empty when it had none. `None`: the server did not answer.
+    mark: Option<String>,
+}
+
+/// The entries a run has read: what it keeps under the same keys is written only if nothing wrote them since.
+#[derive(Debug, Default)]
+pub struct Reads {
+    seen: HashMap<String, Seen>,
+}
+
+impl Reads {
+    /// Like [`get`], and remembers the mark of the entry. Read twice, the first mark counts: the flow may keep what it read
+    /// from the database in between.
+    pub async fn get<T: DeserializeOwned>(&mut self, key: &str) -> Option<T> {
+        let at = Instant::now();
+        let mut both = redis::pipe();
+        both.cmd("GET").arg(mark_of(key)).cmd("HGETALL").arg(entry(key));
+        let answer: Option<(Option<String>, HashMap<String, String>)> = ask(&both).await;
+        let (mark, fields) = match answer {
+            Some((mark, fields)) => (Some(mark.unwrap_or_default()), fields),
+            None => (None, HashMap::new()),
+        };
+        self.seen.entry(entry(key)).or_insert(Seen { at, mark });
+        read_as(key, fields)
+    }
+}
+
 /// One write of a run.
 #[derive(Debug, Clone, PartialEq)]
 enum Write {
     /// The whole object, replacing what was there, for `ttl_ms`.
     Set { key: String, fields: Vec<(String, String)>, ttl_ms: u64 },
+    /// The whole object, only if the entry was not written since it was read. `wrote`: the flow changed the database too.
+    Fill { key: String, fields: Vec<(String, String)>, ttl_ms: u64, seen: Seen, wrote: bool },
     /// Some fields, only if the entry is there.
     Patch { key: String, fields: Vec<(String, String)> },
     Delete { key: String },
+}
+
+impl Write {
+    fn key(&self) -> &str {
+        match self {
+            Write::Set { key, .. } | Write::Fill { key, .. } | Write::Patch { key, .. } | Write::Delete { key } => key,
+        }
+    }
 }
 
 /// The cache writes of one run, waiting for its commit.
@@ -153,6 +242,33 @@ impl Pending {
                 self.writes.push(Write::Delete { key: entry(&key) });
             }
         }
+    }
+
+    /// Like [`Pending::set`], for an object the flow read before it wrote anything: if the entry was written since `reads` saw it, what is there
+    /// stays, and `value` is dropped.
+    pub fn fill<T: Serialize>(&mut self, reads: &Reads, key: String, value: &T, ttl_ms: u64) {
+        self.set_if_unchanged(reads, key, value, ttl_ms, false);
+    }
+
+    /// Like [`Pending::fill`], for an object that may hold what the flow wrote in the database: the entry is purged when `value` cannot be kept.
+    pub fn replace<T: Serialize>(&mut self, reads: &Reads, key: String, value: &T, ttl_ms: u64) {
+        self.set_if_unchanged(reads, key, value, ttl_ms, true);
+    }
+
+    fn set_if_unchanged<T: Serialize>(&mut self, reads: &Reads, key: String, value: &T, ttl_ms: u64, wrote: bool) {
+        let before = self.writes.len();
+        self.set(key, value, ttl_ms);
+        // Kept as it is: a purge, or an entry this run did not read.
+        if self.writes.len() == before || !matches!(self.writes.last(), Some(Write::Set { key, .. }) if reads.seen.contains_key(key)) {
+            return;
+        }
+        let Some(Write::Set { key, fields, ttl_ms }) = self.writes.pop() else { return };
+        let seen = reads.seen[&key].clone();
+        // The object replaces whatever this run wrote under the key before, whose mark would be taken for the one of another run.
+        let own = self.writes.len();
+        self.writes.retain(|w| w.key() != key);
+        let wrote = wrote || self.writes.len() < own;
+        self.writes.push(Write::Fill { key, fields, ttl_ms, seen, wrote });
     }
 
     /// Changes the fields `names` (their JSON names) of the object under `key` to the ones of `value`, from the commit on.
@@ -194,9 +310,15 @@ async fn send(writes: &[Write]) -> Result<()> {
     let mut connection = connection().await?;
     let mut pipe = redis::pipe();
     pipe.atomic();
+    let mark = format!("{:016x}", rand::random::<u64>());
     for write in writes {
+        let key = write.key();
+        // Any write but a fill, which looks at the mark first: the runs that read the entry before must not write over it.
+        if !matches!(write, Write::Fill { .. }) {
+            pipe.cmd("SET").arg(mark_of(key)).arg(&mark).arg("PX").arg(MARK_MS).ignore();
+        }
         match write {
-            Write::Set { key, fields, ttl_ms } => {
+            Write::Set { fields, ttl_ms, .. } => {
                 pipe.cmd("DEL").arg(key).ignore();
                 let hset = pipe.cmd("HSET").arg(key);
                 for (name, json) in fields {
@@ -205,17 +327,38 @@ async fn send(writes: &[Write]) -> Result<()> {
                 hset.ignore();
                 pipe.cmd("PEXPIRE").arg(key).arg(*ttl_ms).ignore();
             }
-            Write::Patch { key, fields } => {
+            Write::Fill { fields, ttl_ms, seen, wrote, .. } => {
+                let known = seen.mark.as_ref().filter(|_| seen.at.elapsed() < TRUST_READ);
+                match known {
+                    Some(was) => {
+                        let eval = pipe.cmd("EVAL").arg(FILL).arg(2).arg(key).arg(mark_of(key));
+                        eval.arg(was).arg(u8::from(*wrote)).arg(*ttl_ms).arg(&mark).arg(MARK_MS);
+                        for (name, json) in fields {
+                            eval.arg(name).arg(json);
+                        }
+                        eval.ignore();
+                    }
+                    None if *wrote => {
+                        pipe.cmd("SET").arg(mark_of(key)).arg(&mark).arg("PX").arg(MARK_MS).ignore();
+                        pipe.cmd("DEL").arg(key).ignore();
+                    }
+                    None => {}
+                }
+            }
+            Write::Patch { fields, .. } => {
                 let eval = pipe.cmd("EVAL").arg(PATCH).arg(1).arg(key);
                 for (name, json) in fields {
                     eval.arg(name).arg(json);
                 }
                 eval.ignore();
             }
-            Write::Delete { key } => {
+            Write::Delete { .. } => {
                 pipe.cmd("DEL").arg(key).ignore();
             }
         }
+    }
+    if pipe.cmd_iter().next().is_none() {
+        return Ok(());
     }
     pipe.query_async::<()>(&mut connection).await?;
     Ok(())
@@ -326,6 +469,27 @@ mod tests {
     }
 
     #[test]
+    fn what_is_kept_after_a_read_carries_what_the_read_saw() {
+        let mut reads = Reads::default();
+        let seen = Seen { at: Instant::now(), mark: Some("m1".into()) };
+        reads.seen.insert(entry("me:a1"), seen.clone());
+        let mut pending = Pending::default();
+        // Not read by this run: kept as before.
+        pending.fill(&reads, "me:a2".into(), &me(), 60_000);
+        assert!(matches!(&pending.writes[0], Write::Set { .. }));
+        pending.fill(&reads, "me:a1".into(), &me(), 60_000);
+        assert!(matches!(&pending.writes[1], Write::Fill { seen: s, wrote: false, .. } if *s == seen));
+        // Out of bounds: dropped, and what was kept before stays.
+        pending.replace(&reads, "me:a1".into(), &me(), 0);
+        assert_eq!(pending.writes.len(), 2);
+        // The purge of the same run is part of the write that replaces it: refused, it still purges.
+        let mut pending = Pending::default();
+        pending.delete("me:a1".into());
+        pending.fill(&reads, "me:a1".into(), &me(), 60_000);
+        assert!(matches!(&pending.writes[..], [Write::Fill { wrote: true, .. }]));
+    }
+
+    #[test]
     fn the_server_is_a_redis_url() {
         if std::env::var_os("DRAGONFLY_URL").is_none() && std::env::var_os("APP_ENV").is_none() {
             assert!(check_config().is_ok());
@@ -358,5 +522,76 @@ mod tests {
         pending.flush().await;
         let exists: i64 = redis::cmd("EXISTS").arg(entry(&key)).query_async(&mut server).await.unwrap();
         assert_eq!(exists, 0);
+        // In the same test: the connection is kept in a static, and lives as long as the runtime of the test that made it.
+        a_read_does_not_bring_back_what_was_purged_meanwhile().await;
+        a_flow_that_wrote_wins_over_the_reads_before_it_and_purges_when_it_cannot_tell().await;
+    }
+
+    /// The entry and its mark as another instance would see them, written behind the back of the run.
+    async fn kept(key: &str) -> Option<String> {
+        get::<Me>(key).await.map(|m| m.display_name)
+    }
+
+    fn named(name: &str) -> Me {
+        Me { display_name: name.into(), ..me() }
+    }
+
+    async fn a_read_does_not_bring_back_what_was_purged_meanwhile() {
+        type Change = fn(&mut Pending, String);
+        let changes: [(&str, Change, Option<&str>); 3] = [
+            ("purge", |p, key| p.delete(key), None),
+            ("update", |p, key| p.patch(key, &named("new"), &["displayName"]), None),
+            ("set", |p, key| p.set(key, &named("new"), 60_000), Some("new")),
+        ];
+        for (what, change, left) in changes {
+            let key = format!("test:{:016x}", rand::random::<u64>());
+            // A misses, and reads the old row; B writes the database and the cache; A keeps what it read.
+            let (mut a, mut b) = (Pending::default(), Pending::default());
+            let mut reads = Reads::default();
+            assert_eq!(reads.get::<Me>(&key).await, None);
+            change(&mut b, key.clone());
+            b.flush().await;
+            a.fill(&reads, key.clone(), &named("old"), 60_000);
+            a.flush().await;
+            assert_eq!(kept(&key).await.as_deref(), left, "{what}");
+            // The next read fills it, and so does the one after a purge of long ago.
+            let mut reads = Reads::default();
+            reads.get::<Me>(&key).await;
+            a.fill(&reads, key.clone(), &named("fresh"), 60_000);
+            a.flush().await;
+            assert_eq!(kept(&key).await.as_deref(), Some("fresh"), "{what}");
+        }
+    }
+
+    async fn a_flow_that_wrote_wins_over_the_reads_before_it_and_purges_when_it_cannot_tell() {
+        let key = format!("test:{:016x}", rand::random::<u64>());
+        let (mut reader, mut writer) = (Reads::default(), Reads::default());
+        reader.get::<Me>(&key).await;
+        writer.get::<Me>(&key).await;
+        let mut pending = Pending::default();
+        pending.replace(&writer, key.clone(), &named("new"), 60_000);
+        pending.flush().await;
+        assert_eq!(kept(&key).await.as_deref(), Some("new"));
+        pending.fill(&reader, key.clone(), &named("old"), 60_000);
+        pending.flush().await;
+        assert_eq!(kept(&key).await.as_deref(), Some("new"), "read before the write");
+        // Two flows wrote, in an order the cache does not know: neither object is kept.
+        pending.replace(&writer, key.clone(), &named("other"), 60_000);
+        pending.flush().await;
+        assert_eq!(kept(&key).await, None);
+
+        // A read that failed, or too old for its mark to be trusted, keeps nothing.
+        for (at, mark) in [(Instant::now(), None), (Instant::now().checked_sub(TRUST_READ).unwrap(), Some(String::new()))] {
+            let key = format!("test:{:016x}", rand::random::<u64>());
+            let mut reads = Reads::default();
+            reads.seen.insert(entry(&key), Seen { at, mark });
+            pending.fill(&reads, key.clone(), &named("old"), 60_000);
+            pending.flush().await;
+            assert_eq!(kept(&key).await, None);
+            pending.set(key.clone(), &named("there"), 60_000);
+            pending.replace(&reads, key.clone(), &named("mine"), 60_000);
+            pending.flush().await;
+            assert_eq!(kept(&key).await, None);
+        }
     }
 }

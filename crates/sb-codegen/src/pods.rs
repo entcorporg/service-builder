@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sb_model::names::{shouty, snake};
 use sb_model::pods::bucket_name;
-use sb_model::{Frontend, Project, Service, ServiceKind, TraefikConfig};
+use sb_model::{AdminUi, Frontend, Project, Service, ServiceKind, TraefikConfig};
 
 use crate::GeneratedFile;
+use crate::envs::{EnvFile, read_by};
 use crate::service::crate_name;
 
 /// The infrastructure: the file "Exporter le code" writes too (Kafka, PostgreSQL, ports on localhost).
@@ -79,12 +80,31 @@ pub fn manual_commands(project: &Project, engine: &str) -> Vec<String> {
             volumes.join(" "),
             builder_image(project)
         ),
-        format!("{engine} compose up -d"),
+        match env_file_to_name(project) {
+            Some(path) => format!("{engine} compose --env-file {} up -d", in_shell(path)),
+            None => format!("{engine} compose up -d"),
+        },
     ];
     if project.uses_garage() {
         commands.push(format!("sh {GARAGE_INIT}"));
     }
     commands
+}
+
+/// The environment file of the project, when compose must be told where it is: it reads a `.env` next to its files by itself.
+fn env_file_to_name(project: &Project) -> Option<&str> {
+    let path = project.pods.env_file.trim();
+    (!matches!(path, "" | ".env" | "./.env")).then_some(path)
+}
+
+/// A path as one word of a shell command.
+fn in_shell(path: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@".contains(c);
+    if path.chars().all(plain) {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
 }
 
 /// The volume that holds the binaries of the services.
@@ -105,18 +125,20 @@ pub struct Link {
 }
 
 pub fn files(project: &Project) -> Vec<GeneratedFile> {
-    files_with(project, &[])
+    files_with(project, &EnvFile::default())
 }
 
-/// The files of the stack, `mounts` being the files of the host the services read (a key the environment file names
-/// by its path): each one is mounted read-only in every service, at the path it has on the host.
-pub fn files_with(project: &Project, mounts: &[String]) -> Vec<GeneratedFile> {
+/// The files of the stack, with what the environment file of the project holds: a file of the host that one of its
+/// variables names (a key) is mounted read-only, at the path it has on the host, in the services that read the variable.
+pub fn files_with(project: &Project, env: &EnvFile) -> Vec<GeneratedFile> {
+    // What a service needs is in the steps of its fragments too.
+    let project = &project.with_fragments();
     let mut files = vec![
         GeneratedFile::new(BASE_COMPOSE_FILE, crate::workspace::docker_compose(project)),
         GeneratedFile::new(DOCKERFILE, dockerfile()),
         GeneratedFile::new(BUILD_SCRIPT, build_script(project)),
         GeneratedFile::new(".dockerignore", "target\n.git\n"),
-        GeneratedFile::new(COMPOSE_FILE, compose(project, mounts)),
+        GeneratedFile::new(COMPOSE_FILE, compose(project, env)),
     ];
     if project.uses_garage() {
         files.push(GeneratedFile::new("garage/garage.toml", garage_toml()));
@@ -190,7 +212,7 @@ fn reads_frontend(project: &Project, service: &Service) -> bool {
     })
 }
 
-/// Host ports of the admin interfaces when there is no proxy: the first free ones from 8081, in a fixed order.
+/// Host ports of the admin interfaces the proxy does not serve: the first free ones from 8081, in a fixed order.
 fn admin_ports(project: &Project) -> BTreeMap<&'static str, u16> {
     let taken: BTreeSet<u16> = project
         .services
@@ -200,7 +222,7 @@ fn admin_ports(project: &Project) -> BTreeMap<&'static str, u16> {
         .collect();
     let mut next = 8081;
     let mut ports = BTreeMap::new();
-    for name in ["adminer", "kafka-ui", "mailpit", "garage"] {
+    for name in ["adminer", "kafka-ui", "mailpit", "garage", "traefik"] {
         while taken.contains(&next) {
             next += 1;
         }
@@ -210,19 +232,34 @@ fn admin_ports(project: &Project) -> BTreeMap<&'static str, u16> {
     ports
 }
 
-/// The admin interfaces of the stack: (container, port inside, sub-domain behind the proxy).
-fn admin_uis(project: &Project) -> Vec<(&'static str, u16, &str)> {
+/// The port of `127.0.0.1` an admin interface is reached on: none when the proxy serves it, or when nothing is published.
+fn local_port(project: &Project, ui: AdminUi) -> Option<u16> {
+    let pods = &project.pods;
+    let name = match ui {
+        // Published by the base file, on its own port.
+        AdminUi::Mailpit => return (!pods.traefik.opens(ui)).then_some(8025),
+        AdminUi::Dashboard if !pods.traefik.enabled || !pods.traefik.dashboard => return None,
+        AdminUi::Dashboard => "traefik",
+        AdminUi::Adminer => "adminer",
+        AdminUi::KafkaUi => "kafka-ui",
+    };
+    (!pods.traefik.opens(ui) && (pods.traefik.enabled || pods.publish_ports))
+        .then(|| admin_ports(project)[name])
+}
+
+/// The admin interfaces of the stack: (container, port inside, sub-domain behind the proxy when it is opened, which one).
+fn admin_uis(project: &Project) -> Vec<(&'static str, u16, &str, AdminUi)> {
     let pods = &project.pods;
     let hosts = &pods.traefik.hosts;
     let mut uis = vec![];
     if pods.adminer {
-        uis.push(("adminer", 8080, hosts.adminer.as_str()));
+        uis.push(("adminer", 8080, hosts.adminer.as_str(), AdminUi::Adminer));
     }
     if pods.kafka_ui {
-        uis.push(("kafka-ui", 8080, hosts.kafka_ui.as_str()));
+        uis.push(("kafka-ui", 8080, hosts.kafka_ui.as_str(), AdminUi::KafkaUi));
     }
     if has(project, ServiceKind::Mta) {
-        uis.push(("mailpit", 8025, hosts.mailpit.as_str()));
+        uis.push(("mailpit", 8025, hosts.mailpit.as_str(), AdminUi::Mailpit));
     }
     uis
 }
@@ -241,24 +278,26 @@ pub fn links(project: &Project) -> Vec<Link> {
         url,
     };
     let mut links = vec![];
-    if t.enabled {
-        for (name, _, sub) in admin_uis(project) {
+    for (name, _, sub, ui) in admin_uis(project) {
+        if t.opens(ui) {
             links.push(link(label(name), t.url(sub)));
+        } else if let Some(port) = local_port(project, ui) {
+            links.push(link(label(name), format!("http://localhost:{port}")));
         }
-        if t.dashboard {
+    }
+    if t.enabled {
+        if t.dashboard && t.opens(AdminUi::Dashboard) {
             links.push(link("Traefik", t.url(&t.hosts.dashboard)));
+        } else if let Some(port) = local_port(project, AdminUi::Dashboard) {
+            links.push(link(
+                "Traefik",
+                format!("http://localhost:{port}/dashboard/"),
+            ));
         }
         for f in &t.frontends {
             links.push(link(&format!("Frontend {}", f.name), t.url(&f.host)));
         }
         links.push(link("API", t.url(&t.hosts.api)));
-    } else if pods.publish_ports {
-        let ports = admin_ports(project);
-        for (name, _, _) in admin_uis(project) {
-            // Mailpit is published by the base file, on its own port.
-            let port = if name == "mailpit" { 8025 } else { ports[name] };
-            links.push(link(label(name), format!("http://localhost:{port}")));
-        }
     }
     if pods.publish_ports {
         for s in &project.services {
@@ -325,6 +364,13 @@ const S3_REGION: &str = "garage";
 /// What Garage needs before it stores anything, done through its own command line in the running container. Every
 /// step looks before it acts: the script is run on each start.
 fn garage_init(project: &Project) -> String {
+    let env_file = match env_file_to_name(project) {
+        Some(path) => format!(
+            "export COMPOSE_ENV_FILES=\"${{COMPOSE_ENV_FILES:-{}}}\"\n",
+            path.replace('$', "\\$").replace('`', "\\`")
+        ),
+        None => String::new(),
+    };
     let buckets: Vec<String> = buckets(project).into_iter().collect();
     format!(
         "#!/bin/sh\n{HEADER}\
@@ -332,6 +378,7 @@ fn garage_init(project: &Project) -> String {
          # of {GARAGE_S3_ENV}) and their buckets. Safe to run again. COMPOSE names the compose tool (`docker compose`).\n\
          set -eu\n\
          cd \"$(dirname \"$0\")/..\"\n\
+         {env_file}\
          . ./{GARAGE_S3_ENV}\n\
          g() {{ ${{COMPOSE:-docker compose}} exec -T garage /garage \"$@\"; }}\n\
          # A change: what Garage printed is shown only when it failed.\n\
@@ -464,7 +511,7 @@ fn mebibytes(amount: &str) -> u64 {
     }
 }
 
-fn compose(project: &Project, mounts: &[String]) -> String {
+fn compose(project: &Project, env: &EnvFile) -> String {
     let pods = &project.pods;
     let t = &pods.traefik;
     let name = stack_name(project);
@@ -473,10 +520,11 @@ fn compose(project: &Project, mounts: &[String]) -> String {
     // DragonflyDB: the real-time service reads its events there, and a shared rate limit counts there.
     let store = project.uses_store();
     let garage = project.uses_garage();
-    // Published on the loopback only: the stack is not meant to be reached from the network without the proxy.
-    let admin_port = |container: &str| {
-        (!t.enabled && pods.publish_ports).then(|| admin_ports(project)[container])
-    };
+    let given: Vec<BTreeSet<String>> = project
+        .services
+        .iter()
+        .map(|s| read_by(project, s, env))
+        .collect();
 
     let mut y = Yaml::default();
     y.out.push_str(HEADER);
@@ -491,6 +539,26 @@ fn compose(project: &Project, mounts: &[String]) -> String {
     }
     y.line(0, format!("name: {name}"));
     y.blank();
+    if let Some(path) = env_file_to_name(project) {
+        y.comment(0, "The variables without a value below come from the environment file, which compose must be given: --env-file, as");
+        y.comment(
+            0,
+            &format!(
+                "above, or once for every command: export COMPOSE_ENV_FILES={}",
+                in_shell(path)
+            ),
+        );
+        // Without it the services would start again without their keys: nothing runs instead.
+        if let Some(first) = env
+            .names
+            .iter()
+            .find(|n| given.iter().any(|g| g.contains(*n)))
+        {
+            let path: String = path.chars().filter(|c| !"${}\\\"".contains(*c)).collect();
+            y.line(0, format!("x-env-file: \"${{{first}:?not loaded, add --env-file {path} or set COMPOSE_ENV_FILES}}\""));
+        }
+        y.blank();
+    }
     y.line(0, "x-limits: &limits");
     if !pods.cpuset.is_empty() {
         y.line(1, format!("cpuset: {}", quoted(&pods.cpuset)));
@@ -507,19 +575,6 @@ fn compose(project: &Project, mounts: &[String]) -> String {
     y.line(1, "stop_signal: SIGINT");
     y.line(1, "volumes:");
     y.line(2, format!("- bin:{BIN_DIR}:ro"));
-    if !mounts.is_empty() {
-        y.comment(
-            2,
-            "The files the environment file names, where the services look for them.",
-        );
-    }
-    for path in mounts {
-        y.line(2, format!("- {}", quoted(&format!("{path}:{path}:ro"))));
-    }
-    if !pods.env_file.trim().is_empty() {
-        y.line(1, "env_file:");
-        y.line(2, format!("- {}", quoted(pods.env_file.trim())));
-    }
     y.blank();
     y.line(0, "services:");
 
@@ -589,7 +644,7 @@ fn compose(project: &Project, mounts: &[String]) -> String {
         y.line(3, "postgres: { condition: service_healthy }");
         y.line(2, "environment:");
         y.line(3, "ADMINER_DEFAULT_SERVER: postgres");
-        if let Some(port) = admin_port("adminer") {
+        if let Some(port) = local_port(project, AdminUi::Adminer) {
             y.line(2, "ports:");
             y.line(3, format!("- \"127.0.0.1:{port}:8080\""));
         }
@@ -606,7 +661,7 @@ fn compose(project: &Project, mounts: &[String]) -> String {
         y.line(3, "KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:19092");
         y.line(3, "DYNAMIC_CONFIG_ENABLED: \"false\"");
         y.line(3, "JAVA_OPTS: -Xmx320m");
-        if let Some(port) = admin_port("kafka-ui") {
+        if let Some(port) = local_port(project, AdminUi::KafkaUi) {
             y.line(2, "ports:");
             y.line(3, format!("- \"127.0.0.1:{port}:8080\""));
         }
@@ -649,7 +704,8 @@ fn compose(project: &Project, mounts: &[String]) -> String {
         y.line(3, "- garage-meta:/var/lib/garage/meta");
         y.line(3, "- garage-data:/var/lib/garage/data");
         // Without the proxy, the port a browser uses the signed URLs on.
-        if let Some(port) = admin_port("garage") {
+        if !t.enabled && pods.publish_ports {
+            let port = admin_ports(project)["garage"];
             y.line(2, "ports:");
             y.line(3, format!("- \"127.0.0.1:{port}:3900\""));
         }
@@ -669,6 +725,15 @@ fn compose(project: &Project, mounts: &[String]) -> String {
         if t.tls() {
             y.line(3, format!("- \"{}:443\"", t.https_port));
         }
+        if let Some(port) = local_port(project, AdminUi::Dashboard) {
+            y.comment(3, "The dashboard, from this machine only.");
+            y.line(3, format!("- \"127.0.0.1:{port}:8080\""));
+        }
+        if !t.public_admin.is_empty() && !t.admin_auth_env.is_empty() {
+            let name = &t.admin_auth_env;
+            y.line(2, "environment:");
+            y.line(3, format!("{name}: \"${{{name}:?the login of the public admin interfaces, one user:hash line of htpasswd -nB between single quotes}}\""));
+        }
         y.line(2, "volumes:");
         if t.tls() {
             y.line(3, "- letsencrypt:/letsencrypt");
@@ -685,7 +750,7 @@ fn compose(project: &Project, mounts: &[String]) -> String {
         y.line(3, "retries: 5");
     }
 
-    for service in &project.services {
+    for (service, given) in project.services.iter().zip(&given) {
         y.blank();
         y.line(1, format!("{}:", crate_name(service)));
         y.line(2, "<<: *service");
@@ -693,13 +758,23 @@ fn compose(project: &Project, mounts: &[String]) -> String {
             2,
             format!("command: [\"{BIN_DIR}/{}\"]", crate_name(service)),
         );
+        let mounts: BTreeSet<&String> = env
+            .files
+            .iter()
+            .filter(|(name, _)| given.contains(name))
+            .map(|(_, path)| path)
+            .collect();
+        if !mounts.is_empty() {
+            y.line(2, "volumes:");
+            y.line(3, format!("- bin:{BIN_DIR}:ro"));
+            y.comment(3, "The files its variables name, where it looks for them.");
+            for path in mounts {
+                y.line(3, format!("- {}", quoted(&format!("{path}:{path}:ro"))));
+            }
+        }
         let stores = garage && !service.bucket_envs().is_empty();
         if stores {
-            // After the environment file of the project: the key of this Garage is the one that counts here.
             y.line(2, "env_file:");
-            if !pods.env_file.trim().is_empty() {
-                y.line(3, format!("- {}", quoted(pods.env_file.trim())));
-            }
             y.line(3, format!("- ./{GARAGE_S3_ENV}"));
         }
         let mut needs: Vec<&str> = match service.kind {
@@ -722,8 +797,19 @@ fn compose(project: &Project, mounts: &[String]) -> String {
             y.line(3, format!("{need}: {{ condition: {condition} }}"));
         }
         y.line(2, "environment:");
-        for (key, value) in environment(project, service) {
-            y.line(3, format!("{key}: {}", quoted(&value)));
+        let set = environment(project, service);
+        for (key, value) in &set {
+            y.line(3, format!("{key}: {}", quoted(value)));
+        }
+        if !pods.env_file.trim().is_empty() {
+            y.comment(3, "From the environment file, when it has them: what this service reads, and nothing else.");
+            for name in given {
+                // The key of this Garage is the one that counts here, not one the environment file may hold.
+                let of_garage = stores && name.starts_with("AWS_");
+                if !of_garage && !set.iter().any(|(key, _)| key == name) {
+                    y.line(3, format!("{name}:"));
+                }
+            }
         }
         let ports: Vec<u16> = [grpc_port(service), http_port(service)]
             .into_iter()
@@ -762,8 +848,8 @@ fn origins(t: &TraefikConfig) -> Vec<String> {
     t.frontends.iter().map(|f| t.url(&f.host)).collect()
 }
 
-/// What a service reads from its environment to find the rest of the stack. The environment file of the project comes
-/// on top of it for everything else (keys, secrets).
+/// What a service reads from its environment to find the rest of the stack. The rest of what it reads (keys, secrets) comes
+/// from the environment file of the project.
 fn environment(project: &Project, service: &Service) -> Vec<(String, String)> {
     let t = &project.pods.traefik;
     let proxied = t.enabled && !t.frontends.is_empty();
@@ -863,6 +949,10 @@ fn traefik_static(project: &Project) -> String {
     y.comment(0, "Static configuration. The routes are in dynamic/*.yaml (file provider, read again when they change).");
     y.line(0, "api:");
     y.line(1, format!("dashboard: {}", t.dashboard));
+    if local_port(project, AdminUi::Dashboard).is_some() {
+        y.comment(1, "On the port 8080 of the container, published on 127.0.0.1 only. No router leads to it.");
+        y.line(1, "insecure: true");
+    }
     y.blank();
     y.line(0, "entryPoints:");
     y.line(1, "web:");
@@ -890,7 +980,7 @@ fn traefik_static(project: &Project) -> String {
     y.blank();
     y.comment(
         1,
-        "Not published: /ping, for the healthcheck of the container.",
+        "Never public: /ping, for the healthcheck of the container.",
     );
     y.line(1, "traefik:");
     y.line(2, "address: \":8080\"");
@@ -935,7 +1025,10 @@ fn traefik_services(project: &Project) -> String {
     let t = &project.pods.traefik;
     let mut y = Yaml::default();
     y.out.push_str(HEADER);
-    y.comment(0, "Upstreams: the frontends on the host, the admin interfaces and the services by their name in the stack.");
+    y.comment(
+        0,
+        "Upstreams: the frontends on the host, and the services by their name in the stack.",
+    );
     y.line(0, "http:");
     y.line(1, "services:");
     let mut any = false;
@@ -948,7 +1041,7 @@ fn traefik_services(project: &Project) -> String {
         );
         any = true;
     }
-    for (name, port, _) in admin_uis(project) {
+    for (name, port, _, _) in admin_uis(project).into_iter().filter(|u| t.opens(u.3)) {
         upstream(&mut y, name, &format!("http://{name}:{port}"));
         any = true;
     }
@@ -1156,7 +1249,11 @@ fn traefik_routers(project: &Project) -> String {
     let t = &project.pods.traefik;
     let mut y = Yaml::default();
     y.out.push_str(HEADER);
-    y.comment(0, "Each admin interface and each frontend has its own host. The API of the services is on one host:");
+    y.comment(0, "Each frontend has its own host, and so has an admin interface opened to the outside (publicAdmin): none is");
+    y.comment(
+        0,
+        "by default, they are on 127.0.0.1. The API of the services is on one host:",
+    );
     y.comment(0, "a service that reads X-Frontend-ID is served once per frontend under `/<frontend>`, which the proxy");
     y.comment(
         0,
@@ -1167,15 +1264,20 @@ fn traefik_routers(project: &Project) -> String {
 
     let admin = |extra: &[&str]| {
         let mut m = vec!["secure-headers".to_string()];
-        if !t.admin_auth.is_empty() {
+        if !t.admin_allow.is_empty() {
+            m.push("admin-allow".into());
+        }
+        if has_login(t) {
             m.push("admin-auth".into());
         }
         m.extend(extra.iter().map(|s| s.to_string()));
         m
     };
     let mut any = false;
-    if t.dashboard {
+    if AdminUi::ALL.iter().any(|ui| t.opens(*ui)) {
         y.comment(2, "── Admin interfaces ──");
+    }
+    if t.dashboard && t.opens(AdminUi::Dashboard) {
         router(
             &mut y,
             t,
@@ -1189,7 +1291,7 @@ fn traefik_routers(project: &Project) -> String {
         );
         any = true;
     }
-    for (name, _, sub) in admin_uis(project) {
+    for (name, _, sub, _) in admin_uis(project).into_iter().filter(|u| t.opens(u.3)) {
         router(
             &mut y,
             t,
@@ -1368,6 +1470,11 @@ fn traefik_routers(project: &Project) -> String {
     y.out
 }
 
+/// Whether the public admin interfaces ask for a login.
+fn has_login(t: &TraefikConfig) -> bool {
+    !t.admin_auth.is_empty() || !t.admin_auth_env.is_empty()
+}
+
 fn traefik_middlewares(project: &Project) -> String {
     let t = &project.pods.traefik;
     let mut y = Yaml::default();
@@ -1391,16 +1498,33 @@ fn traefik_middlewares(project: &Project) -> String {
     y.line(4, format!("average: {}", t.rate_average));
     y.line(4, format!("burst: {}", t.rate_burst));
     y.line(4, "period: 1s");
-    if !t.admin_auth.is_empty() {
+    let opened = !t.public_admin.is_empty();
+    if opened && !t.admin_allow.is_empty() {
         y.blank();
+        y.comment(2, "The addresses the public admin interfaces answer to. Never the networks of Docker (172.16.0.0/12): a visitor");
         y.comment(
             2,
-            "Basic authentication of the dashboard and of the admin interfaces.",
+            "that comes over IPv6 may arrive with the address of the gateway.",
         );
+        y.line(2, "admin-allow:");
+        y.line(3, "ipAllowList:");
+        y.line(4, "sourceRange:");
+        for network in &t.admin_allow {
+            y.line(5, format!("- {}", quoted(network)));
+        }
+    }
+    if opened && has_login(t) {
+        y.blank();
+        y.comment(2, "Basic authentication of the public admin interfaces.");
         y.line(2, "admin-auth:");
         y.line(3, "basicAuth:");
         y.line(4, "users:");
-        y.line(5, format!("- {}", quoted(&t.admin_auth)));
+        if t.admin_auth_env.is_empty() {
+            y.line(5, format!("- {}", quoted(&t.admin_auth)));
+        } else {
+            // Read by Traefik when it loads this file: the hash is not written here.
+            y.line(5, format!("- \"{{{{ env `{}` }}}}\"", t.admin_auth_env));
+        }
     }
     if !t.frontends.is_empty() {
         y.blank();
@@ -1476,7 +1600,9 @@ mod tests {
         let base = file(&files, BASE_COMPOSE_FILE);
         let over = file(&files, COMPOSE_FILE);
         assert_eq!(base, crate::workspace::docker_compose(&p));
-        assert!(base.contains("\"9092:9092\"") && base.contains("\"5432:5432\""));
+        assert!(
+            base.contains("\"127.0.0.1:9092:9092\"") && base.contains("\"127.0.0.1:5432:5432\"")
+        );
         // Merged, a port in both files would be bound twice.
         assert!(
             !over.contains("- \"9092:")
@@ -1547,17 +1673,159 @@ mod tests {
     }
 
     #[test]
-    fn the_files_of_the_host_are_mounted_where_the_services_look_for_them() {
-        let p = sample::orders();
-        let compose = file(
-            &files_with(&p, &["/srv/keys/dkim.pem".to_string()]),
-            COMPOSE_FILE,
-        );
+    fn a_file_of_the_host_is_mounted_in_the_service_that_reads_its_variable() {
+        let p = sample::showcase();
+        let env = EnvFile {
+            names: vec!["DKIM_PRIVATE_KEY_PATH".into()],
+            files: vec![
+                ("DKIM_PRIVATE_KEY_PATH".into(), "/srv/keys/dkim.pem".into()),
+                ("NOBODY".into(), "/srv/keys/other.pem".into()),
+            ],
+        };
+        let compose = file(&files_with(&p, &env), COMPOSE_FILE);
+        let line = "      - \"/srv/keys/dkim.pem:/srv/keys/dkim.pem:ro\"\n";
+        assert_eq!(compose.matches(line).count(), 1, "{compose}");
+        let mailer = p.services.iter().find(|s| s.kind == ServiceKind::Mta);
+        assert!(of_service(&compose, &crate_name(mailer.unwrap())).contains(line));
+        assert!(!compose.contains("other.pem"));
+        assert!(!compose_of(&p).contains("dkim.pem"));
+    }
+
+    /// The lines of one service of a compose file.
+    fn of_service(compose: &str, name: &str) -> String {
+        let services = compose.split("\nservices:\n").nth(1).unwrap();
+        let start = format!("  {name}:\n");
+        let at = services.find(&start).unwrap() + start.len();
+        services[at..]
+            .lines()
+            .take_while(|l| l.starts_with("   ") || l.is_empty())
+            .map(|l| format!("{l}\n"))
+            .collect()
+    }
+
+    /// The ports a stack publishes, one per line of both files, without the ones of the loopback.
+    fn open_ports(p: &Project) -> Vec<String> {
+        let all = files(p);
+        [BASE_COMPOSE_FILE, COMPOSE_FILE]
+            .iter()
+            .flat_map(|f| {
+                file(&all, f)
+                    .lines()
+                    .filter_map(|l| {
+                        l.trim()
+                            .strip_prefix("- \"")?
+                            .strip_suffix('"')
+                            .map(str::to_string)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|p| p.split(':').all(|n| n.parse::<u16>().is_ok()))
+            .collect()
+    }
+
+    #[test]
+    fn only_the_proxy_listens_on_every_interface() {
+        let mut p = sample::showcase();
+        assert!(open_ports(&p).is_empty());
+        p.pods.traefik.enabled = true;
+        assert_eq!(open_ports(&p), ["80:80"]);
+        p.pods.traefik.domain = "example.com".into();
+        p.pods.traefik.acme_email = "ops@example.com".into();
+        assert_eq!(open_ports(&p), ["80:80", "443:443"]);
+        // No interface behind it: each is on a port of the loopback, whatever `publishPorts` says.
+        p.pods.publish_ports = false;
+        let all = files(&p);
+        let routers = file(&all, "traefik/dynamic/routers.yaml");
+        for name in [
+            "dashboard",
+            "adminer",
+            "kafka-ui",
+            "mailpit",
+            "api@internal",
+        ] {
+            assert!(
+                !routers.contains(&format!("    {name}:")),
+                "{name}\n{routers}"
+            );
+            assert!(
+                !routers.contains(&format!("service: {name}")),
+                "{name}\n{routers}"
+            );
+        }
+        assert!(!file(&all, "traefik/dynamic/services.yaml").contains("adminer"));
+        let compose = file(&all, COMPOSE_FILE);
+        let ports = admin_ports(&p);
+        for name in ["adminer", "kafka-ui", "traefik"] {
+            let line = format!("- \"127.0.0.1:{}:8080\"", ports[name]);
+            assert!(
+                of_service(&compose, name).contains(&line),
+                "{name}\n{compose}"
+            );
+        }
+        assert!(file(&all, "traefik/traefik.yml").contains("insecure: true"));
+    }
+
+    #[test]
+    fn an_opened_interface_asks_for_the_login_of_the_environment_and_the_others_stay_closed() {
+        let mut p = sample::orders();
+        let t = &mut p.pods.traefik;
+        t.enabled = true;
+        t.public_admin = vec![AdminUi::KafkaUi];
+        t.admin_auth_env = "ADMIN_AUTH".into();
+        t.admin_allow = vec!["203.0.113.7".into()];
+        assert!(!sb_model::has_errors(&sb_model::validate(&p)));
+        let all = files(&p);
+        let routers = file(&all, "traefik/dynamic/routers.yaml");
+        let kafka = routers.split("    kafka-ui:\n").nth(1).unwrap();
+        let kafka = kafka.split("\n\n").next().unwrap();
         assert!(
-            compose.contains("    - \"/srv/keys/dkim.pem:/srv/keys/dkim.pem:ro\"\n"),
+            kafka.contains("- admin-allow\n        - admin-auth"),
+            "{kafka}"
+        );
+        assert!(!routers.contains("adminer") && !routers.contains("api@internal"));
+        let middlewares = file(&all, "traefik/dynamic/middlewares.yaml");
+        assert!(
+            middlewares.contains("- \"{{ env `ADMIN_AUTH` }}\""),
+            "{middlewares}"
+        );
+        assert!(middlewares.contains("- \"203.0.113.7\""), "{middlewares}");
+        let compose = file(&all, COMPOSE_FILE);
+        assert!(of_service(&compose, "traefik").contains("ADMIN_AUTH: \"${ADMIN_AUTH:?"));
+        assert!(!of_service(&compose, "kafka-ui").contains("ports:"));
+        assert!(of_service(&compose, "adminer").contains("127.0.0.1:"));
+        assert!(links(&p).iter().any(|l| l.url == "http://kafka.localhost"));
+    }
+
+    #[test]
+    fn a_service_gets_its_own_variables_and_compose_is_told_where_they_are() {
+        let mut p = sample::orders();
+        sample::add_jwt(&mut p);
+        // Without a file: nothing to hand over.
+        assert!(!compose_of(&p).contains("JWT_SIGNING_KEY"));
+        p.pods.env_file = "/srv/my app.env".into();
+        let env = EnvFile {
+            names: vec!["UNREAD".into(), "JWT_SIGNING_KEY".into()],
+            files: vec![],
+        };
+        let compose = file(&files_with(&p, &env), COMPOSE_FILE);
+        assert!(!compose.contains("env_file:"), "{compose}");
+        assert_eq!(
+            compose.matches("\n      JWT_SIGNING_KEY:\n").count(),
+            1,
             "{compose}"
         );
-        assert!(!compose_of(&p).contains("dkim.pem"));
+        // What the stack sets stays set.
+        assert!(!compose.contains("KAFKA_BROKERS:\n") && !compose.contains("UNREAD"));
+        assert!(compose.contains("compose --env-file '/srv/my app.env' up -d"));
+        assert!(
+            compose.contains("\nx-env-file: \"${JWT_SIGNING_KEY:?not loaded"),
+            "{compose}"
+        );
+        // Compose reads a `.env` next to its files by itself.
+        p.pods.env_file = ".env".into();
+        let compose = file(&files_with(&p, &env), COMPOSE_FILE);
+        assert!(!compose.contains("--env-file") && !compose.contains("x-env-file"));
+        assert!(compose.contains("\n      JWT_SIGNING_KEY:\n"));
     }
 
     fn compose_of(p: &Project) -> String {
@@ -1615,20 +1883,16 @@ mod tests {
             "{compose}"
         );
         assert!(!compose.contains("letsencrypt"), "{compose}");
-        // Behind the proxy the admin interfaces are not published a second time.
-        assert!(!compose.contains(":8080\""), "{compose}");
         let conf = file(&files, "traefik/traefik.yml");
         assert!(
             !conf.contains("websecure") && !conf.contains("acme"),
             "{conf}"
         );
         let routers = file(&files, "traefik/dynamic/routers.yaml");
-        assert!(routers.contains("Host(`adminer.localhost`)"), "{routers}");
         assert!(
             routers.contains("- web") && !routers.contains("certResolver"),
             "{routers}"
         );
-        assert!(routers.contains("service: api@internal"), "{routers}");
         let middlewares = file(&files, "traefik/dynamic/middlewares.yaml");
         assert!(!middlewares.contains("stsSeconds") && !middlewares.contains("cors-api"));
     }
@@ -1640,6 +1904,7 @@ mod tests {
         t.enabled = true;
         t.domain = "example.com".into();
         t.acme_email = "ops@example.com".into();
+        t.public_admin = vec![AdminUi::Dashboard, AdminUi::Adminer];
         t.admin_auth = "admin:$2y$05$hash".into();
         t.frontends = vec![frontend("admin", "admin", 5173), frontend("site", "", 5174)];
         assert!(
@@ -1875,19 +2140,24 @@ mod tests {
             assert!(init.contains(word), "{word}\n{init}");
         }
 
-        // The environment file of the project stays, before the key of the stack.
+        // The key of the stack counts, not one the environment file of the project may hold.
         p.pods.env_file = "/srv/app.env".into();
         let compose = compose_of(&p);
         assert!(
-            compose.contains("    env_file:\n      - \"/srv/app.env\"\n      - ./garage/s3.env\n"),
+            compose.contains("    env_file:\n      - ./garage/s3.env\n")
+                && !compose.contains("AWS_ACCESS_KEY_ID"),
             "{compose}"
+        );
+        assert!(
+            file(&files(&p), GARAGE_INIT)
+                .contains("export COMPOSE_ENV_FILES=\"${COMPOSE_ENV_FILES:-/srv/app.env}\"\n")
         );
 
         // Not published: the signed URLs keep the address of the store.
         p.pods.publish_ports = false;
         let compose = compose_of(&p);
         assert!(
-            !compose.contains("S3_PUBLIC_ENDPOINT") && !compose.contains("127.0.0.1"),
+            !compose.contains("S3_PUBLIC_ENDPOINT: ") && !compose.contains("127.0.0.1"),
             "{compose}"
         );
 
@@ -1932,9 +2202,12 @@ mod tests {
         assert!(direct.iter().any(|l| l.url == adminer), "{direct:?}");
         p.pods.traefik.enabled = true;
         let proxied = links(&p);
+        assert!(proxied.iter().any(|l| l.url == adminer), "{proxied:?}");
+        p.pods.traefik.public_admin = vec![AdminUi::Adminer];
+        let opened = links(&p);
         assert!(
-            proxied.iter().any(|l| l.url == "http://adminer.localhost"),
-            "{proxied:?}"
+            opened.iter().any(|l| l.url == "http://adminer.localhost"),
+            "{opened:?}"
         );
         assert!(proxied.iter().any(|l| l.label == "API"), "{proxied:?}");
     }

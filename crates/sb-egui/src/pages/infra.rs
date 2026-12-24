@@ -9,7 +9,7 @@ use std::rc::Rc;
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Ui, Vec2};
 use sb_app::GeneratedFile;
 use sb_model::pods::RESTART_POLICIES;
-use sb_model::{Frontend, PodsConfig, Project, ServiceKind, Severity};
+use sb_model::{AdminUi, Frontend, PodsConfig, Project, ServiceKind, Severity};
 
 use crate::app::App;
 use crate::fonts::Weight;
@@ -197,7 +197,7 @@ fn form(app: &mut App, ui: &mut Ui) {
                 ui,
                 (
                     "Publier les ports",
-                    "Les ports des services (et des interfaces sans Traefik) sur 127.0.0.1.",
+                    "Les ports des services (et des interfaces sans Traefik) sur 127.0.0.1. Avec Traefik, les interfaces y sont toujours.",
                 ),
                 pods.publish_ports,
                 |c, v| c.publish_ports = v,
@@ -206,7 +206,7 @@ fn form(app: &mut App, ui: &mut Ui) {
             let new = row(
                 ui,
                 "Fichier .env",
-                "Des lignes NOM=valeur données à chaque service (clés, secrets) : elles restent hors du projet. Un fichier désigné par un chemin absolu (une clé) est monté dans les conteneurs.",
+                "Des lignes NOM=valeur (clés, secrets) qui restent hors du projet : chaque service reçoit celles qu'il lit, et seulement elles. Un fichier désigné par un chemin absolu (une clé) est monté dans le service qui le lit.",
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     browse = icon_btn(ui, "folder", "Choisir un fichier…", false).clicked();
@@ -289,8 +289,8 @@ fn form(app: &mut App, ui: &mut Ui) {
             if !t.enabled {
                 ui.label(
                     widgets::faint(
-                        "Un reverse proxy devant la stack : un hôte par interface et par frontend, et l'API des \
-                         services sur le sien. Sa configuration est générée.",
+                        "Un reverse proxy devant la stack : un hôte par frontend, et l'API des services sur le \
+                         sien. Sa configuration est générée.",
                     )
                     .size(SM),
                 );
@@ -385,57 +385,124 @@ fn traefik(app: &mut App, ui: &mut Ui, p: &Project) {
         ui,
         (
             "Tableau de bord",
-            "Le dashboard de Traefik, sur son propre hôte.",
+            "Le dashboard de Traefik, sur un port de 127.0.0.1.",
         ),
         t.dashboard,
         |c, v| c.traefik.dashboard = v,
+    );
+
+    // ---- the admin interfaces opened to the outside ----
+    let mta = p.services.iter().any(|s| s.kind == ServiceKind::Mta);
+    ui.add_space(4.0);
+    widgets::section_title(ui, "Interfaces ouvertes sur Internet");
+    ui.label(
+        widgets::faint(
+            "Fermées par défaut : on les atteint sur 127.0.0.1. Une interface ouverte demande un mot de passe ou une \
+             liste d'adresses.",
+        )
+        .size(SM),
+    );
+    for (on, label, admin) in [
+        (t.dashboard, "Tableau de bord", AdminUi::Dashboard),
+        (pods.adminer, "Adminer", AdminUi::Adminer),
+        (pods.kafka_ui, "Kafka UI", AdminUi::KafkaUi),
+        (mta, "Mailpit", AdminUi::Mailpit),
+    ] {
+        if on {
+            toggle(app, ui, (label, ""), t.opens(admin), move |c, v| {
+                c.traefik.public_admin.retain(|u| *u != admin);
+                if v {
+                    c.traefik.public_admin.push(admin);
+                }
+            });
+        }
+    }
+    problems(app, ui, "/pods/traefik/publicAdmin");
+    text(
+        app,
+        ui,
+        (
+            "Mot de passe",
+            "La variable du fichier .env qui le contient : une ligne utilisateur:hash de « htpasswd -nB », entre apostrophes.",
+            "ADMIN_AUTH",
+        ),
+        "/pods/traefik/adminAuthEnv",
+        &t.admin_auth_env,
+        |c, v| c.traefik.admin_auth_env = v.trim().to_string(),
     );
     text(
         app,
         ui,
         (
-            "Authentification",
-            "Protège le tableau de bord et les interfaces : une ligne utilisateur:hash de « htpasswd -nB ». Vide : aucune.",
-            "admin:$2y$…",
+            "Adresses admises",
+            "Adresses ou réseaux, séparés par des virgules. Jamais ceux de Docker (172.16.0.0/12).",
+            "203.0.113.7, 198.51.100.0/24",
         ),
-        "/pods/traefik/adminAuth",
-        &t.admin_auth,
-        |c, v| c.traefik.admin_auth = v,
+        "/pods/traefik/adminAllow",
+        &t.admin_allow.join(", "),
+        |c, v| {
+            c.traefik.admin_allow = v
+                .split(',')
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .collect();
+        },
     );
+    for i in 0..t.admin_allow.len() {
+        problems(app, ui, &format!("/pods/traefik/adminAllow/{i}"));
+    }
+    // A login of a project made before the variable: shown as long as it is there, to be removed.
+    if !t.admin_auth.is_empty() {
+        text(
+            app,
+            ui,
+            (
+                "Dans le projet",
+                "L'ancien réglage : le hash est écrit dans le projet. Préférez la variable, puis videz-le.",
+                "",
+            ),
+            "/pods/traefik/adminAuth",
+            &t.admin_auth,
+            |c, v| c.traefik.admin_auth = v,
+        );
+    }
 
     // ---- the hosts ----
     ui.add_space(4.0);
     widgets::section_title(ui, "Hôtes");
-    let mta = p.services.iter().any(|s| s.kind == ServiceKind::Mta);
     type Set = fn(&mut PodsConfig, String);
     let hosts: [(bool, &str, &str, &str, Set); 6] = [
         (true, "API", "api", &t.hosts.api, |c, v| {
             c.traefik.hosts.api = v
         }),
         (
-            t.dashboard,
+            t.dashboard && t.opens(AdminUi::Dashboard),
             "Tableau de bord",
             "dashboard",
             &t.hosts.dashboard,
             |c, v| c.traefik.hosts.dashboard = v,
         ),
         (
-            pods.adminer,
+            pods.adminer && t.opens(AdminUi::Adminer),
             "Adminer",
             "adminer",
             &t.hosts.adminer,
             |c, v| c.traefik.hosts.adminer = v,
         ),
         (
-            pods.kafka_ui,
+            pods.kafka_ui && t.opens(AdminUi::KafkaUi),
             "Kafka UI",
             "kafkaUi",
             &t.hosts.kafka_ui,
             |c, v| c.traefik.hosts.kafka_ui = v,
         ),
-        (mta, "Mailpit", "mailpit", &t.hosts.mailpit, |c, v| {
-            c.traefik.hosts.mailpit = v
-        }),
+        (
+            mta && t.opens(AdminUi::Mailpit),
+            "Mailpit",
+            "mailpit",
+            &t.hosts.mailpit,
+            |c, v| c.traefik.hosts.mailpit = v,
+        ),
         (p.uses_garage(), "Garage (S3)", "s3", &t.hosts.s3, |c, v| {
             c.traefik.hosts.s3 = v
         }),

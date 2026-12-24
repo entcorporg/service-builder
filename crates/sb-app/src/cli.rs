@@ -432,6 +432,13 @@ pub fn execute(args: &[&str], stdin: &mut dyn Read) -> Result<Done, String> {
                 text.push(format!("  {command}"));
             }
             let mut err = diagnostics_text(&diagnostics);
+            if !report.unread.is_empty() {
+                err.push_str(&format!(
+                    "\nwarning: in {} but read by no service, so given to none: {}",
+                    project.pods.env_file.trim(),
+                    report.unread.join(", ")
+                ));
+            }
             if !report.kept.is_empty() {
                 err.push_str(&format!(
                     "\nwarning: edited by hand, not replaced: {}\nmerge each `<file>.sb-new` into its file then \

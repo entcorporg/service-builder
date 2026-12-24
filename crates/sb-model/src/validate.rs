@@ -426,18 +426,63 @@ impl<'a> Checker<'a> {
             );
         }
 
+        if !t.admin_auth_env.is_empty() && !is_env_name(&t.admin_auth_env) {
+            self.error(
+                "E_PODS_ADMIN_AUTH_ENV",
+                "/pods/traefik/adminAuthEnv",
+                "an environment variable name has upper case letters, digits and `_`, like `ADMIN_AUTH`",
+            );
+        }
+        for (i, network) in t.admin_allow.iter().enumerate() {
+            if let Some(problem) = allowed_network_problem(network) {
+                self.error(
+                    "E_PODS_ADMIN_ALLOW",
+                    format!("/pods/traefik/adminAllow/{i}"),
+                    format!("`{network}` cannot be let in to the admin interfaces: {problem}"),
+                );
+            }
+        }
+        let login = !t.admin_auth.is_empty() || !t.admin_auth_env.is_empty();
+        if !t.public_admin.is_empty() && !login && t.admin_allow.is_empty() {
+            self.error(
+                "E_PODS_ADMIN_OPEN",
+                "/pods/traefik/publicAdmin",
+                "an admin interface is opened to the outside with nothing to protect it: name the variable that holds its login (adminAuthEnv, one `user:hash` line of `htpasswd -nB user`) or the addresses it answers to (adminAllow)",
+            );
+        }
+        if t.public_admin.is_empty() && login {
+            self.warn(
+                "W_PODS_ADMIN_CLOSED",
+                "/pods/traefik/publicAdmin",
+                "the login of the admin interfaces protects nothing: the proxy serves none of them, they are on 127.0.0.1. Name the ones to open in publicAdmin, or remove the login",
+            );
+        }
+
         // Every host the proxy serves, with where it is set: two of them cannot share a name.
         let mta = self
             .project
             .services
             .iter()
             .any(|s| s.kind == ServiceKind::Mta);
+        let opens = |on: bool, ui: AdminUi| on && t.opens(ui);
         let mut hosts: Vec<(String, String)> = vec![("api".into(), t.hosts.api.clone())];
         for (on, key, value) in [
-            (t.dashboard, "dashboard", &t.hosts.dashboard),
-            (pods.adminer, "adminer", &t.hosts.adminer),
-            (pods.kafka_ui, "kafkaUi", &t.hosts.kafka_ui),
-            (mta, "mailpit", &t.hosts.mailpit),
+            (
+                opens(t.dashboard, AdminUi::Dashboard),
+                "dashboard",
+                &t.hosts.dashboard,
+            ),
+            (
+                opens(pods.adminer, AdminUi::Adminer),
+                "adminer",
+                &t.hosts.adminer,
+            ),
+            (
+                opens(pods.kafka_ui, AdminUi::KafkaUi),
+                "kafkaUi",
+                &t.hosts.kafka_ui,
+            ),
+            (opens(mta, AdminUi::Mailpit), "mailpit", &t.hosts.mailpit),
             (self.project.uses_garage(), "s3", &t.hosts.s3),
         ] {
             if on {
@@ -499,15 +544,6 @@ impl<'a> Checker<'a> {
                     format!("`{}` is already the host of {first}", t.fqdn(host)),
                 );
             }
-        }
-
-        let exposed = t.dashboard || pods.adminer || pods.kafka_ui || mta;
-        if t.tls() && exposed && t.admin_auth.is_empty() {
-            self.warn(
-                "W_PODS_ADMIN_OPEN",
-                "/pods/traefik/adminAuth",
-                "the admin interfaces are served on a public domain without authentication: anyone can open them",
-            );
         }
     }
 

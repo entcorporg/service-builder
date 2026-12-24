@@ -77,6 +77,11 @@ sb infra ./backend        # docker-compose.yml, its override, Traefik, Garage
 An infrastructure file edited by hand is not replaced: merge `<file>.sb-new` into it (adding a service needs it, or
 the service is not run or routed). `--overwrite` replaces it, keeping a `<file>.sb-old`.
 
+Only the proxy listens on every interface. The dashboard of Traefik, Adminer, Kafka UI and Mailpit are on `127.0.0.1`;
+`pods.traefik.publicAdmin` opens them one by one, with `adminAuthEnv` (the variable that holds a `htpasswd -nB` line) or
+`adminAllow` (addresses). Each service gets the variables of `pods.envFile` it reads, and no other: run compose with the
+`--env-file` that `sb infra` prints.
+
 The generated code is an output: change the project and generate again, never edit the export by hand.
 
 ## Versions

@@ -20,6 +20,6 @@ mod journal_tests;
 pub use maildesign::{
     MailAlign, MailBlock, MailColumn, MailDesign, MailFont, MailSettings, render_html, render_text,
 };
-pub use pods::{Frontend, PodsConfig, TraefikConfig, TraefikHosts};
+pub use pods::{AdminUi, Frontend, PodsConfig, TraefikConfig, TraefikHosts};
 pub use project::*;
 pub use validate::{Diagnostic, Severity, error_code_problem, has_errors, is_hex_color, validate};

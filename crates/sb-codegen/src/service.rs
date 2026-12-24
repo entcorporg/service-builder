@@ -2317,6 +2317,23 @@ fn plan_place(c: &mut Code, steps: &[Step]) {
     c.placed = false;
     c.paused = false;
     c.kept = false;
+    c.cache_reads = fills_cache(steps);
+    if c.cache_reads {
+        c.line("// The cache entries this run reads: what it keeps under the same keys must not undo a purge made meanwhile.");
+        c.line("let mut __reads = eda_runtime::cache::Reads::default();");
+    }
+}
+
+/// Whether a handler reads the cache and keeps an object in it: another request may purge the entry in between.
+fn fills_cache(steps: &[Step]) -> bool {
+    let (mut reads, mut keeps) = (false, false);
+    for step in steps {
+        step.walk(&mut |s| {
+            reads |= matches!(s, Step::CacheGet { .. });
+            keeps |= matches!(s, Step::CacheSet { .. });
+        });
+    }
+    reads && keeps
 }
 
 /// Before a slow step that does not use the database (a password to hash, its turn to wait for, another service to call): a
@@ -2399,7 +2416,7 @@ fn commit(c: &mut Code, service: &Service) {
 
 /// Whether a handler of the service pushes an event to the browsers (`publishLive`): it then holds a `live` buffer, and the
 /// runtime brings the Redis client in.
-fn uses_live(service: &Service) -> bool {
+pub(crate) fn uses_live(service: &Service) -> bool {
     let mut used = false;
     for step in service.handler_steps() {
         step.walk(&mut |s| {
@@ -3165,7 +3182,7 @@ fn lower_app_url(
 }
 
 /// Whether a service has a passkey step: it then needs the address of the site and the `webauthn` feature of the runtime.
-fn uses_passkeys(service: &Service) -> bool {
+pub(crate) fn uses_passkeys(service: &Service) -> bool {
     let mut used = false;
     for step in service.handler_steps() {
         step.walk(&mut |s| {
@@ -4315,8 +4332,13 @@ fn steps(
             } => {
                 let key = lower(project, scope, key, &TypeRef::scalar(FieldType::String))?;
                 // A miss is the empty schema: the flow tells it by `found_bind` and reads the database.
+                let get = if c.cache_reads {
+                    "__reads.get"
+                } else {
+                    "eda_runtime::cache::get"
+                };
                 c.line(format!(
-                    "let ({bind}, {found_bind}): (pb::{schema}, bool) = match eda_runtime::cache::get::<pb::{schema}>({key_ref}).await {{", key_ref = crate::expr::by_ref(&key)
+                    "let ({bind}, {found_bind}): (pb::{schema}, bool) = match {get}::<pb::{schema}>({key_ref}).await {{", key_ref = crate::expr::by_ref(&key)
                 ));
                 c.line("    Some(cached) => (cached, true),");
                 c.line(format!("    None => (pb::{schema}::default(), false),"));
@@ -4332,8 +4354,15 @@ fn steps(
                 let Expr::Path { path } = value else {
                     return Err(CodegenError::Internal("cacheSet keeps a variable".into()));
                 };
+                // Before the first write of the handler, the object is one it only read (the rights of the caller, kept by a route
+                // that writes further down): it gives way to a newer one. After it, the entry must not stay older than the write.
+                let set = match (c.cache_reads, c.kept) {
+                    (false, _) => "set(",
+                    (true, false) => "fill(&__reads, ",
+                    (true, true) => "replace(&__reads, ",
+                };
                 c.line(format!(
-                    "__cache.set({key}, {path_ref}, {ttl_ms});",
+                    "__cache.{set}{key}, {path_ref}, {ttl_ms});",
                     path_ref = crate::expr::by_ref(path)
                 ));
             }

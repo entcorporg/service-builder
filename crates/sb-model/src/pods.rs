@@ -23,10 +23,12 @@ pub struct PodsConfig {
     pub kafka_memory: String,
     /// Memory of PostgreSQL.
     pub postgres_memory: String,
-    /// Publishes the ports of the services, and of the admin interfaces when Traefik is off, on `127.0.0.1`.
+    /// Publishes the ports of the services, and of the admin interfaces when Traefik is off, on `127.0.0.1`. With Traefik, an
+    /// admin interface that is not in `traefik.publicAdmin` always has its port there: it has no other way in.
     pub publish_ports: bool,
-    /// A file of `NAME=value` lines given to every generated service (secrets, keys, addresses): it stays out of the
-    /// project. Empty: none.
+    /// A file of `NAME=value` lines (secrets, keys, addresses) that stays out of the project: each generated service gets the
+    /// variables it reads, and only those. `docker compose` reads it (`--env-file`, or `COMPOSE_ENV_FILES`; a `.env` next to the
+    /// compose file is read without being named). Empty: none.
     pub env_file: String,
     /// Adminer, a web interface for PostgreSQL.
     pub adminer: bool,
@@ -78,7 +80,29 @@ pub fn bucket_name(env: &str) -> String {
     name.trim_end_matches('-').to_string()
 }
 
-/// The reverse proxy: one host per admin interface and per frontend, and the API of the services on its own host.
+/// An admin interface of the stack. None is on the proxy unless `publicAdmin` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum AdminUi {
+    /// The dashboard of Traefik.
+    Dashboard,
+    Adminer,
+    KafkaUi,
+    /// The mails the stack caught, with the links they hold.
+    Mailpit,
+}
+
+impl AdminUi {
+    pub const ALL: [AdminUi; 4] = [
+        AdminUi::Dashboard,
+        AdminUi::Adminer,
+        AdminUi::KafkaUi,
+        AdminUi::Mailpit,
+    ];
+}
+
+/// The reverse proxy: one host per frontend, and the API of the services on its own host. The admin interfaces stay on
+/// `127.0.0.1` unless they are opened one by one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TraefikConfig {
@@ -91,10 +115,21 @@ pub struct TraefikConfig {
     pub http_port: u16,
     /// Port of the host for HTTPS. Unused without a domain.
     pub https_port: u16,
-    /// Serves the dashboard of Traefik on its own host.
+    /// The dashboard of Traefik, on a port of `127.0.0.1` (or on its own host, see `publicAdmin`).
     pub dashboard: bool,
-    /// Protects the dashboard and the admin interfaces with basic authentication: one `user:hash` line as written by
-    /// `htpasswd -nB user`. Empty: no authentication.
+    /// The admin interfaces the proxy serves to the outside, each on its own host. Empty (the default): none, they are reached
+    /// on `127.0.0.1`. Needs `adminAuthEnv` or `adminAllow`; with both, a visitor needs both.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub public_admin: Vec<AdminUi>,
+    /// The environment variable that holds the login of the public admin interfaces: one `user:hash` line as written by
+    /// `htpasswd -nB user`. In a `.env` file, between single quotes: the hash has `$` in it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub admin_auth_env: String,
+    /// The addresses the public admin interfaces answer to (`203.0.113.7`, `198.51.100.0/24`, `2001:db8::/32`). Never the
+    /// networks of Docker (`172.16.0.0/12`): a visitor that comes over IPv6 may arrive with the address of the gateway.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub admin_allow: Vec<String>,
+    /// The same login written in the project itself. Prefer `adminAuthEnv`, which keeps the hash out of it.
     pub admin_auth: String,
     /// Requests per second one client may send to the API, on average.
     pub rate_average: u32,
@@ -114,6 +149,9 @@ impl Default for TraefikConfig {
             http_port: 80,
             https_port: 443,
             dashboard: true,
+            public_admin: vec![],
+            admin_auth_env: String::new(),
+            admin_allow: vec![],
             admin_auth: String::new(),
             rate_average: 100,
             rate_burst: 200,
@@ -127,6 +165,11 @@ impl TraefikConfig {
     /// HTTPS, with certificates: only with a public domain.
     pub fn tls(&self) -> bool {
         !self.domain.trim().is_empty()
+    }
+
+    /// Whether the proxy serves this admin interface to the outside.
+    pub fn opens(&self, ui: AdminUi) -> bool {
+        self.enabled && self.public_admin.contains(&ui)
     }
 
     /// `sub.domain`, or the domain itself for an empty `sub`. Without a domain: `sub.localhost`.
@@ -247,6 +290,42 @@ pub fn is_htpasswd(text: &str) -> bool {
     })
 }
 
+/// Why an address or a network (`203.0.113.7`, `198.51.100.0/24`) cannot be let in to the admin interfaces, if it cannot.
+pub fn allowed_network_problem(text: &str) -> Option<&'static str> {
+    use std::net::IpAddr;
+    const SHAPE: &str =
+        "an address (`203.0.113.7`, `2001:db8::1`) or a network (`198.51.100.0/24`)";
+    let (ip, length) = match text.split_once('/') {
+        Some((ip, length)) => (ip, Some(length)),
+        None => (text, None),
+    };
+    let Ok(ip) = ip.parse::<IpAddr>() else {
+        return Some(SHAPE);
+    };
+    let whole = if ip.is_ipv4() { 32 } else { 128 };
+    let length = match length.map(str::parse::<u32>) {
+        None => whole,
+        Some(Ok(length)) if length <= whole => length,
+        Some(_) => return Some(SHAPE),
+    };
+    if length == 0 {
+        return Some("every address: that is no protection");
+    }
+    match ip {
+        IpAddr::V4(ip) => {
+            // The two networks overlap when they agree on the shorter of their prefixes.
+            let shared = 32 - length.min(12);
+            let docker = u32::from(std::net::Ipv4Addr::new(172, 16, 0, 0));
+            (u32::from(ip) >> shared == docker >> shared).then_some(
+                "it holds the networks of Docker (172.16.0.0/12): a visitor that comes over IPv6 may arrive with the address of the gateway, and would be let in",
+            )
+        }
+        IpAddr::V6(ip) => ip
+            .to_ipv4_mapped()
+            .map(|_| "an IPv4 address is written as one, not mapped into IPv6"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +391,62 @@ mod tests {
         assert!(pods.adminer && !pods.traefik.enabled);
     }
 
+    #[test]
+    fn an_admin_interface_is_opened_one_by_one_and_never_without_a_protection() {
+        let mut p = crate::sample::orders();
+        p.pods.traefik.enabled = true;
+        assert!(!AdminUi::ALL.iter().any(|ui| p.pods.traefik.opens(*ui)));
+        // A login set before the interfaces were closed by default: it protects nothing any more, and says so.
+        p.pods.traefik.admin_auth = "admin:$2y$05$hash".into();
+        assert_eq!(codes(&p), ["W_PODS_ADMIN_CLOSED"]);
+        p.pods.traefik.public_admin = vec![AdminUi::KafkaUi];
+        assert!(codes(&p).is_empty() && p.pods.traefik.opens(AdminUi::KafkaUi));
+
+        p.pods.traefik.admin_auth.clear();
+        assert_eq!(codes(&p), ["E_PODS_ADMIN_OPEN"]);
+        p.pods.traefik.admin_auth_env = "admin auth".into();
+        assert_eq!(codes(&p), ["E_PODS_ADMIN_AUTH_ENV"]);
+        p.pods.traefik.admin_auth_env = "ADMIN_AUTH".into();
+        assert!(codes(&p).is_empty());
+        p.pods.traefik.admin_auth_env.clear();
+        p.pods.traefik.admin_allow = vec!["203.0.113.7".into()];
+        assert!(codes(&p).is_empty());
+        p.pods.traefik.admin_allow.push("172.18.0.1".into());
+        assert_eq!(codes(&p), ["E_PODS_ADMIN_ALLOW"]);
+        // Off, the proxy opens nothing.
+        p.pods.traefik.enabled = false;
+        assert!(codes(&p).is_empty() && !p.pods.traefik.opens(AdminUi::KafkaUi));
+    }
+
+    #[test]
+    fn a_network_that_holds_the_gateway_of_docker_is_not_let_in() {
+        for ok in [
+            "203.0.113.7",
+            "198.51.100.0/24",
+            "172.32.0.0/16",
+            "172.15.255.255",
+            "10.0.0.0/8",
+            "2001:db8::/32",
+        ] {
+            assert_eq!(allowed_network_problem(ok), None, "{ok}");
+        }
+        for bad in [
+            "172.16.0.0/12",
+            "172.17.0.1",
+            "172.31.255.0/24",
+            "172.0.0.0/8",
+            "128.0.0.0/1",
+            "0.0.0.0/0",
+            "::/0",
+            "::ffff:172.17.0.1",
+            "203.0.113.7/33",
+            "home",
+            "",
+        ] {
+            assert!(allowed_network_problem(bad).is_some(), "{bad}");
+        }
+    }
+
     fn codes(project: &crate::Project) -> Vec<String> {
         crate::validate(project)
             .into_iter()
@@ -337,20 +472,14 @@ mod tests {
         p.pods.traefik.domain = "Not A Domain".into();
         assert!(codes(&p).is_empty());
         p.pods.traefik.enabled = true;
-        assert_eq!(
-            codes(&p),
-            ["E_PODS_DOMAIN", "E_PODS_ACME_EMAIL", "W_PODS_ADMIN_OPEN"]
-        );
-
-        // A public domain without authentication is only a warning.
+        assert_eq!(codes(&p), ["E_PODS_DOMAIN", "E_PODS_ACME_EMAIL"]);
         p.pods.traefik.domain = "example.com".into();
         p.pods.traefik.acme_email = "ops@example.com".into();
-        assert_eq!(codes(&p), ["W_PODS_ADMIN_OPEN"]);
-        assert!(!crate::has_errors(&crate::validate(&p)));
-        p.pods.traefik.admin_auth = "admin:$2y$05$hash".into();
         assert!(codes(&p).is_empty());
 
         // The host of the object store counts only when the stack has one.
+        p.pods.traefik.public_admin = AdminUi::ALL.to_vec();
+        p.pods.traefik.admin_auth_env = "ADMIN_AUTH".into();
         p.pods.traefik.hosts.s3 = "adminer".into();
         assert!(codes(&p).is_empty());
         crate::sample::add_jwt(&mut p);

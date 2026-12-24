@@ -8,49 +8,75 @@ use std::fs;
 use std::path::Path;
 
 use sb_codegen::GeneratedFile;
+use sb_codegen::envs::EnvFile;
 use sb_model::{Project, Severity};
 
 pub use sb_codegen::pods::{Link, links, stack_name};
 
 /// The files of the stack, for the project as it is.
 pub fn stack_files(project: &Project) -> Vec<GeneratedFile> {
-    sb_codegen::pods::files_with(project, &env_file_mounts(project))
+    sb_codegen::pods::files_with(project, &env_file(project))
 }
 
-/// The files of the host that the environment file names by an absolute path (`DKIM_PRIVATE_KEY_PATH=/…/dkim.pem`).
-/// A container does not see them unless they are mounted: the stack mounts each one at the same path.
-pub fn env_file_mounts(project: &Project) -> Vec<String> {
+/// What the environment file of the project holds, its values apart: the variables it sets, and the files of the host that
+/// one names by an absolute path (`DKIM_PRIVATE_KEY_PATH=/…/dkim.pem`). A container does not see those unless they are
+/// mounted: the stack mounts each one at the same path. Nothing when there is no file, or it cannot be read.
+pub fn env_file(project: &Project) -> EnvFile {
+    let mut env = EnvFile::default();
     let Ok(text) = fs::read_to_string(project.pods.env_file.trim()) else {
-        return vec![];
+        return env;
     };
-    let mut paths: Vec<String> = text
-        .lines()
-        .filter_map(env_value)
+    for (name, value) in text.lines().filter_map(env_entry) {
         // A colon would be read as the separator of the mount.
-        .filter(|value| value.starts_with('/') && !value.contains(':'))
-        .filter(|value| Path::new(value).is_file())
-        .collect();
-    paths.sort();
-    paths.dedup();
-    paths
+        if value.starts_with('/') && !value.contains(':') && Path::new(&value).is_file() {
+            env.files.push((name.clone(), value.clone()));
+        }
+        if !value.is_empty() && !env.names.contains(&name) {
+            env.names.push(name);
+        }
+    }
+    env
 }
 
-/// The value of a `NAME=value` line, as compose reads it: quotes removed, and without the comment that follows a
-/// value that has none.
-fn env_value(line: &str) -> Option<String> {
+/// The variables of the environment file that nothing in the stack reads, as far as the project tells.
+fn unread(project: &Project, env: &EnvFile) -> Vec<String> {
+    let project = &project.with_fragments();
+    let read: Vec<_> = project
+        .services
+        .iter()
+        .map(|s| sb_codegen::envs::read_by(project, s, env))
+        .collect();
+    env.names
+        .iter()
+        .filter(|n| **n != project.pods.traefik.admin_auth_env)
+        .filter(|n| !read.iter().any(|names| names.contains(*n)))
+        .cloned()
+        .collect()
+}
+
+/// The name and the value of a `NAME=value` line, as compose reads it: quotes removed, and without the comment that follows
+/// a value that has none.
+fn env_entry(line: &str) -> Option<(String, String)> {
     let line = line.trim();
     let line = line.strip_prefix("export ").unwrap_or(line);
     if line.starts_with('#') {
         return None;
     }
-    let value = line.split_once('=')?.1.trim();
+    let (name, value) = line.split_once('=')?;
+    let (name, value) = (name.trim(), value.trim());
+    // A line inside a value of several lines (a PEM key) is not one.
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
     for quote in ['"', '\''] {
         if let Some(rest) = value.strip_prefix(quote) {
-            return rest.split_once(quote).map(|(inside, _)| inside.to_string());
+            // Without its end on the line, the value goes on after it.
+            let inside = rest.split_once(quote).map_or(rest, |(inside, _)| inside);
+            return Some((name.to_string(), inside.to_string()));
         }
     }
     let value = value.split_once(" #").map_or(value, |(before, _)| before);
-    Some(value.trim_end().to_string())
+    Some((name.to_string(), value.trim_end().to_string()))
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -61,6 +87,8 @@ pub struct InfraReport {
     pub files: Vec<String>,
     /// The files edited by hand that were not replaced; the new content of each is in `<file>.sb-new`.
     pub kept: Vec<String>,
+    /// The variables of the environment file that no service was found to read: none of them is given to a container.
+    pub unread: Vec<String>,
 }
 
 /// What was written into a folder, by path: the digest of the last content generated for each file. It tells a
@@ -149,6 +177,7 @@ pub fn export_infra(project: &Project, dir: &Path, overwrite: bool) -> Result<In
         dir: dir.display().to_string(),
         files: files.into_iter().map(|f| f.path).collect(),
         kept,
+        unread: unread(project, &env_file(project)),
     })
 }
 
@@ -226,9 +255,27 @@ mod tests {
             ),
         )
         .unwrap();
-        let mut project = sample::orders();
+        let mut project = sample::showcase();
         project.pods.env_file = env.display().to_string();
-        assert_eq!(env_file_mounts(&project), vec![key.clone()]);
+        let read = env_file(&project);
+        assert_eq!(
+            read.names,
+            [
+                "SMTP_HOST",
+                "DKIM_PRIVATE_KEY_PATH",
+                "COPY",
+                "MISSING",
+                "FOLDER"
+            ]
+        );
+        assert_eq!(
+            read.files,
+            [
+                ("DKIM_PRIVATE_KEY_PATH".to_string(), key.clone()),
+                ("COPY".to_string(), key.clone())
+            ]
+        );
+        assert_eq!(unread(&project, &read), ["COPY", "MISSING", "FOLDER"]);
         let compose = stack_files(&project)
             .into_iter()
             .find(|f| f.path == COMPOSE_FILE)
@@ -240,7 +287,7 @@ mod tests {
         );
         // No environment file, or one that cannot be read: nothing is mounted.
         project.pods.env_file = dir.join("absent").display().to_string();
-        assert!(env_file_mounts(&project).is_empty());
+        assert_eq!(env_file(&project), EnvFile::default());
         let _ = fs::remove_dir_all(&dir);
     }
 

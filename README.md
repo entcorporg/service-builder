@@ -210,8 +210,9 @@ le projet, et le bouton **Exporter l'infra** (aussi dans le menu ⋮ de la barre
 
 Les réglages : les **ressources** (CPU, redémarrage, mémoire d'un service, de Kafka et de PostgreSQL), les **interfaces**
 (Adminer, Kafka UI), le **stockage objet** (si un service a une étape objet, **Garage** rejoint la stack avec ses buckets
-et la clé d'accès des services), et **Traefik** (domaine et Let's Encrypt, ou HTTP sur `*.localhost`, un hôte par
-interface, les frontends, CORS, limite de débit).
+et la clé d'accès des services), et **Traefik** (domaine et Let's Encrypt, ou HTTP sur `*.localhost`, les
+frontends, CORS, limite de débit). Les interfaces d'administration restent sur `127.0.0.1` ; en ouvrir une sur Internet demande un mot
+de passe ou une liste d'adresses. Chaque service ne reçoit que les variables du fichier d'environnement qu'il lit.
 
 Exportez dans le dossier du code exporté (l'image se construit depuis lui) ; l'en-tête de `docker-compose.override.yml`
 donne les commandes : construire les images, compiler les services dans le conteneur de build, puis `docker compose up -d`.

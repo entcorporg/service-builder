@@ -387,10 +387,18 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   la base n'a pas. Elles sont au mieux : une écriture qui ne part pas est journalisée, la requête réussit. Le schéma est un schéma
   d'API avec au moins un champ (`E_CACHE_SCHEMA`) ; `bind` et `foundBind` sont deux variables (`E_CACHE_BIND`). Le service ne
   démarre pas en production sans `DRAGONFLY_URL`, et DragonflyDB entre dans la pile dès qu'un service a une étape de cache.
-  Limites : une lecture qui a manqué et remplit le cache peut croiser une écriture qui le purge (le `GET` lit la ligne, un `PATCH`
-  valide et purge, puis le `GET` garde la ligne lue) ; l'objet périmé vit alors jusqu'à son expiration, comme celui dont la purge
-  n'a pas pu partir : la durée de vie est le plus long qu'un lecteur puisse voir un objet ancien. Un succès du cache répond sans
-  ouvrir de transaction (voir « Persistance et outbox »).
+  **Une lecture ne défait pas une purge.** Un `GET` lit la ligne, un `PATCH` valide et purge, puis le `GET` garde la ligne lue :
+  l'objet périmé vivrait jusqu'à son expiration. Chaque écriture d'une entrée pose donc une **marque** à côté d'elle
+  (`cachev:<clé>`, une valeur au hasard gardée 2 min). Dans un handler qui a un `cacheGet` et un `cacheSet`, la lecture prend la
+  marque avec l'entrée, dans le même aller-retour (`Reads::get`), et l'écriture passe par un script atomique qui ne garde l'objet
+  que si la marque est encore celle-là. Au-delà de 100 s, ou si la lecture avait échoué, l'objet n'est pas gardé : le flux ne peut
+  pas savoir. Deux formes, choisies par le générateur : avant la première écriture du handler, `fill` (l'objet cède la place, ce
+  qui est en cache reste : des requêtes qui manquent ensemble ne se purgent pas l'une l'autre) ; après une écriture, `replace`
+  (l'entrée est purgée quand l'objet ne peut pas être gardé, car ce qui est là peut être plus ancien que l'écriture).
+  Limites : une purge qui n'a pas pu partir laisse l'objet jusqu'à son expiration, et un `cacheSet` sans `cacheGet` avant lui dans
+  le même handler écrit sans rien vérifier. La durée de vie reste le plus long qu'un lecteur puisse voir un objet ancien. Pendant
+  un déploiement, une instance de l'ancienne version purge sans poser de marque. Un succès du cache répond sans ouvrir de
+  transaction (voir « Persistance et outbox »).
 - **Compter une consommation et poser un quota** : les étapes `meter` et `checkQuota` comptent un usage par locataire et par
   période, dans la base du service. Chaque usage est une ligne de `usage_events` (`meter`, `tenant`, `amount`, `idempotency_key`,
   `occurred_at`), écrite **dans la transaction du handler** : l'usage et ce qu'il paie sont validés ensemble ou pas du tout. Une
@@ -1883,16 +1891,15 @@ lui). `docker compose up -d` fait le reste. Trois couches :
 
 - **Le réglage** (`sb-model/src/pods.rs`, clé `pods` du projet, absente tant qu'elle vaut les défauts) : les ressources
   (`cpuset`, politique de redémarrage, mémoire d'un service, de Kafka, de PostgreSQL ; le swap est plafonné à la même
-  valeur), la publication des ports sur `127.0.0.1`, un fichier d'environnement donné à chaque service (les secrets
-  restent hors du projet ; un fichier de l'hôte qu'il désigne par un chemin absolu, comme `DKIM_PRIVATE_KEY_PATH`, est
-  monté en lecture seule au même chemin dans chaque service), Adminer et Kafka UI, Garage (`garage`, actif par défaut, sans effet
+  valeur), la publication des ports sur `127.0.0.1`, un fichier d'environnement (les secrets restent hors du projet ; voir
+  « Les variables » plus bas), Adminer et Kafka UI, Garage (`garage`, actif par défaut, sans effet
   tant qu'aucun service n'a d'étape objet), et **Traefik** : domaine, e-mail ACME, ports, tableau de bord,
-  authentification des interfaces, limite de débit, un sous-domaine par hôte, et les **frontends** (nom, sous-domaine,
+  interfaces ouvertes et leur protection, limite de débit, un sous-domaine par hôte, et les **frontends** (nom, sous-domaine,
   port du serveur de développement sur l'hôte). Validé comme le reste
   (`E_PODS_*`, pointeurs `/pods/...`, affichés sous le champ fautif) : tout ce qui finit dans un YAML y est vérifié.
 - **Les fichiers** (`sb-codegen/src/pods.rs`, purs et testés) :
-  - `docker-compose.yml` : l'infrastructure (Kafka, PostgreSQL, Mailpit, DragonflyDB) avec ses ports sur l'hôte, le
-    **même** fichier que « Exporter le code » écrit (`workspace::docker_compose`) ;
+  - `docker-compose.yml` : l'infrastructure (Kafka, PostgreSQL, Mailpit, DragonflyDB) avec ses ports sur `127.0.0.1` (aucun
+    mot de passe ne les protège), le **même** fichier que « Exporter le code » écrit (`workspace::docker_compose`) ;
   - `docker-compose.override.yml` : ce que `docker compose` fusionne par-dessus, sans `-f` : limites de ressources,
     Adminer, Kafka UI, Garage, Traefik et les services eux-mêmes. Kafka y reçoit un second écouteur, `EXTERNAL` sur
     `localhost:9092`, pour que le port publié par le fichier de base reste celui où `cargo run` le trouve ; l'override ne
@@ -1916,9 +1923,28 @@ objet, puis les services : `KAFKA_BROKERS`, `<SERVICE>_DATABASE_URL`, `<SERVICE>
 `SMTP_HOST`, `JWKS_URL` sont posés pour qu'ils se trouvent par leur nom. Les services s'arrêtent sur `SIGINT`, relayé par un
 processus init (sans lui, le premier processus d'un conteneur ignore le signal et l'arrêt attend dix secondes).
 
+**Les variables.** Chaque service ne reçoit que ce qu'il lit (`sb-codegen/src/envs.rs`) : ce que lit le code de son genre et des
+fonctions du runtime qu'il emploie (des listes qu'un test compare au code généré), les noms que donnent ses étapes (`keyEnv`,
+`secretEnv`, `baseUrlEnv`…) et ceux que lit le Rust du projet (`std::env::var("NOM")`, ou un nom entre guillemets qui est aussi
+dans le fichier). Le compose les nomme sans valeur (`JWT_SIGNING_KEY:`) et `docker compose` les prend dans le fichier
+d'environnement : un `.env` à côté du compose est lu tout seul, un autre se donne par `--env-file` ou
+`COMPOSE_ENV_FILES` (l'en-tête et `sb infra` donnent la commande). Sans lui les services repartiraient sans leurs clés : une ligne
+`x-env-file` exige une de ses variables, et compose refuse alors de démarrer. Un fichier de l'hôte qu'une variable
+désigne par un chemin absolu (`DKIM_PRIVATE_KEY_PATH`) est monté en lecture seule dans les services qui la lisent. `sb infra` nomme
+les variables du fichier que personne ne lit.
+
+**Les interfaces d'administration.** Le tableau de bord de Traefik, Adminer, Kafka UI et Mailpit n'ont **aucun routeur
+public** par défaut : chacun a un port sur `127.0.0.1`. `traefik.publicAdmin` les ouvre une par une (`dashboard`, `adminer`,
+`kafkaUi`, `mailpit`), chacune sur son hôte, et exige une protection (`E_PODS_ADMIN_OPEN`) : `adminAuthEnv`, la variable qui
+contient une ligne `utilisateur:hash` de `htpasswd -nB` (entre apostrophes dans un `.env`, le hash a des `$`), lue par Traefik
+quand il charge sa configuration ; ou `adminAllow`, des adresses. Avec les deux, il faut les deux. `172.16.0.0/12` et tout réseau
+qui le recoupe sont refusés (`E_PODS_ADMIN_ALLOW`) : un visiteur en IPv6 peut arriver avec l'adresse de la passerelle Docker.
+Docker peut aussi prendre des réseaux dans `192.168.0.0/16` quand les premiers sont épuisés : n'y admettre que le sien.
+`adminAuth` (le hash dans le projet) reste accepté ; seul, il n'ouvre plus rien (`W_PODS_ADMIN_CLOSED`).
+
 **Traefik.** Sans domaine : HTTP sur `*.localhost` (résolu par les navigateurs), sans certificat. Avec un domaine :
 redirection vers HTTPS et certificats Let's Encrypt (défi HTTP : le port 80 doit être joignable). Pas de fournisseur
-Docker, donc pas d'accès au socket du moteur : les routes sont des fichiers. Chaque interface et chaque frontend a son
+Docker, donc pas d'accès au socket du moteur : les routes sont des fichiers. Chaque frontend a son
 hôte ; l'API est sur le sien (`api.`). Les chemins viennent des routes du projet : un service seul sous un premier
 segment reçoit tout le segment (`/orders`), des services qui en partagent un (`/auth/login` ici, `/auth/me` là) gardent
 chacun leurs chemins, et le plus profond l'emporte (priorité). Un service est servi une seule fois, tel quel, sauf
@@ -1926,8 +1952,7 @@ s'il **lit** quel frontend l'appelle (un champ d'une requête de route avec `sou
 lui seul est alors servi une fois par frontend sous `/<nom du frontend>`, que Traefik retire en posant `X-Frontend-ID`
 = le nom du frontend, par-dessus ce qu'a envoyé le client. Avec des frontends, Traefik
 répond au CORS (origines des frontends, avec identifiants) et les services démarrent avec `CORS_ORIGINS` vide pour que
-l'en-tête ne parte pas deux fois. Les chemins `/.well-known/...` sont servis sans préfixe. Sur un domaine public, des
-interfaces sans authentification donnent l'avertissement `W_PODS_ADMIN_OPEN`.
+l'en-tête ne parte pas deux fois. Les chemins `/.well-known/...` sont servis sans préfixe.
 
 **Garage (stockage objet des services générés).** Dès qu'un service a une étape objet (`objectPut`, `objectGet`, `objectDelete`,
 `objectPresignGet`, `objectPresignPut`) et que `pods.garage` est actif, la stack contient un Garage à un seul nœud
@@ -1938,8 +1963,8 @@ avec celui où Service Builder range ses projets, voir « Stockage des projets �
 - **Les secrets ne sont pas générés** : le secret du nœud (`garage/rpc.env`) et la clé d'accès des services
   (`garage/s3.env` : `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) sont tirés au hasard une fois par `export_infra`,
   écrits en `0600` dans le dossier d'export, et jamais réécrits. Ils ne sont ni dans le projet ni dans la liste de
-  fichiers. `garage/s3.env` passe **après** le fichier d'environnement du projet : dans la stack, c'est la clé de ce
-  Garage qui compte.
+  fichiers. Les `AWS_*` du fichier d'environnement du projet ne sont pas donnés à ces services : dans la stack, c'est la
+  clé de ce Garage qui compte.
 - **`garage/init.sh`**, à lancer après `docker compose up -d` (et relançable : chaque étape regarde avant d'agir), passe
   par la ligne de commande de Garage dans son conteneur : layout du nœud, import de la clé, création des buckets, droits de
   lecture et d'écriture. Les services n'attendent pas Garage : rien n'est demandé au stockage à leur démarrage.
@@ -1950,7 +1975,8 @@ avec celui où Service Builder range ses projets, voir « Stockage des projets �
   posée et les URL signées gardent l'adresse interne.
 - `pods.garage` à `false` : ni conteneur ni variables, le stockage est celui que désigne le fichier d'environnement.
 
-Vérifié : `docker compose config` sur l'export de l'exemple complet avec Traefik (fusion des deux fichiers valide), et, à
+Vérifié : `docker compose config` sur l'export de l'exemple complet avec Traefik (fusion des deux fichiers valide, 80 et 443 seuls
+sur toutes les interfaces), un vrai Traefik devant Mailpit (404 fermé, 401 sans mot de passe, 200 avec, 403 hors de la liste), et, à
 l'époque de l'ancienne page, un vrai Garage (`init.sh` deux fois de suite, un `PUT` et un `GET` signés avec la clé tirée,
 une requête non signée refusée). Non vérifié : le parcours complet d'un service généré jusqu'à ce Garage, la route
 Traefik avec un navigateur, et Podman.

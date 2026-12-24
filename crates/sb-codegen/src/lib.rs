@@ -6,6 +6,7 @@ pub mod asyncapi;
 /// The currency codes of the generated runtime, which the OpenAPI document lists too.
 #[path = "../templates/runtime/currencies.rs"]
 mod currencies;
+pub mod envs;
 mod expr;
 /// The checks of the fields of the generated runtime, compiled here too so that their tests run with the generator's (those of
 /// `pattern` and of the time zones need its cargo features: they run in an exported workspace).
@@ -2858,16 +2859,43 @@ mod tests {
         // GET: read at once, a miss is the empty schema and `hit` says which.
         let read = flow("read_me");
         assert!(read.contains(
-            "let (cached, hit): (pb::MeView, bool) = match eda_runtime::cache::get::<pb::MeView>(&format!(\"me:{}\", claims.sub)).await {"
+            "let (cached, hit): (pb::MeView, bool) = match __reads.get::<pb::MeView>(&format!(\"me:{}\", claims.sub)).await {"
         ), "{read}");
         assert!(read.contains("None => (pb::MeView::default(), false),"));
+        // What it saw of the entry is remembered from the start: a purge made before it keeps the row is not undone.
+        let remembers = read.find("let mut __reads = eda_runtime::cache::Reads::default();");
+        assert!(remembers.unwrap() < read.find("__reads.get").unwrap());
+        assert!(!flow("rename_me").contains("__reads") && !flow("forget_me").contains("__reads"));
         // The row read on a miss is kept, from the commit on.
         let kept = read
-            .find("__cache.set(format!(\"me:{}\", claims.sub), &me, 300000);")
+            .find("__cache.fill(&__reads, format!(\"me:{}\", claims.sub), &me, 300000);")
             .unwrap();
         let commit = read[kept..].find("tx.commit().await?;").unwrap();
         let flush = read[kept..].find("__cache.flush().await;").unwrap();
         assert!(commit < flush, "{read}");
+        // Kept after a write of the same handler: purged instead when another run wrote the entry meanwhile. Kept before it (the
+        // rights of the caller, in a route that writes): a plain fill, or requests that miss together would purge each other.
+        let write = sb_model::Step::Code {
+            id: "w".into(),
+            code: "touch(&mut tx).await?;".into(),
+            metric: None,
+        };
+        for (after, call) in [
+            (false, "__cache.replace(&__reads, "),
+            (true, "__cache.fill(&__reads, "),
+        ] {
+            let mut p = sample::showcase();
+            let routes = &mut p.services[0].routes;
+            let route = routes.iter_mut().find(|r| r.name == "read_me").unwrap();
+            let Some(sb_model::Step::Branch { otherwise, .. }) = route.steps.last_mut() else {
+                panic!("a miss is a branch");
+            };
+            // The select, the `cacheSet`, the answer.
+            otherwise.insert(if after { 2 } else { 0 }, write.clone());
+            let files = generate(&p).unwrap();
+            let api = file(&files, "services/orders/src/flows/api.rs");
+            assert!(api.contains(call), "{call}");
+        }
         // PATCH: only the field that changed, under its JSON name; DELETE: a purge.
         let rename = flow("rename_me");
         assert!(
