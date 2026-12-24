@@ -741,6 +741,101 @@ fn the_request_picks_the_sort_in_a_closed_list() {
 }
 
 #[test]
+fn a_sort_reads_the_column_not_the_text_the_select_gives_its_name() {
+    let sorted = |by: &str, then: &str, column_as: &[(&str, &str)]| {
+        let mut p = sample::orders();
+        sample::add_jwt(&mut p);
+        sample::add_sql_reads(&mut p);
+        let table = p.services[0]
+            .tables
+            .iter_mut()
+            .find(|t| t.name == "posts")
+            .unwrap();
+        for (name, ty) in [
+            ("ref_id", sb_model::ColumnType::Uuid),
+            ("written_at", sb_model::ColumnType::Timestamp),
+        ] {
+            let mut column = table.columns[0].clone();
+            column.name = name.into();
+            column.ty = ty;
+            column.primary_key = false;
+            table.columns.push(column);
+        }
+        let route = p.services[0]
+            .routes
+            .iter_mut()
+            .find(|r| r.name == "list_posts")
+            .unwrap();
+        let at = (route.steps.iter())
+            .position(|s| matches!(s, sb_model::Step::Sql { .. }))
+            .unwrap();
+        let mut latest = route.steps[at].clone();
+        if let sb_model::Step::Sql {
+            id,
+            bind,
+            joins,
+            columns,
+            column_as: names,
+            conditions,
+            many,
+            into,
+            order_by,
+            then_by,
+            limit,
+            limit_from,
+            cursor,
+            total_bind,
+            more_bind,
+            last_bind,
+            ..
+        } = &mut latest
+        {
+            *id = "latest".into();
+            *bind = Some("latest".into());
+            joins.clear();
+            conditions.clear();
+            cursor.clear();
+            *many = false;
+            (*into, *limit, *limit_from) = (None, None, None);
+            (*total_bind, *more_bind, *last_bind) = (None, None, None);
+            *columns = ["title", "ref_id", "written_at"].map(String::from).into();
+            *names = column_as
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            *order_by = Some(by.into());
+            then_by[0].column = then.into();
+        }
+        route.steps.insert(at, latest);
+        let files = generate(&p).unwrap();
+        let sql = (files.iter())
+            .find_map(|f| f.content.split("SELECT_POSTS_LATEST: &str").nth(1))
+            .expect("the select on posts");
+        let sort = sql.split(" ORDER BY ").nth(1).unwrap();
+        sort.split(" LIMIT").next().unwrap().replace("\\\"", "\"")
+    };
+    // On its own, the name is the one of the text: no index serves it, and it stops at the millisecond.
+    assert_eq!(
+        sorted("written_at", "ref_id", &[]),
+        r#""posts"."written_at", "posts"."ref_id""#
+    );
+    // A column given as it is keeps its short name.
+    assert_eq!(
+        sorted("title", "ref_id", &[]),
+        r#""title", "posts"."ref_id""#
+    );
+    // Another column takes the name: the sort stays on the one it names. Nothing is called `ref_id` any more.
+    assert_eq!(
+        sorted(
+            "title",
+            "ref_id",
+            &[("title", "label"), ("ref_id", "title")]
+        ),
+        r#""posts"."title", "ref_id""#
+    );
+}
+
+#[test]
 fn a_select_sorts_on_a_field_it_computes() {
     let mut p = sample::showcase();
     for s in p.services[0].routes.iter_mut().flat_map(|r| &mut r.steps) {

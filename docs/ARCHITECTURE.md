@@ -971,7 +971,9 @@ Le bloc **SQL** est un bloc de logique à part entière. Il lit une table du ser
 - **Upsert** : `op: upsert` + `conflict` (colonnes de la clé unique) = `INSERT … ON CONFLICT (clé) DO UPDATE SET` : les autres colonnes écrites prennent la nouvelle valeur (`EXCLUDED`), sauf la clé primaire : la ligne existante garde son identifiant, que d'autres lignes peuvent référencer. Une colonne à écrire seulement à l'insertion s'omet des `values` et prend son `default`. Sur une table à tenant, une ligne d'un autre tenant portant la clé n'est jamais écrasée (`WHERE table.tenant = EXCLUDED.tenant`). Refusé sur une table à suppression douce (`E_SQL_UPSERT_SOFT_DELETE`). La clé doit correspondre à un index unique de la table.
 - **Tri sur plusieurs colonnes** : `orderBy` + `descending`, puis `thenBy` (colonne, sens). Dans un select (pas dans ses
   `children`), chacun peut aussi nommer le `field` d'un champ calculé ou d'un agrégat par ligne ; un tel tri ne porte pas de
-  curseur (`E_SQL_CURSOR_COLUMN`).
+  curseur (`E_SQL_CURSOR_COLUMN`). Une colonne que le select convertit en texte (date, uuid, jsonb), ou dont `columnAs` donne
+  le nom à une autre, s'écrit `"table"."colonne"` dans le `ORDER BY` : seule, PostgreSQL y lirait la valeur du select, sans
+  index.
 - **Tri choisi par la requête** : `orderFrom` : `{key, choices, descending}`. `key` est un texte du flux, `choices` une liste fermée
   (`{"product": "products.name", "quantity": "signed_qty"}` : nom du tri → colonne, champ calculé ou agrégat), `descending` un
   booléen du flux qui vaut pour toutes les clés (absent : celui de l'étape). Clé absente ou vide : `orderBy`, obligatoire ; clé

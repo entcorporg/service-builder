@@ -6160,10 +6160,15 @@ fn sql_step(
         None => exprs,
     };
 
-    // A sort key, in the `ORDER BY`. When the request picks the sort, a column is written with its table: on its own, its
-    // name would be the one the select gives a value converted to text (a timestamp), which no index serves.
+    // A sort key, in the `ORDER BY`. On its own, a name is first the one of a value of the select: a column converted to
+    // text (a timestamp, which no index serves then), or another column that took the name. The table tells them apart.
+    let hidden = |column: &Column| {
+        outs.iter().any(|o| {
+            o.field == column.name && (o.column.name != column.name || column.ty.is_text_cast())
+        })
+    };
     let sort_key = |name: &str| match service.sql_sort_key(&read, name) {
-        Some(SqlSortKey::Column(kt, kc)) if order_from.is_some() => {
+        Some(SqlSortKey::Column(kt, kc)) if order_from.is_some() || hidden(kc) => {
             Ok(format!("{}.{}", quoted(&kt.name), quoted(&kc.name)))
         }
         Some(SqlSortKey::Column(kt, kc)) => Ok(qual(&kt.name, kc)),
