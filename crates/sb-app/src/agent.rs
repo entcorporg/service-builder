@@ -440,6 +440,9 @@ fn outline(project: &Project) -> Value {
         "topics": names(project.topics.iter().map(|t| format!(
             "{}: {} <- {}", t.name, t.message, t.producers.join(", "),
         )).collect()),
+        "domains": names(project.domains.iter().map(|d| format!(
+            "{}: {}", d.name, d.services.iter().chain(&d.topics).cloned().collect::<Vec<_>>().join(", "),
+        )).collect()),
         "services": project.services.iter().enumerate().map(|(i, s)| json!({
             "index": i,
             "name": s.name,

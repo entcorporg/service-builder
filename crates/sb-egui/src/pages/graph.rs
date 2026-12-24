@@ -2,13 +2,13 @@
 //! Arrows are never stored; they come from the producers of the topics, the `Publish` and `CallRpc` steps, and the
 //! consumers. No window here, so the rules can be tested.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use sb_model::{Consumer, Diagnostic, Project, ServiceKind, Severity, Step};
 
 use super::mail::{add_mail_event, consumer_name};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum Id {
     Service(usize),
     Topic(usize),
@@ -49,6 +49,8 @@ pub struct Node {
     pub meta: Vec<String>,
     pub errors: usize,
     pub warnings: usize,
+    /// The domains it is in, by index.
+    pub domains: Vec<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -72,6 +74,30 @@ pub struct Edge {
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
+    /// The domains of the project, in its order: each one is a frame around its nodes.
+    pub frames: Vec<Frame>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub name: String,
+}
+
+/// What is shown at full strength when something is selected, the rest fading.
+#[derive(Debug, Default, PartialEq)]
+pub struct Focus {
+    pub nodes: HashSet<Id>,
+    /// One per edge of the graph.
+    pub edges: Vec<bool>,
+}
+
+/// `(min x, min y, max x, max y)`.
+pub type Area = (f64, f64, f64, f64);
+
+fn union(a: Option<Area>, b: Area) -> Option<Area> {
+    Some(a.map_or(b, |a| {
+        (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+    }))
 }
 
 /// A line the node being moved is aligned on, from end to end of the two nodes it joins (canvas units).
@@ -85,6 +111,8 @@ pub enum Guide {
 
 pub const HEADER: f64 = 34.0;
 pub const ROW: f64 = 22.0;
+/// The height of the title of a frame, over its nodes.
+pub const FRAME_TITLE: f64 = 26.0;
 const SERVICE_W: f64 = 220.0;
 const TOPIC_W: f64 = 210.0;
 
@@ -157,14 +185,78 @@ impl Graph {
         ((x, y), guides)
     }
 
-    /// `(min x, min y, max x, max y)`, or nothing for an empty graph.
-    pub fn bounds(&self) -> Option<(f64, f64, f64, f64)> {
-        self.nodes.iter().fold(None, |acc, n| {
-            let b = (n.x, n.y, n.x + n.w, n.y + n.h);
-            Some(acc.map_or(b, |a| {
-                (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
-            }))
+    /// The nodes and the frames, or nothing for an empty graph.
+    pub fn bounds(&self) -> Option<Area> {
+        let nodes = self.nodes.iter().map(|n| (n.x, n.y, n.x + n.w, n.y + n.h));
+        let frames = (0..self.frames.len()).filter_map(|i| self.frame_area(i));
+        nodes.chain(frames).fold(None, union)
+    }
+
+    /// The nodes of the domain `i`.
+    pub fn members(&self, i: usize) -> impl Iterator<Item = &Node> {
+        self.nodes.iter().filter(move |n| n.domains.contains(&i))
+    }
+
+    /// The frame of the domain `i`, title included: around its nodes, or nothing when it has none. The margins of
+    /// neighbours differ a little, so that the frames of two domains that share a node do not lie on one line.
+    pub fn frame_area(&self, i: usize) -> Option<Area> {
+        let (x0, y0, x1, y1) = self
+            .members(i)
+            .map(|n| (n.x, n.y, n.x + n.w, n.y + n.h))
+            .fold(None, union)?;
+        let pad = 26.0 + 8.0 * (i % 3) as f64;
+        Some((x0 - pad, y0 - pad - FRAME_TITLE, x1 + pad, y1 + pad))
+    }
+
+    /// The tab with the name of the domain `i`, at the top left of its frame. `scale`: how many times bigger it is
+    /// (seen from afar, the names of the domains stay readable); it then goes up out of the frame.
+    pub fn frame_title(&self, i: usize, scale: f64) -> Option<Area> {
+        let (x0, y0, ..) = self.frame_area(i)?;
+        let wide = 34.0 + self.frames[i].name.chars().count() as f64 * 8.5;
+        let bottom = y0 + FRAME_TITLE;
+        Some((x0, bottom - FRAME_TITLE * scale, x0 + wide * scale, bottom))
+    }
+
+    /// The domain whose title is under a point of the canvas.
+    pub fn hit_title(&self, x: f64, y: f64, scale: f64) -> Option<usize> {
+        (0..self.frames.len()).rev().find(|i| {
+            self.frame_title(*i, scale)
+                .is_some_and(|(x0, y0, x1, y1)| x >= x0 && x <= x1 && y >= y0 && y <= y1)
         })
+    }
+
+    /// What `ids` works with: its calls and its real-time events, both ways; the topics it publishes on, up to the
+    /// services that consume them; the topics it consumes, back to the services that publish on them.
+    pub fn focus(&self, ids: &[Id]) -> Focus {
+        let mut nodes: HashSet<Id> = ids.iter().copied().collect();
+        let mut edges: Vec<bool> = self
+            .edges
+            .iter()
+            .map(|e| ids.contains(&e.from) || ids.contains(&e.to))
+            .collect();
+        // The topics at the other end of its own arrows: written to, read from.
+        let far = |kind: EdgeKind| -> HashSet<Id> {
+            self.edges
+                .iter()
+                .filter(|e| e.kind == kind)
+                .filter_map(|e| match kind {
+                    EdgeKind::Publish => ids.contains(&e.from).then_some(e.to),
+                    _ => ids.contains(&e.to).then_some(e.from),
+                })
+                .collect()
+        };
+        let (written, read) = (far(EdgeKind::Publish), far(EdgeKind::Consume));
+        for (e, on) in self.edges.iter().zip(&mut edges) {
+            *on |= match e.kind {
+                EdgeKind::Consume => written.contains(&e.from),
+                EdgeKind::Publish => read.contains(&e.to),
+                EdgeKind::Rpc | EdgeKind::Live => false,
+            };
+            if *on {
+                nodes.extend([e.from, e.to]);
+            }
+        }
+        Focus { nodes, edges }
     }
 }
 
@@ -179,7 +271,16 @@ fn count(diagnostics: &[Diagnostic], prefix: &str) -> (usize, usize) {
 }
 
 pub fn build(project: &Project, diagnostics: &[Diagnostic]) -> Graph {
-    let mut g = Graph::default();
+    let mut g = Graph {
+        frames: project
+            .domains
+            .iter()
+            .map(|d| Frame {
+                name: d.name.clone(),
+            })
+            .collect(),
+        ..Default::default()
+    };
     let topic_index: BTreeMap<&str, usize> = project
         .topics
         .iter()
@@ -286,6 +387,7 @@ pub fn build(project: &Project, diagnostics: &[Diagnostic]) -> Graph {
             meta: vec![],
             errors,
             warnings,
+            domains: project.domains_of_service(&svc.name),
         });
     }
 
@@ -314,6 +416,7 @@ pub fn build(project: &Project, diagnostics: &[Diagnostic]) -> Graph {
             ],
             errors,
             warnings,
+            domains: project.domains_of_topic(&t.name),
         });
     }
 
@@ -484,6 +587,7 @@ mod tests {
             meta: vec![],
             errors: 0,
             warnings: 0,
+            domains: vec![],
         };
         let g = Graph {
             nodes: vec![
@@ -491,6 +595,7 @@ mod tests {
                 node(Id::Topic(0), 500.0, 300.0, 210.0, 78.0),
             ],
             edges: vec![],
+            frames: vec![],
         };
         // Nothing near: it stays where it is dropped.
         assert_eq!(
@@ -621,6 +726,114 @@ mod tests {
         // Two services, or two topics, are not connected by an arrow.
         assert!(connect(&mut p, Id::Service(o), Id::Service(n)).is_err());
         assert!(connect(&mut p, Id::Topic(t), Id::Topic(f)).is_err());
+    }
+
+    #[test]
+    fn a_service_is_followed_through_its_topics_to_their_consumers() {
+        let p = sb_model::sample::orders();
+        let g = build(&p, &[]);
+        let id = |n: &str| g.nodes.iter().find(|x| x.name == n).unwrap().id;
+        let names = |f: &Focus| -> BTreeSet<String> {
+            f.nodes
+                .iter()
+                .map(|i| g.node(*i).unwrap().name.clone())
+                .collect()
+        };
+        // Orders publishes orders.created, which Payments consumes; Payments answers on its own topics.
+        let f = g.focus(&[id("Orders")]);
+        let shown = names(&f);
+        for n in ["Orders", "orders.created", "Payments"] {
+            assert!(shown.contains(n), "{n}: {shown:?}");
+        }
+        assert_eq!(f.edges.len(), g.edges.len());
+        for (e, on) in g.edges.iter().zip(&f.edges) {
+            let (a, b) = (id("Orders"), id("orders.created"));
+            if e.from == a || e.to == a || e.from == b {
+                assert!(on, "{e:?}");
+            }
+            if *on {
+                assert!(f.nodes.contains(&e.from) && f.nodes.contains(&e.to));
+            }
+        }
+        // A topic lights what touches it and no more.
+        let topic = id("orders.created");
+        let f = g.focus(&[topic]);
+        for (e, on) in g.edges.iter().zip(&f.edges) {
+            assert_eq!(*on, e.from == topic || e.to == topic, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn a_consumer_is_followed_back_to_the_producers_and_not_to_the_other_consumers() {
+        let node = |id, x: f64| Node {
+            id,
+            name: String::new(),
+            x,
+            y: 0.0,
+            w: 200.0,
+            h: 100.0,
+            badge: String::new(),
+            rows: vec![],
+            meta: vec![],
+            errors: 0,
+            warnings: 0,
+            domains: vec![],
+        };
+        let edge = |from, to, kind| Edge {
+            from,
+            to,
+            kind,
+            label: String::new(),
+        };
+        let (maker, reader, other) = (Id::Service(0), Id::Service(1), Id::Service(2));
+        let t = Id::Topic(0);
+        let g = Graph {
+            nodes: [maker, reader, other, t].map(|i| node(i, 0.0)).to_vec(),
+            edges: vec![
+                edge(maker, t, EdgeKind::Publish),
+                edge(t, reader, EdgeKind::Consume),
+                edge(t, other, EdgeKind::Consume),
+                edge(other, reader, EdgeKind::Rpc),
+                edge(maker, other, EdgeKind::Live),
+            ],
+            frames: vec![],
+        };
+        assert_eq!(
+            g.focus(&[reader]).edges,
+            [true, true, false, true, false],
+            "its topic, who fills it, who calls it"
+        );
+        assert_eq!(
+            g.focus(&[maker]).edges,
+            [true, true, true, false, true],
+            "its topic up to every consumer, its events"
+        );
+    }
+
+    #[test]
+    fn a_frame_surrounds_the_nodes_of_its_domain() {
+        let mut p = sb_model::sample::orders();
+        p.domains = vec![
+            sb_model::Domain {
+                name: "Sales".into(),
+                services: vec!["Orders".into()],
+                topics: vec![],
+            },
+            sb_model::Domain {
+                name: "Empty".into(),
+                ..Default::default()
+            },
+        ];
+        let g = build(&p, &[]);
+        let (x0, y0, x1, y1) = g.frame_area(0).unwrap();
+        let mine: Vec<&str> = g.members(0).map(|n| n.name.as_str()).collect();
+        assert!(mine.contains(&"Orders") && mine.contains(&"orders.created"));
+        for n in g.members(0) {
+            assert!(n.x > x0 && n.y > y0 && n.x + n.w < x1 && n.y + n.h < y1);
+        }
+        assert_eq!(g.hit_title(x0 + 4.0, y0 + 4.0, 1.0), Some(0));
+        assert_eq!(g.hit_title(x0 + 4.0, y1 - 4.0, 1.0), None);
+        assert_eq!(g.frame_area(1), None, "nothing in it: no frame");
     }
 
     #[test]

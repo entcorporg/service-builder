@@ -8,7 +8,8 @@
 //! * `SB_PAGES`: the pages to render, comma separated, among `architecture,endpoint,mail,tables,agents,infra,projects,code`
 //!   (default: all).
 //! * `SB_SAMPLE=showcase`: the complete sample instead of the orders one. `SB_PROJECT=<file>`: a project file.
-//! * `SB_SELECT=<service>`, `<topic.name>` or `msg:<Message>`: selected on the canvas (inspector shown).
+//! * `SB_SELECT=<service>`, `<topic.name>`, `domain:<Domain>` or `msg:<Message>`: selected on the canvas (inspector shown).
+//! * `SB_ARRANGE=1`: the canvas laid out by domain.
 //! * `SB_COPY=<service>`: copied, so that the left column offers to paste it; `SB_PASTE=1`: and pasted.
 //! * `SB_GRAPHQL=<service>`: the service open on the GraphQL page (`SB_PAGES=graphql`).
 //! * `SB_ROUTE=<Service>/<route>`: the route open on the API page.
@@ -76,10 +77,15 @@ fn screens() {
                 if std::env::var("SB_SAMPLE").as_deref() == Ok("showcase") {
                     app.load_sample("showcase");
                 }
+                if std::env::var_os("SB_ARRANGE").is_some() {
+                    app.edit(sb_egui::pages::domains::arrange);
+                }
                 if let Ok(name) = std::env::var("SB_SELECT") {
                     let sel = if let Some(m) = name.strip_prefix("msg:") {
                         app.open.insert(format!("msg:{m}"));
                         Sel::Messages(m.to_string())
+                    } else if let Some(d) = name.strip_prefix("domain:") {
+                        Sel::Domain(d.to_string())
                     } else if name.contains('.') {
                         Sel::Topic(name)
                     } else {

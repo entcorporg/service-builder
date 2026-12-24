@@ -15,7 +15,7 @@ Application de bureau Linux : **egui** (eframe, rendu GPU par wgpu).
 | --- | --- |
 | Page | Projet (un fichier `*.sb.json`) |
 | Widgets | Étapes : *Publier un événement*, *Appeler un RPC*, *Condition*, *Variable*, *Journal*, *Répondre*, *Code Rust* |
-| Canvas | Graphe d'architecture : services ⇄ topics ⇄ services, dérivé du modèle |
+| Canvas | Graphe d'architecture : services ⇄ topics ⇄ services, dérivé du modèle ; liens à angle droit, domaines en cadres, liens d'un service mis en évidence |
 | Panneau de réglages | Inspecteur : RPC, consumers, mappings champ à champ typés |
 | Aperçu en direct | Onglet « Code généré » : Rust, `.proto`, `Cargo.toml`, `docker-compose.yml` |
 | Publier | « Exporter le code » : un workspace Cargo prêt à `cargo run` |
@@ -289,7 +289,7 @@ La CI le fait.
 - L'interface (egui) édite tout le projet : architecture (canvas, flèches à tracer depuis la poignée de sortie d'un
   nœud), services (standard, mail, temps réel), messages et leurs champs (règles et sources des schémas d'API), topics,
   flows (RPC, routes, consommateurs, jobs, avec étapes et branches) et tables SQL (colonnes, uniques, index, clés
-  étrangères). Annuler/rétablir (Ctrl+Z / Ctrl+Maj+Z), enregistrer (Ctrl+S), ouvrir (Ctrl+O). Les formulaires
+  étrangères). Annuler/rétablir (boutons de la barre, Ctrl+Z / Ctrl+Maj+Z ou Ctrl+Y), enregistrer (Ctrl+S), ouvrir (Ctrl+O). Les formulaires
   d'étapes sont générés depuis le JSON Schema du modèle (`sb_app::stepform`) : chaque champ est un texte, les
   expressions s'écrivent `a.b`, `"texte"`, `42`, `now` ou `rust: code`, et les variables disponibles sont listées.
   Renommer un service, un message, un topic, un RPC ou une table met à jour toutes ses références

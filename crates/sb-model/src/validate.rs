@@ -189,6 +189,7 @@ pub fn validate(project: &Project) -> Vec<Diagnostic> {
     c.unused_sources();
     c.topics();
     c.services();
+    c.domains();
     c.graph_warnings();
     c.pods();
     c.openapi();
@@ -1036,6 +1037,46 @@ impl<'a> Checker<'a> {
     }
 
     // ---- services --------------------------------------------------------------------
+
+    /// The domains only group what the canvas draws: nothing about them stops an export.
+    fn domains(&mut self) {
+        let p = self.project;
+        let mut names = HashSet::new();
+        for (i, d) in p.domains.iter().enumerate() {
+            let base = format!("/domains/{i}");
+            if d.name.trim().is_empty() {
+                self.warn(
+                    "W_DOMAIN_NAME",
+                    format!("{base}/name"),
+                    "a domain needs a name",
+                );
+            } else if !names.insert(d.name.as_str()) {
+                self.warn(
+                    "W_DUPLICATE_DOMAIN",
+                    format!("{base}/name"),
+                    format!("domain `{}` is defined twice", d.name),
+                );
+            }
+            for (k, s) in d.services.iter().enumerate() {
+                if p.service(s).is_none() {
+                    self.warn(
+                        "W_DOMAIN_MEMBER",
+                        format!("{base}/services/{k}"),
+                        format!("domain `{}` names an unknown service `{s}`", d.name),
+                    );
+                }
+            }
+            for (k, t) in d.topics.iter().enumerate() {
+                if p.topic(t).is_none() {
+                    self.warn(
+                        "W_DOMAIN_MEMBER",
+                        format!("{base}/topics/{k}"),
+                        format!("domain `{}` names an unknown topic `{t}`", d.name),
+                    );
+                }
+            }
+        }
+    }
 
     fn services(&mut self) {
         let p = self.project;

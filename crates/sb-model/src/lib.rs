@@ -3,6 +3,7 @@
 //! A [`Project`] is what the visual editor edits and what `sb-codegen` turns into a
 //! Cargo workspace of event-driven Rust services (gRPC for RPC, Kafka for events).
 
+pub mod domains;
 pub mod fragments;
 pub mod maildesign;
 pub mod names;
@@ -17,6 +18,7 @@ pub mod validate;
 #[cfg(test)]
 mod journal_tests;
 
+pub use domains::Domain;
 pub use maildesign::{
     MailAlign, MailBlock, MailColumn, MailDesign, MailFont, MailSettings, render_html, render_text,
 };

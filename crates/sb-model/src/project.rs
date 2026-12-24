@@ -52,6 +52,10 @@ pub struct Project {
     /// How the services say that a field of a request is refused.
     #[serde(default, skip_serializing_if = "ValidationConfig::is_default")]
     pub validation: ValidationConfig,
+    /// Named groups of services and topics, drawn as frames on the canvas (`Auth`, `Workspace`...). A service may be in
+    /// several. Nothing generated depends on them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<crate::Domain>,
 }
 
 /// What the services answer when a field of a request breaks a rule, and what the editor says about the fields that have none.
@@ -4697,6 +4701,7 @@ impl Project {
             fragments: Vec::new(),
             metrics: Default::default(),
             validation: Default::default(),
+            domains: Vec::new(),
         }
     }
 

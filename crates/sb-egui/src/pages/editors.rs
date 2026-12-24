@@ -82,13 +82,15 @@ pub fn delete_service(app: &mut App, index: usize) {
             t.producers.retain(|s| *s != name);
         }
         p.pods.traefik.rate_limits.retain(|l| l.service != name);
+        p.forget_service_domains(&name);
     })
 }
 
 pub fn delete_topic(app: &mut App, index: usize) {
     app.edit(move |p| {
         if index < p.topics.len() {
-            p.topics.remove(index);
+            let name = p.topics.remove(index).name;
+            p.forget_topic_domains(&name);
         }
     })
 }

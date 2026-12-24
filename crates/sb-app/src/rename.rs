@@ -238,6 +238,11 @@ pub fn message(p: &mut Project, from: &str, to: &str) {
 }
 
 pub fn topic(p: &mut Project, from: &str, to: &str) {
+    for name in p.domains.iter_mut().flat_map(|d| &mut d.topics) {
+        if name == from {
+            *name = to.into();
+        }
+    }
     for t in &mut p.topics {
         if t.name == from {
             t.name = to.into();
@@ -303,6 +308,11 @@ pub fn topic(p: &mut Project, from: &str, to: &str) {
 }
 
 pub fn service(p: &mut Project, from: &str, to: &str) {
+    for name in p.domains.iter_mut().flat_map(|d| &mut d.services) {
+        if name == from {
+            *name = to.into();
+        }
+    }
     for s in &mut p.services {
         if s.name == from {
             s.name = to.into();
@@ -1059,6 +1069,20 @@ mod tests {
             .unwrap();
         let json = serde_json::to_string(&list.steps).unwrap();
         assert!(!json.contains("purchase_order_lines"), "{json}");
+    }
+
+    #[test]
+    fn renaming_a_service_or_a_topic_follows_its_domains() {
+        let mut p = sb_model::sample::orders();
+        p.domains = vec![sb_model::Domain {
+            name: "Sales".into(),
+            services: vec!["Orders".into()],
+            topics: vec!["orders.created".into()],
+        }];
+        service(&mut p, "Orders", "Sales");
+        topic(&mut p, "orders.created", "sales.created");
+        assert_eq!(p.domains[0].services, ["Sales"]);
+        assert_eq!(p.domains[0].topics, ["sales.created"]);
     }
 
     #[test]

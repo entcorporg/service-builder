@@ -87,6 +87,7 @@ fn bar(app: &mut App, ui: &mut egui::Ui) {
     });
 
     tabs(app, ui, room);
+    history(app, ui);
 
     // From the right end.
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -124,17 +125,19 @@ fn bar(app: &mut App, ui: &mut egui::Ui) {
                 if ghost(ui, "open", "", "Ouvrir (Ctrl+O)").clicked() {
                     app.guard(pick_project);
                 }
-                if ghost(
-                    ui,
-                    "schema",
-                    "",
-                    "Charger l’exemple complet : tous les types de blocs",
-                )
-                .clicked()
+                let samples = room == Room::Full;
+                if samples
+                    && ghost(
+                        ui,
+                        "schema",
+                        "",
+                        "Charger l’exemple complet : tous les types de blocs",
+                    )
+                    .clicked()
                 {
                     app.guard(|app| app.load_sample("showcase"));
                 }
-                if ghost(ui, "sparkles", "", "Charger le projet d’exemple").clicked() {
+                if samples && ghost(ui, "sparkles", "", "Charger le projet d’exemple").clicked() {
                     app.guard(|app| app.load_sample("orders"));
                 }
                 if ghost(ui, "new", "", "Nouveau projet vide").clicked() {
@@ -249,6 +252,42 @@ fn tabs(app: &mut App, ui: &mut egui::Ui, room: Room) {
         });
 }
 
+/// Undo and redo, off when there is nothing to undo or to redo.
+fn history(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for (back, icon_name, name, tip) in [
+            (
+                true,
+                "undo",
+                "Annuler",
+                "Annuler la dernière modification (Ctrl+Z)",
+            ),
+            (
+                false,
+                "redo",
+                "Rétablir",
+                "Rétablir ce qui a été annulé (Ctrl+Maj+Z ou Ctrl+Y)",
+            ),
+        ] {
+            let some = !if back {
+                &app.state.undo
+            } else {
+                &app.state.redo
+            }
+            .is_empty();
+            let r = ui
+                .add_enabled_ui(some, |ui| ghost(ui, icon_name, "", tip))
+                .inner;
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, some, name));
+            if r.clicked() {
+                // Once the field that was being typed in has given its value: it is that value which is undone.
+                app.later(move |app| if back { app.undo() } else { app.redo() });
+            }
+        }
+    });
+}
+
 /// `Valide`, or the number of errors and warnings.
 fn pill(app: &App, ui: &mut egui::Ui) {
     let a = app.analysis();
@@ -271,10 +310,18 @@ fn pill(app: &App, ui: &mut egui::Ui) {
             ERR,
         ),
     };
+    // On a small window, the colour and the icon say what is counted; the tooltip says it in full.
+    let full = text.clone();
+    let text = if ui.ctx().content_rect().width() < 1300.0 && errors + warnings > 0 {
+        if errors > 0 { errors } else { warnings }.to_string()
+    } else {
+        text
+    };
     let fill = alpha(color, if errors > 0 { 31 } else { 26 });
     let galley = ui.painter().layout_no_wrap(text, semibold(SM), color);
     let size = Vec2::new(10.0 + 14.0 + 6.0 + galley.size().x + 10.0, 26.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, r) = ui.allocate_exact_size(size, Sense::hover());
+    r.on_hover_text(full);
     ui.painter()
         .rect_filled(rect, CornerRadius::same(255), fill);
     let ir = egui::Rect::from_center_size(
@@ -320,16 +367,18 @@ fn menu(app: &mut App, ui: &mut egui::Ui, room: Room) {
         .min_size(Vec2::splat(30.0));
     egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
         // What the toolbar has no room for.
-        if room == Room::Narrow {
-            if ui.button("Nouveau projet vide").clicked() {
-                app.later(|app| app.guard(ask_new_project));
-            }
+        if room == Room::Narrow && ui.button("Nouveau projet vide").clicked() {
+            app.later(|app| app.guard(ask_new_project));
+        }
+        if room != Room::Full {
             if ui.button("Charger le projet d’exemple").clicked() {
                 app.later(|app| app.guard(|app| app.load_sample("orders")));
             }
             if ui.button("Charger l’exemple complet").clicked() {
                 app.later(|app| app.guard(|app| app.load_sample("showcase")));
             }
+        }
+        if room == Room::Narrow {
             if ui.button("Ouvrir… (Ctrl+O)").clicked() {
                 app.later(|app| app.guard(pick_project));
             }
@@ -339,6 +388,8 @@ fn menu(app: &mut App, ui: &mut egui::Ui, room: Room) {
             if ui.button("Enregistrer sous… (Ctrl+Maj+S)").clicked() {
                 app.later(save_as);
             }
+        }
+        if room != Room::Full {
             ui.separator();
         }
         if ui.button("Renommer le projet…").clicked() {

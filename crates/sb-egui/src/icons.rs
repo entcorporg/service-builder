@@ -7,6 +7,9 @@ pub fn path(name: &str) -> &'static str {
     match name {
         "minus" => "M5 12h14",
         "plus" => "M12 5v14M5 12h14",
+        "undo" => "M9 14L4 9l5-5M4 9h10a6 6 0 010 12h-3",
+        "redo" => "M15 14l5-5-5-5M20 9H10a6 6 0 000 12h3",
+        "domain" => "M4 4h16v16H4zM4 9h9V4",
         "trash" => "M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6",
         "up" => "M6 15l6-6 6 6",
         "down" => "M6 9l6 6 6-6",

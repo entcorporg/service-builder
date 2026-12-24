@@ -89,6 +89,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     match app.canvas.selected.clone() {
         Some(Sel::Service(name)) => service(app, ui, &name),
         Some(Sel::Topic(name)) => topic(app, ui, &name),
+        Some(Sel::Domain(name)) => super::domains::inspect(app, ui, &name),
         Some(Sel::Messages(_)) => super::schemas::messages(app, ui),
         None => project(app, ui),
     }
@@ -112,6 +113,8 @@ fn project(app: &mut App, ui: &mut Ui) {
                 ui.add(egui::Label::new(RichText::new(text).line_height(Some(lh(BASE))).color(MUTED)).wrap());
             }
         });
+
+    super::domains::overview(app, ui);
 
     let attempts = app.project().outbox.max_attempts;
     let set = section(
@@ -362,6 +365,9 @@ fn service(app: &mut App, ui: &mut Ui, name: &str) {
             }
         },
     );
+
+    separator(ui);
+    super::domains::membership(app, ui, &sname, false);
 
     // A ready-made service has no handlers to draw: the mail service lists its mails (each opens the mail editor), the
     // real-time one shows its five names.
@@ -1748,6 +1754,9 @@ fn topic(app: &mut App, ui: &mut Ui, name: &str) {
             }
         },
     );
+
+    separator(ui);
+    super::domains::membership(app, ui, &t.name, true);
 
     separator(ui);
     section(

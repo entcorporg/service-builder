@@ -158,6 +158,30 @@ pub struct App {
     group: Option<(String, Instant)>,
 }
 
+/// What differs between two states of the project, said in a few words.
+fn difference(a: &Project, b: &Project) -> String {
+    /// The names of the elements that one side does not have, or has otherwise.
+    fn names<T: PartialEq>(what: &str, a: &[T], b: &[T], name: fn(&T) -> &str) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for (x, others) in a.iter().map(|x| (x, b)).chain(b.iter().map(|x| (x, a))) {
+            let text = format!("{what} {}", name(x));
+            if !others.contains(x) && !out.contains(&text) {
+                out.push(text);
+            }
+        }
+        out
+    }
+    let mut out = names("service", &a.services, &b.services, |s| &s.name);
+    out.extend(names("topic", &a.topics, &b.topics, |t| &t.name));
+    out.extend(names("schéma", &a.messages, &b.messages, |m| &m.name));
+    out.extend(names("domaine", &a.domains, &b.domains, |d| &d.name));
+    match out.len() {
+        0 => "réglages du projet".into(),
+        1..=3 => out.join(", "),
+        n => format!("{} et {} autres éléments", out[..2].join(", "), n - 2),
+    }
+}
+
 pub fn stamp_of(path: &Path) -> u64 {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
@@ -340,9 +364,13 @@ impl App {
         let Some(previous) = from.pop() else {
             return;
         };
+        let what = difference(&s.project, &previous);
         to.push(std::mem::replace(&mut s.project, previous));
         s.dirty = true;
         self.changed();
+        // What changes may be out of sight.
+        let done = if back { "Annulé" } else { "Rétabli" };
+        self.say(&format!("{done} : {what}."));
     }
 
     pub fn set_project(&mut self, project: Project, path: Option<PathBuf>) {
@@ -755,7 +783,7 @@ impl App {
         // Not while typing: a text field has its own undo (only a text input wants the keyboard; the canvas
         // or a button having the focus does not count).
         if !ctx.text_edit_focused() {
-            if hit(shift, Key::Z) {
+            if hit(shift, Key::Z) || hit(Modifiers::COMMAND, Key::Y) {
                 self.redo();
             } else if hit(Modifiers::COMMAND, Key::Z) {
                 self.undo();

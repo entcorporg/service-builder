@@ -1884,9 +1884,20 @@ redessinée à partir de l'état (`fn page(app, ui)`), sans widgets à garder ni
   étapes `Publish` pour les flèches orange, consommateurs pour les vertes, étapes `CallRpc` pour les appels). Les
   positions sont stockées dans le projet et écrites au lâcher du nœud (une modification dans l'historique). Une
   flèche tracée depuis la poignée de sortie d'un nœud édite le projet (`graph::connect`) : producteur, consommateur ou mail.
+  - **Tracé** (`route.rs`, pur) : chaque flèche est une suite de segments horizontaux et verticaux, la moins coûteuse
+    d'un ensemble fini de chemins (longueur, virages, et surtout nœuds traversés). Les segments superposés de flèches
+    différentes sont ensuite écartés en voies ; celles qui ont le même départ ou la même arrivée gardent un tronc commun.
+  - **Mise en évidence** (`Graph::focus`) : la sélection garde vifs ses appels et son temps réel (dans les deux sens), les
+    topics qu'elle publie jusqu'à leurs consommateurs, et ceux qu'elle consomme jusqu'à leurs producteurs ; le reste
+    s'estompe.
+  - **Domaines** (`Project::domains`, `domains.rs`) : `{ name, services, topics }`, dessinés en cadres, sans effet sur le code
+    généré. Un service peut être dans plusieurs domaines (*Accounts* entre *Auth* et *Workspace*) ; un topic qu'aucun
+    domaine ne nomme suit ses producteurs, ou à défaut ses consommateurs. `arrange` range le canvas : les éléments d'un
+    domaine ensemble, ceux de deux domaines entre les deux. Un membre inconnu, un nom vide ou en double n'est qu'un
+    avertissement (`W_DOMAIN_MEMBER`, `W_DOMAIN_NAME`, `W_DUPLICATE_DOMAIN`).
 - **État et historique** (`app.rs`) : les pages lisent un instantané `app.project()` (un `Rc<Project>`, valable pendant
   qu'on modifie), et toute modification passe par `app.edit(|p| …)`, qui garde l'historique
-  (annuler/rétablir, 100 niveaux), fige les numéros de champs et marque le projet comme modifié. Fermer ou ouvrir avec des
+  (annuler/rétablir par les boutons de la barre ou Ctrl+Z / Ctrl+Maj+Z / Ctrl+Y, 100 niveaux), fige les numéros de champs et marque le projet comme modifié. Fermer ou ouvrir avec des
   modifications demande quoi en faire. Le fichier est rechargé quand un autre programme (un agent avec `sb`) le modifie,
   sauf si des modifications locales sont en cours.
 - **Formulaires** (`form.rs`, `steps.rs`) : un formulaire modal générique. Ceux des étapes sont dérivés du JSON Schema du

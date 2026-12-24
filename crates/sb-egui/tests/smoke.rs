@@ -163,6 +163,124 @@ fn drag_a_node_then_undo_with_the_keyboard() {
     assert_eq!(position(&h), moved, "Ctrl+Shift+Z redoes it");
 }
 
+/// The buttons of the toolbar do what the keyboard does, and say what they changed; Ctrl+Y redoes too.
+#[test]
+fn the_toolbar_undoes_and_redoes() {
+    use eframe::egui::{Key, Modifiers};
+    use egui_kittest::kittest::Queryable;
+    let mut h = harness("orders");
+    let count = |h: &Harness<'static, App>| h.state().project().topics.len();
+    let before = count(&h);
+    sb_egui::pages::palette::add_topic(h.state_mut());
+    h.run_steps(2);
+    assert_eq!(count(&h), before + 1);
+    h.get_by_label("Annuler").click();
+    h.run_steps(3);
+    assert_eq!(count(&h), before);
+    let said = h.state().toast.as_ref().map(|(t, _)| t.clone());
+    assert_eq!(said.as_deref(), Some("Annulé : topic new.topic."));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    h.run_steps(2);
+    assert_eq!(count(&h), before + 1);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run_steps(2);
+    h.get_by_label("Rétablir").click();
+    h.run_steps(3);
+    assert_eq!(count(&h), before + 1);
+}
+
+/// A domain is made from a service, holds what is ticked, is laid out, and is gone after as many undos.
+#[test]
+fn a_domain_is_made_filled_laid_out_and_undone() {
+    use sb_egui::pages::domains;
+    let mut h = harness("showcase");
+    let start = h.state().project();
+    let names: Vec<String> = start.services.iter().map(|s| s.name.clone()).collect();
+    domains::add(h.state_mut(), Some((&names[0], false)));
+    h.run_steps(2);
+    let p = h.state().project();
+    assert_eq!(p.domains[0].services, [names[0].clone()]);
+    assert_eq!(
+        h.state().canvas.selected,
+        Some(Sel::Domain(p.domains[0].name.clone()))
+    );
+    domains::add(h.state_mut(), None);
+    h.state_mut().edit(|p| {
+        p.set_service_domain(1, &names[0], true);
+        p.set_service_domain(1, &names[1], true);
+    });
+    h.state_mut().edit(domains::arrange);
+    h.run_steps(3);
+    assert_ne!(
+        h.state().project().services[0].position,
+        start.services[0].position
+    );
+    for sel in [
+        None,
+        Some(Sel::Domain(p.domains[0].name.clone())),
+        Some(Sel::Service(names[0].clone())),
+        Some(Sel::Topic(start.topics[0].name.clone())),
+    ] {
+        select(h.state_mut(), sel);
+        h.run_steps(2);
+    }
+    // A service that goes leaves its domains.
+    sb_egui::pages::editors::delete_service(h.state_mut(), 0);
+    h.run_steps(2);
+    let p = h.state().project();
+    assert!(p.domains.iter().all(|d| !d.services.contains(&names[0])));
+    for _ in 0..5 {
+        h.state_mut().undo();
+    }
+    h.run_steps(2);
+    assert_eq!(h.state().project(), start);
+    assert_eq!(
+        h.state().canvas.selected,
+        Some(Sel::Topic(start.topics[0].name.clone()))
+    );
+}
+
+/// The title of a frame drags everything in it, in one entry of the history.
+#[test]
+fn the_title_of_a_domain_moves_what_it_holds() {
+    use eframe::egui::vec2;
+    let mut h = harness("orders");
+    sb_egui::pages::domains::add(h.state_mut(), Some(("Orders", false)));
+    h.run_steps(3);
+    let before = h.state().project();
+    let at = h
+        .state()
+        .canvas
+        .title_on_screen(0)
+        .expect("the frame is drawn");
+    h.hover_at(at);
+    h.run_steps(2);
+    h.drag_at(at);
+    h.run_steps(1);
+    for i in 1..=8 {
+        h.hover_at(at + vec2(5.0 * i as f32, 3.0 * i as f32));
+        h.run_steps(1);
+    }
+    h.drop_at(at + vec2(40.0, 24.0));
+    h.run_steps(3);
+    let after = h.state().project();
+    let moved = |p: &sb_model::Project| {
+        p.topics
+            .iter()
+            .map(|t| (t.name.clone(), t.position))
+            .chain(p.services.iter().map(|s| (s.name.clone(), s.position)))
+            .collect::<Vec<_>>()
+    };
+    for ((name, a), (_, b)) in moved(&before).into_iter().zip(moved(&after)) {
+        let mine = !before.domains_of_topic(&name).is_empty()
+            || !before.domains_of_service(&name).is_empty();
+        assert_eq!(a != b, mine, "{name}: {a:?} {b:?}");
+    }
+    h.state_mut().undo();
+    h.run_steps(1);
+    assert_eq!(moved(&h.state().project()), moved(&before));
+}
+
 /// A mail of the mail service opens the Mail page on it, which draws (the preview paints every kind of block, including
 /// the columns); an edit of the design reaches the HTML and the text derived from it, and the editor follows an undo.
 /// Leaving the page closes the editor.

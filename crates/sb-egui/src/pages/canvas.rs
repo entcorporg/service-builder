@@ -2,7 +2,8 @@
 //!
 //! Dragging a node moves it (one change in the history, at the end of the drag); dragging the background pans;
 //! the wheel zooms around the pointer; a double click edits. The arrows are drawn, never edited: producers and
-//! consumers are set in the forms, and the steps do the rest.
+//! consumers are set in the forms, and the steps do the rest. What the selection works with stays bright, the rest fades.
+//! The domains are frames under the nodes: their title selects them, and moves everything in them.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,7 +16,8 @@ use sb_app::Analysis;
 use sb_model::{Position, Project};
 
 use super::editors::{service_form, topic_form};
-use super::graph::{self, Edge, EdgeKind, Graph, Guide, HEADER, Id, Node, ROW, Tag, connect};
+use super::graph::{self, Area, Edge, EdgeKind, Graph, Guide, HEADER, Id, Node, ROW, Tag, connect};
+use super::route::{self, Pt};
 use crate::app::App;
 use crate::icons;
 use crate::theme::{self, *};
@@ -24,6 +26,8 @@ use crate::theme::{self, *};
 pub enum Sel {
     Service(String),
     Topic(String),
+    /// A domain: a frame around services and topics.
+    Domain(String),
     /// The schemas (events, proto, API) in the inspector, the one of this name open.
     Messages(String),
 }
@@ -33,10 +37,12 @@ enum Drag {
         id: Id,
         /// Where the node was, in canvas units.
         origin: (f64, f64),
-        /// Where it is now.
-        now: (f64, f64),
         /// The lines of the other nodes it is aligned on, shown while it moves.
         guides: Vec<Guide>,
+    },
+    /// Everything in a domain, and where each node was.
+    Domain {
+        origins: Vec<(Id, (f64, f64))>,
     },
     Pan {
         origin: (f64, f64),
@@ -51,7 +57,12 @@ enum Drag {
 
 pub struct CanvasState {
     pub selected: Option<Sel>,
+    /// While nodes are dragged, they are already where the pointer has them.
     graph: Graph,
+    /// The path of each arrow of the graph.
+    routes: Vec<Vec<Pt>>,
+    /// The corner of the canvas on the screen, where it was drawn last.
+    corner: Pos2,
     /// The project and the analysis the graph was built from.
     built_from: Option<(Rc<Project>, Rc<Analysis>)>,
     offset: (f64, f64),
@@ -66,6 +77,8 @@ impl Default for CanvasState {
         CanvasState {
             selected: None,
             graph: Graph::default(),
+            routes: vec![],
+            corner: Pos2::ZERO,
             built_from: None,
             offset: (40.0, 40.0),
             zoom: 1.0,
@@ -75,8 +88,68 @@ impl Default for CanvasState {
     }
 }
 
+impl CanvasState {
+    /// Shows the whole graph.
+    pub fn fit_all(&mut self) {
+        self.auto_fit = true;
+    }
+
+    fn view(&self) -> View {
+        View {
+            origin: self.corner,
+            offset: self.offset,
+            zoom: self.zoom,
+        }
+    }
+
+    /// The titles of the domains are never smaller than 12 pixels on the screen.
+    fn title_scale(&self) -> f64 {
+        (12.0 / (13.0 * self.zoom)).max(1.0)
+    }
+
+    /// The middle of the title of a domain, on the screen.
+    pub fn title_on_screen(&self, i: usize) -> Option<Pos2> {
+        Some(area(&self.view(), self.graph.frame_title(i, self.title_scale())?).center())
+    }
+
+    /// Puts nodes somewhere else, their arrows following.
+    fn put(&mut self, at: &[(Id, (f64, f64))]) {
+        for (id, (x, y)) in at {
+            if let Some(n) = self.graph.nodes.iter_mut().find(|n| n.id == *id) {
+                (n.x, n.y) = (*x, *y);
+            }
+        }
+        self.routes = route::routes(&self.graph);
+    }
+
+    /// The nodes the selection is about: none when nothing of the graph is selected.
+    fn picked(&self) -> Vec<Id> {
+        let named = |topic: bool, name: &str| {
+            let found = |n: &&Node| is_topic(n.id) == topic && n.name == name;
+            self.graph
+                .nodes
+                .iter()
+                .filter(found)
+                .map(|n| n.id)
+                .collect()
+        };
+        match &self.selected {
+            Some(Sel::Service(name)) => named(false, name),
+            Some(Sel::Topic(name)) => named(true, name),
+            Some(Sel::Domain(name)) => {
+                let frame = self.graph.frames.iter().position(|f| f.name == *name);
+                frame.map_or(vec![], |i| self.graph.members(i).map(|n| n.id).collect())
+            }
+            Some(Sel::Messages(_)) | None => vec![],
+        }
+    }
+}
+
 /// The colour of what goes to the browsers through a real-time service.
 const LIVE: Color32 = hex(0x4cc9f0);
+
+/// Small enough for a project of a dozen services and fifty topics to be seen whole.
+const MIN_ZOOM: f64 = 0.08;
 
 /// How close (in pixels of the screen) a moved node has to be to a line of another one to be pulled onto it.
 const SNAP_PIXELS: f64 = 8.0;
@@ -206,7 +279,7 @@ fn fit(st: &mut CanvasState, w: f64, h: f64) {
         return;
     };
     let (bw, bh) = ((x1 - x0).max(1.0), (y1 - y0).max(1.0));
-    st.zoom = ((w - 80.0) / bw).min((h - 80.0) / bh).clamp(0.3, 1.2);
+    st.zoom = ((w - 80.0) / bw).min((h - 80.0) / bh).clamp(MIN_ZOOM, 1.2);
     st.offset = (
         (w - bw * st.zoom) / 2.0 - x0 * st.zoom,
         (h - bh * st.zoom) / 2.0 - y0 * st.zoom,
@@ -215,7 +288,7 @@ fn fit(st: &mut CanvasState, w: f64, h: f64) {
 
 fn zoom_at(st: &mut CanvasState, factor: f64, at: (f64, f64)) {
     st.auto_fit = false;
-    let z = (st.zoom * factor).clamp(0.25, 2.5);
+    let z = (st.zoom * factor).clamp(MIN_ZOOM, 2.5);
     let k = z / st.zoom;
     st.offset = (
         at.0 - (at.0 - st.offset.0) * k,
@@ -228,11 +301,8 @@ fn stage(app: &mut App, ui: &mut Ui) {
     let rect = ui.available_rect_before_wrap();
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     let local = |p: Pos2| (f64::from(p.x - rect.min.x), f64::from(p.y - rect.min.y));
-    let view_of = |st: &CanvasState| View {
-        origin: rect.min,
-        offset: st.offset,
-        zoom: st.zoom,
-    };
+    app.canvas.corner = rect.min;
+    let view_of = CanvasState::view;
 
     // ---- the mouse, on the graph as it was drawn ----
     let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
@@ -255,6 +325,7 @@ fn stage(app: &mut App, ui: &mut Ui) {
                 .node(id)
                 .map(|n| (id, (n.x, n.y), selection_of(&st.graph, id)))
         });
+        let title = st.graph.hit_title(wx, wy, st.title_scale());
         st.drag = Some(if let Some((from, start)) = handle {
             Drag::Connect {
                 from,
@@ -265,16 +336,20 @@ fn stage(app: &mut App, ui: &mut Ui) {
             Drag::Node {
                 id: *id,
                 origin: *origin,
-                now: *origin,
                 guides: vec![],
+            }
+        } else if let Some(i) = title {
+            Drag::Domain {
+                origins: st.graph.members(i).map(|n| (n.id, (n.x, n.y))).collect(),
             }
         } else {
             Drag::Pan { origin: st.offset }
         });
-        if handle.is_none()
-            && let Some((_, _, sel)) = hit
-        {
-            select(app, sel);
+        if handle.is_none() {
+            let domain = title.map(|i| Sel::Domain(st.graph.frames[i].name.clone()));
+            if let Some(sel) = hit.map_or(domain, |(_, _, sel)| sel) {
+                select(app, Some(sel));
+            }
         }
     }
     if resp.dragged()
@@ -287,21 +362,23 @@ fn stage(app: &mut App, ui: &mut Ui) {
         let (dx, dy) = (f64::from(cur.x - press.x), f64::from(cur.y - press.y));
         let z = st.zoom;
         st.auto_fit = false;
+        let mut moved = vec![];
         match &mut st.drag {
             Some(Drag::Connect { start, to, .. }) => *to = (start.0 + dx / z, start.1 + dy / z),
-            Some(Drag::Node {
-                id,
-                origin,
-                now,
-                guides,
-            }) => {
+            Some(Drag::Domain { origins }) => {
+                let to = |(id, (x, y)): &(Id, (f64, f64))| (*id, (x + dx / z, y + dy / z));
+                moved = origins.iter().map(to).collect();
+            }
+            Some(Drag::Node { id, origin, guides }) => {
                 let free = (origin.0 + dx / z, origin.1 + dy / z);
                 // Magnetism: within 8 pixels of a line of another node, whatever the zoom. Alt moves freely.
-                (*now, *guides) = if ui.input(|i| i.modifiers.alt) {
+                let now;
+                (now, *guides) = if ui.input(|i| i.modifiers.alt) {
                     (free, vec![])
                 } else {
                     st.graph.snap(*id, free, SNAP_PIXELS / z)
                 };
+                moved.push((*id, now));
             }
             Some(Drag::Pan { origin }) => {
                 let o = *origin;
@@ -309,23 +386,42 @@ fn stage(app: &mut App, ui: &mut Ui) {
             }
             None => {}
         }
+        if !moved.is_empty() {
+            st.put(&moved);
+        }
     }
     if resp.drag_stopped() {
         match app.canvas.drag.take() {
-            Some(Drag::Node { id, now, .. }) => {
-                let at = Position {
-                    x: now.0.round(),
-                    y: now.1.round(),
+            Some(drag @ (Drag::Node { .. } | Drag::Domain { .. })) => {
+                let ids: Vec<Id> = match drag {
+                    Drag::Domain { origins } => origins.into_iter().map(|(id, _)| id).collect(),
+                    Drag::Node { id, .. } => vec![id],
+                    _ => vec![],
                 };
-                app.edit(move |p| match id {
-                    Id::Service(i) => {
-                        if let Some(s) = p.services.get_mut(i) {
-                            s.position = at;
-                        }
-                    }
-                    Id::Topic(i) => {
-                        if let Some(t) = p.topics.get_mut(i) {
-                            t.position = at;
+                let st = &mut app.canvas;
+                let places: Vec<(Id, Position)> = ids
+                    .iter()
+                    .filter_map(|id| st.graph.node(*id))
+                    .map(|n| {
+                        let (x, y) = (n.x.round(), n.y.round());
+                        (n.id, Position { x, y })
+                    })
+                    .collect();
+                // Drawn again from the project, whatever it kept of the move.
+                st.built_from = None;
+                app.edit(move |p| {
+                    for (id, at) in places {
+                        match id {
+                            Id::Service(i) => {
+                                if let Some(s) = p.services.get_mut(i) {
+                                    s.position = at;
+                                }
+                            }
+                            Id::Topic(i) => {
+                                if let Some(t) = p.topics.get_mut(i) {
+                                    t.position = at;
+                                }
+                            }
                         }
                     }
                 });
@@ -364,7 +460,13 @@ fn stage(app: &mut App, ui: &mut Ui) {
             }
         } else if !on_handle {
             // A click on the background: nothing is selected any more.
-            let sel = hit.and_then(|id| selection_of(&st.graph, id));
+            let sel = match hit {
+                Some(id) => selection_of(&st.graph, id),
+                None => st
+                    .graph
+                    .hit_title(wx, wy, st.title_scale())
+                    .map(|i| Sel::Domain(st.graph.frames[i].name.clone())),
+            };
             select(app, sel);
         }
     }
@@ -375,6 +477,14 @@ fn stage(app: &mut App, ui: &mut Ui) {
         let (wx, wy) = view_of(&app.canvas).canvas(at);
         if handle_at(&app.canvas.graph, wx, wy).is_some() {
             ui.set_cursor_icon(egui::CursorIcon::Crosshair);
+        } else if app.canvas.graph.hit(wx, wy).is_none()
+            && app
+                .canvas
+                .graph
+                .hit_title(wx, wy, app.canvas.title_scale())
+                .is_some()
+        {
+            ui.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
     }
     if matches!(app.canvas.drag, Some(Drag::Connect { .. })) {
@@ -387,12 +497,14 @@ fn stage(app: &mut App, ui: &mut Ui) {
         Some((p, a)) if Rc::ptr_eq(p, &project) && Rc::ptr_eq(a, &analysis));
     if !fresh {
         app.canvas.graph = graph::build(&project, &analysis.diagnostics);
+        app.canvas.routes = route::routes(&app.canvas.graph);
         app.canvas.built_from = Some((project.clone(), analysis));
     }
     // A selected element that was deleted or renamed is not selected any more.
     let gone = match &app.canvas.selected {
         Some(Sel::Service(n)) => !project.services.iter().any(|s| s.name == *n),
         Some(Sel::Topic(n)) => !project.topics.iter().any(|t| t.name == *n),
+        Some(Sel::Domain(n)) => !project.domains.iter().any(|d| d.name == *n),
         _ => false,
     };
     if gone {
@@ -454,32 +566,55 @@ fn dots(p: &egui::Painter, rect: Rect, st: &CanvasState) {
 }
 
 fn paint_graph(p: &egui::Painter, v: &View, st: &CanvasState) {
-    let moved = |n: &Node| match &st.drag {
-        Some(Drag::Node { id, now, .. }) if *id == n.id => *now,
-        _ => (n.x, n.y),
-    };
-    let anchor = |id: Id| st.graph.node(id).map(|n| (moved(n), n.w, n.h));
-    for e in &st.graph.edges {
-        if let (Some(a), Some(b)) = (anchor(e.from), anchor(e.to)) {
-            edge(p, v, e, a, b);
-        }
+    let g = &st.graph;
+    let picked = st.picked();
+    let focus = (!picked.is_empty()).then(|| g.focus(&picked));
+    for i in 0..g.frames.len() {
+        let on = matches!(&st.selected, Some(Sel::Domain(name)) if *name == g.frames[i].name);
+        frame(p, v, g, i, on, st.title_scale());
     }
-    let selected = |n: &Node| match (&st.selected, n.id) {
-        (Some(Sel::Service(name)), Id::Service(_)) | (Some(Sel::Topic(name)), Id::Topic(_)) => {
-            *name == n.name
-        }
-        _ => false,
-    };
     let target = match &st.drag {
-        Some(Drag::Connect { to, .. }) => st.graph.hit(to.0, to.1),
+        Some(Drag::Connect { to, .. }) => g.hit(to.0, to.1),
         _ => None,
     };
-    for n in &st.graph.nodes {
-        let (x, y) = moved(n);
-        node(p, v, n, x, y, selected(n) || target == Some(n.id));
+    let one = matches!(st.selected, Some(Sel::Service(_) | Sel::Topic(_)));
+    let draw_node = |p: &egui::Painter, n: &Node| {
+        let selected = (one && picked.contains(&n.id)) || target == Some(n.id);
+        node(p, v, n, n.x, n.y, selected);
         // The output handle, where an arrow starts.
         let color = if is_topic(n.id) { TOPIC } else { SERVICE };
-        p.circle_filled(v.pt(x + n.w, y + n.h / 2.0), v.s(5.0), alpha(color, 230));
+        p.circle_filled(
+            v.pt(n.x + n.w, n.y + n.h / 2.0),
+            v.s(5.0),
+            alpha(color, 230),
+        );
+    };
+    let edges = || g.edges.iter().zip(&st.routes).enumerate();
+    match &focus {
+        None => {
+            edges().for_each(|(_, (e, pts))| edge(p, v, e, pts, false));
+            g.nodes.iter().for_each(|n| draw_node(p, n));
+        }
+        // What the selection does not work with, faded, then the rest over it.
+        Some(f) => {
+            let mut faint = p.clone();
+            faint.multiply_opacity(0.16);
+            for (_, (e, pts)) in edges().filter(|(i, _)| !f.edges[*i]) {
+                edge(&faint, v, e, pts, false);
+            }
+            faint.multiply_opacity(2.0);
+            for n in g.nodes.iter().filter(|n| !f.nodes.contains(&n.id)) {
+                let rect = Rect::from_min_size(v.pt(n.x, n.y), Vec2::new(v.s(n.w), v.s(n.h)));
+                p.rect_filled(rect, v.radius(10.0), BG);
+                draw_node(&faint, n);
+            }
+            for (_, (e, pts)) in edges().filter(|(i, _)| f.edges[*i]) {
+                edge(p, v, e, pts, true);
+            }
+            for n in g.nodes.iter().filter(|n| f.nodes.contains(&n.id)) {
+                draw_node(p, n);
+            }
+        }
     }
     // The lines the node being moved is aligned on.
     if let Some(Drag::Node { guides, .. }) = &st.drag {
@@ -554,82 +689,111 @@ fn width_of(p: &egui::Painter, v: &View, s: &str, size: f64, mono: bool) -> f64 
     f64::from(layout(p, v, s, size, mono, false, TEXT, 10_000.0).size().x) / v.zoom
 }
 
-type Anchor = ((f64, f64), f64, f64);
+fn area(v: &View, (x0, y0, x1, y1): Area) -> Rect {
+    Rect::from_min_max(v.pt(x0, y0), v.pt(x1, y1))
+}
 
-fn edge(p: &egui::Painter, v: &View, e: &Edge, a: Anchor, b: Anchor) {
-    let ((ax, ay), aw, ah) = a;
-    let ((bx, by), bw, bh) = b;
+/// The frame of a domain, with its name in a tab.
+fn frame(p: &egui::Painter, v: &View, g: &Graph, i: usize, selected: bool, scale: f64) {
+    let (Some(all), Some(tab)) = (g.frame_area(i), g.frame_title(i, scale)) else {
+        return;
+    };
+    let color = super::domains::color(i);
+    let rect = area(v, all);
+    let radius = v.radius(14.0);
+    p.rect_filled(rect, radius, alpha(color, if selected { 26 } else { 13 }));
+    let (width, line) = if selected { (2.0, 255) } else { (1.2, 130) };
+    let stroke = Stroke::new(v.s(width).max(1.0), alpha(color, line));
+    p.rect_stroke(rect, radius, stroke, StrokeKind::Middle);
+    let corner = CornerRadius {
+        ne: 0,
+        sw: 0,
+        ..radius
+    };
+    p.rect_filled(
+        area(v, tab),
+        corner,
+        alpha(color, if selected { 110 } else { 60 }),
+    );
+    Label {
+        x: tab.0 + 14.0 * scale,
+        cy: (tab.1 + tab.3) / 2.0,
+        text: &g.frames[i].name,
+        size: 13.0 * scale,
+        mono: false,
+        bold: true,
+        color: TEXT,
+        max: tab.2 - tab.0 - 16.0 * scale,
+    }
+    .draw(p, v);
+}
+
+/// An arrow along its path; `strong`: one of those of the selection.
+fn edge(p: &egui::Painter, v: &View, e: &Edge, path: &[Pt], strong: bool) {
+    let [.., before, end] = path else {
+        return;
+    };
     let (color, dashed) = match e.kind {
         EdgeKind::Publish => (TOPIC, false),
         EdgeKind::Consume => (OK, false),
         EdgeKind::Rpc => (SERVICE, true),
         EdgeKind::Live => (LIVE, true),
     };
-    // Horizontal arrows leave on the right and arrive on the left; calls leave at the bottom and arrive on top.
-    let (p0, c0, c1, p1) = if e.kind == EdgeKind::Rpc {
-        let (sx, sy) = (ax + aw / 2.0, ay + ah);
-        let (tx, ty) = (bx + bw / 2.0, by);
-        let d = ((ty - sy).abs() / 2.0).max(50.0);
-        ((sx, sy), (sx, sy + d), (tx, ty - d), (tx, ty))
-    } else {
-        let (sx, sy) = (ax + aw, ay + ah / 2.0);
-        let (tx, ty) = (bx, by + bh / 2.0);
-        let d = ((tx - sx).abs() / 2.0).max(50.0);
-        ((sx, sy), (sx + d, sy), (tx - d, ty), (tx, ty))
-    };
-    let line = alpha(color, 230);
-    let stroke = Stroke::new(v.s(1.6), line);
+    let line = alpha(color, if strong { 255 } else { 230 });
+    let stroke = Stroke::new(v.s(if strong { 2.6 } else { 1.6 }), line);
+    let pts: Vec<Pos2> = path.iter().map(|(x, y)| v.pt(*x, *y)).collect();
     if dashed {
-        let sampled: Vec<Pos2> = (0..=48)
-            .map(|i| {
-                let t = f64::from(i) / 48.0;
-                let u = 1.0 - t;
-                let f = |a: f64, b: f64, c: f64, d: f64| {
-                    u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
-                };
-                v.pt(f(p0.0, c0.0, c1.0, p1.0), f(p0.1, c0.1, c1.1, p1.1))
-            })
-            .collect();
-        p.extend(Shape::dashed_line(&sampled, stroke, v.s(6.0), v.s(5.0)));
+        p.extend(Shape::dashed_line(&pts, stroke, v.s(6.0), v.s(5.0)));
     } else {
-        p.add(egui::epaint::CubicBezierShape::from_points_stroke(
-            [
-                v.pt(p0.0, p0.1),
-                v.pt(c0.0, c0.1),
-                v.pt(c1.0, c1.1),
-                v.pt(p1.0, p1.1),
-            ],
-            false,
-            Color32::TRANSPARENT,
-            stroke,
-        ));
+        p.add(Shape::line(pts, stroke));
     }
-    // The head follows the last bit of the curve.
-    let angle = (p1.1 - c1.1).atan2(p1.0 - c1.0);
-    let back = |da: f64| {
-        v.pt(
-            p1.0 - 9.0 * (angle + da).cos(),
-            p1.1 - 9.0 * (angle + da).sin(),
-        )
+    // The head, along the last segment.
+    let (dx, dy) = ((end.0 - before.0).signum(), (end.1 - before.1).signum());
+    let (dx, dy) = if end.1 == before.1 {
+        (dx, 0.0)
+    } else {
+        (0.0, dy)
     };
+    let (back, side) = (
+        if strong { 11.0 } else { 9.0 },
+        if strong { 5.0 } else { 4.0 },
+    );
     p.add(Shape::convex_polygon(
-        vec![v.pt(p1.0, p1.1), back(-0.4), back(0.4)],
+        vec![
+            v.pt(end.0, end.1),
+            v.pt(end.0 - dx * back + dy * side, end.1 - dy * back + dx * side),
+            v.pt(end.0 - dx * back - dy * side, end.1 - dy * back - dx * side),
+        ],
         line,
         Stroke::NONE,
     ));
-    if !e.label.is_empty() {
-        Label {
-            x: (p0.0 + p1.0) / 2.0 + 6.0,
-            cy: (p0.1 + p1.1) / 2.0 - 3.5,
-            text: &e.label,
-            size: 10.0,
-            mono: true,
-            bold: false,
-            color,
-            max: 10_000.0,
-        }
-        .draw(p, v);
+    if e.label.is_empty() {
+        return;
     }
+    // The label, on the longest segment: over a horizontal one, beside a vertical one.
+    let long = |w: &&[Pt]| (w[0].0 - w[1].0).abs() + (w[0].1 - w[1].1).abs();
+    let Some(w) = path.windows(2).max_by(|a, b| long(a).total_cmp(&long(b))) else {
+        return;
+    };
+    let (x, y) = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
+    let max = if strong { 10_000.0 } else { 220.0 };
+    let (x, cy) = if w[0].1 == w[1].1 {
+        let wide = width_of(p, v, &e.label, 10.0, true).min(max);
+        (x - wide / 2.0, y - 8.0)
+    } else {
+        (x + 6.0, y)
+    };
+    Label {
+        x,
+        cy,
+        text: &e.label,
+        size: 10.0,
+        mono: true,
+        bold: false,
+        color,
+        max,
+    }
+    .draw(p, v);
 }
 
 fn node(p: &egui::Painter, v: &View, n: &Node, x: f64, y: f64, selected: bool) {
@@ -661,6 +825,14 @@ fn node(p: &egui::Painter, v: &View, n: &Node, x: f64, y: f64, selected: bool) {
         Stroke::new(v.s(width), border),
         StrokeKind::Middle,
     );
+
+    // The domains it is in, as a band on its left side: a node may be drawn in the frame of a domain it is not in.
+    let share = (n.h - HEADER - 12.0) / n.domains.len().max(1) as f64;
+    for (k, d) in n.domains.iter().enumerate() {
+        let top = y + HEADER + 2.0 + share * k as f64;
+        let band = (x + 1.0, top, x + 4.0, top + share);
+        p.rect_filled(area(v, band), 0.0, super::domains::color(*d));
+    }
 
     let badge_w = if n.badge.is_empty() { 0.0 } else { 52.0 };
     Label {
@@ -880,6 +1052,12 @@ fn minimap(p: &egui::Painter, rect: Rect, st: &CanvasState, view: (f64, f64)) {
     );
     let at = |x: f64, y: f64| rect.min + Vec2::new((ox + x * k) as f32, (oy + y * k) as f32);
     let p = p.with_clip_rect(rect);
+    for i in 0..st.graph.frames.len() {
+        if let Some((x0, y0, x1, y1)) = st.graph.frame_area(i) {
+            let frame = Rect::from_min_max(at(x0, y0), at(x1, y1));
+            p.rect_filled(frame, 2.0, alpha(super::domains::color(i), 60));
+        }
+    }
     for n in &st.graph.nodes {
         let color = if is_topic(n.id) { TOPIC } else { hex(0x6e7bff) };
         let size = Vec2::new((n.w * k).max(3.0) as f32, (n.h * k).max(3.0) as f32);

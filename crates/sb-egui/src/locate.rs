@@ -17,6 +17,7 @@ pub enum Target {
     /// The GraphQL of a service: its configurator.
     Graphql(String),
     Topic(String),
+    Domain(String),
     Message(String),
     Infra,
     /// The panel of the project (nothing selected on the canvas): its shared fragments.
@@ -75,6 +76,7 @@ fn element(key: &str, index: usize, el: &Value) -> Vec<String> {
     vec![match key {
         "services" => named("Service"),
         "topics" => named("Topic"),
+        "domains" => named("Domaine"),
         "messages" => named("Schéma"),
         "rpcs" => named("RPC"),
         "routes" => match (text(el, "method"), text(el, "path")) {
@@ -153,6 +155,7 @@ pub fn place(project: &Project, pointer: &str) -> Place {
                 match (i, key, &target) {
                     (0, "services", _) => target = Target::Service(name),
                     (0, "topics", _) => target = Target::Topic(name),
+                    (0, "domains", _) => target = Target::Domain(name),
                     (0, "messages", _) => target = Target::Message(name),
                     (2, "routes", Target::Service(service)) => {
                         target = Target::Route(service.clone(), name);
@@ -193,6 +196,10 @@ pub fn go(app: &mut App, target: &Target) {
         Target::Topic(name) => {
             app.page = Page::Architecture;
             select(app, Some(Sel::Topic(name.clone())));
+        }
+        Target::Domain(name) => {
+            app.page = Page::Architecture;
+            select(app, Some(Sel::Domain(name.clone())));
         }
         Target::Message(name) => {
             app.page = Page::Architecture;

@@ -160,7 +160,7 @@ pub fn room(ui: &egui::Ui) -> Room {
     let width = ui.ctx().content_rect().width();
     if width < 1180.0 {
         Room::Narrow
-    } else if width < 1500.0 {
+    } else if width < 1720.0 {
         Room::Compact
     } else {
         Room::Full

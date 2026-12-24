@@ -270,6 +270,15 @@ pub fn tiles(app: &mut App, ui: &mut Ui) {
     if tile(ui, true, "topic", "Topic", "Flux d’événements Kafka") {
         add_topic(app);
     }
+    if tile(
+        ui,
+        false,
+        "domain",
+        "Domaine",
+        "Un cadre autour de services et de topics",
+    ) {
+        super::domains::add(app, None);
+    }
     // A service copied in a window (this one or another): pasted here with its topics and schemas.
     if let Some((name, from)) = app
         .copied
@@ -410,6 +419,16 @@ pub fn tree(app: &mut App, ui: &mut Ui) {
         }
     }
 
+    if !api_only && !p.domains.is_empty() {
+        subheading(ui, "Domaines");
+        for d in &p.domains {
+            let active = selected == Some(Sel::Domain(d.name.clone()));
+            if named_row(ui, "domain", &d.name, false, active).clicked() {
+                let name = d.name.clone();
+                app.later(move |app| select(app, Some(Sel::Domain(name))));
+            }
+        }
+    }
     if !api_only {
         subheading(ui, "Topics");
         if p.topics.is_empty() {
