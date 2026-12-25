@@ -34,6 +34,7 @@ const RUNTIME_CHALLENGE: &str = include_str!("../templates/runtime/challenge.rs"
 const RUNTIME_API_KEY: &str = include_str!("../templates/runtime/api_key.rs");
 const RUNTIME_REFRESH: &str = include_str!("../templates/runtime/refresh.rs");
 const RUNTIME_CACHE: &str = include_str!("../templates/runtime/cache.rs");
+const RUNTIME_SEARCH: &str = include_str!("../templates/runtime/search.rs");
 const RUNTIME_RESILIENCE: &str = include_str!("../templates/runtime/resilience.rs");
 const RUNTIME_LANGUAGE: &str = include_str!("../templates/runtime/language.rs");
 const RUNTIME_LIMIT: &str = include_str!("../templates/runtime/limit.rs");
@@ -92,6 +93,7 @@ pub fn files(project: &Project) -> Vec<GeneratedFile> {
         GeneratedFile::new("runtime/src/api_key.rs", RUNTIME_API_KEY),
         GeneratedFile::new("runtime/src/refresh.rs", RUNTIME_REFRESH),
         GeneratedFile::new("runtime/src/cache.rs", RUNTIME_CACHE),
+        GeneratedFile::new("runtime/src/search.rs", RUNTIME_SEARCH),
         GeneratedFile::new("runtime/src/html.rs", RUNTIME_HTML),
         GeneratedFile::new("runtime/src/flags.rs", RUNTIME_FLAGS),
         GeneratedFile::new("runtime/src/audit.rs", RUNTIME_AUDIT),
@@ -546,6 +548,24 @@ pub(crate) fn docker_compose(project: &Project) -> String {
             1,
         );
     }
+    // The search steps ask Meilisearch (on :7700). No key in development: give it one in production.
+    if project.uses_search() {
+        compose = compose.replacen(
+            "\nvolumes:\n",
+            "\n\x20 meilisearch:\n\
+             \x20   image: getmeili/meilisearch:v1.12\n\
+             \x20   environment:\n\
+             \x20     MEILI_ENV: development\n\
+             \x20     MEILI_NO_ANALYTICS: \"true\"\n\
+             \x20   ports:\n\
+             \x20     - \"127.0.0.1:7700:7700\"\n\
+             \x20   volumes:\n\
+             \x20     - meili-data:/meili_data\n\
+             volumes:\n\
+             \x20 meili-data:\n",
+            1,
+        );
+    }
     compose
 }
 
@@ -591,7 +611,7 @@ fn readme(project: &Project) -> String {
          service it calls has no address; anywhere else the default is on `localhost`), `DATABASE_MAX_CONNECTIONS` (the connections of the pool of an instance, 10 by default; \
          PostgreSQL accepts 100 in all unless told otherwise), `DATABASE_READ_RESERVED_CONNECTIONS` (those of them that the handlers \
          that write leave to the ones that only read, so that a slow commit does not hold the reads: a quarter by default, 0 for none; a handler that writes on some paths only \
-         counts as a read until it writes), \
+         counts as a read until it writes), `DATABASE_ACQUIRE_TIMEOUT_MS` (how long a handler waits for a connection of the pool before it answers 503: 5000 by default), \
          `OUTBOX_MAX_ATTEMPTS`, and `DRAGONFLY_URL` for a service that pushes events to the browsers, counts a shared rate limit \
          or keeps a cache (a `publishLive` step and the cache writes: sent right after the commit, best effort), and the key a service signs its proof-of-work challenges with \
          (`CHALLENGE_HMAC_KEY` by default, the same on every replica, required in production). `LIMIT_WAIT_MS` (10000) is how long a step with \
@@ -603,7 +623,7 @@ fn readme(project: &Project) -> String {
          written in a *Code Rust* step). Prometheus scrapes \
          `GET /metrics` on `METRICS_PORT` (9464 for the first service, 9465 for the second...), with `Authorization: Bearer $METRICS_TOKEN` \
          (or `METRICS_ALLOW_OPEN=true`); OTLP is pushed as HTTP/JSON to `OTEL_EXPORTER_OTLP_ENDPOINT` (`http://localhost:4318`) every \
-         `OTEL_METRIC_EXPORT_INTERVAL` ms (60000), with `OTEL_EXPORTER_OTLP_HEADERS`; Loki gets one line per run on `LOKI_URL` \
+         `OTEL_METRIC_EXPORT_INTERVAL` ms (60000), with `OTEL_EXPORTER_OTLP_HEADERS` (each instance names itself with `service.instance.id`, so that replicas do not overwrite each other; `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` are read as the OpenTelemetry SDKs do); Loki gets one line per run on `LOKI_URL` \
          (`LOKI_TENANT`, `LOKI_AUTH`, `LOKI_PUSH_EVERY_MS`), with the `trace_id` of the request.\n\
          - Every request has a trace (`eda_runtime::trace`, W3C `traceparent`): read from the header of an HTTP or gRPC request or of a \
          Kafka record, or started there; written as `trace_id` on every log line of the request and in the `traceparent` header of the \

@@ -34,6 +34,8 @@ pub fn needs_tx(step: &Step) -> bool {
         | Step::Decrypt { .. }
         | Step::SignJwt { .. }
         | Step::CacheGet { .. }
+        // A search goes to Meilisearch, not to the database.
+        | Step::SearchQuery { .. }
         | Step::VerifyHmac { .. }
         | Step::Jwks { .. }
         | Step::ImageSniff { .. }
@@ -172,6 +174,7 @@ pub fn is_slow(step: &Step) -> bool {
             | Step::VerifyPassword { .. }
             | Step::HttpCall { .. }
             | Step::CallRpc { .. }
+            | Step::SearchQuery { .. }
             | Step::ObjectPut { .. }
             | Step::ObjectGet { .. }
             | Step::ObjectDelete { .. }

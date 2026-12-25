@@ -287,6 +287,8 @@ pub fn orders() -> Project {
         http_port: Some(8081),
         tables: vec![orders_table()],
         dropped_tables: vec![],
+        search_indexes: vec![],
+        memory: None,
         routes: vec![
             Route {
                 response_format: Default::default(),
@@ -302,6 +304,8 @@ pub fn orders() -> Project {
                 steps: vec![
                     // At most 100 orders a minute for the whole service.
                     Step::RateLimit {
+                        code: None,
+                        message: None,
                         id: "h8".into(),
                         key: lit("place_order"),
                         max: 100,
@@ -341,7 +345,7 @@ pub fn orders() -> Project {
                         value: new_uuid(),
                         metric: None,
                     },
-                    Step::Sql {
+                    Step::Sql { found_bind: None,
                         lock: None,
                         id: "h5".into(),
                         op: SqlOp::Insert,
@@ -420,7 +424,7 @@ pub fn orders() -> Project {
                 response: "OrderView".into(),
                 status: 200,
                 steps: vec![
-                    Step::Sql {
+                    Step::Sql { found_bind: None,
                         lock: None,
                         id: "h6".into(),
                         op: SqlOp::Select,
@@ -517,6 +521,8 @@ pub fn orders() -> Project {
         routes: vec![],
         tables: vec![],
         dropped_tables: vec![],
+        search_indexes: vec![],
+        memory: None,
         consumers: vec![Consumer {
             name: "on_order_created".into(),
             topic: "orders.created".into(),
@@ -593,6 +599,8 @@ pub fn orders() -> Project {
         routes: vec![],
         tables: vec![],
         dropped_tables: vec![],
+        search_indexes: vec![],
+        memory: None,
         consumers: vec![
             Consumer {
                 name: "on_payment_completed".into(),
@@ -693,7 +701,7 @@ pub fn add_single_use_token(p: &mut Project) {
                 metric: None,
             },
             // Unknown, expired or already used: the same answer, whichever it is.
-            Step::Sql {
+            Step::Sql { found_bind: None,
                 lock: None,
                 id: "t2".into(),
                 op: SqlOp::Update,
@@ -796,7 +804,7 @@ pub fn add_cleaner_job(p: &mut Project) {
                 message: "purging the expired tokens".into(),
                 metric: None,
             },
-            Step::Sql {
+            Step::Sql { found_bind: None,
                 lock: None,
                 id: "c2".into(),
                 op: SqlOp::Delete,
@@ -1326,6 +1334,7 @@ pub fn showcase() -> Project {
     add_api_keys(&mut p);
     add_refresh_tokens(&mut p);
     add_cached_account(&mut p);
+    add_search(&mut p);
     add_invoices(&mut p);
     add_calendar(&mut p);
     add_audit(&mut p);
@@ -1433,6 +1442,8 @@ pub fn add_login(p: &mut Project) {
         steps: vec![
             // The attempts are counted for all the replicas: a guesser must not get five tries per instance.
             Step::RateLimit {
+                code: None,
+                message: None,
                 id: "g1".into(),
                 key: path("input.email"),
                 max: 5,
@@ -1742,7 +1753,7 @@ pub fn add_totp(p: &mut Project) {
         "two_factor",
         vec![account, Column::new("secret_sealed", ColumnType::String)],
     ));
-    let sql = |id: &str, op: SqlOp, columns: &[&str], values: Vec<Assignment>, missing| Step::Sql {
+    let sql = |id: &str, op: SqlOp, columns: &[&str], values: Vec<Assignment>, missing| Step::Sql { found_bind: None,
         lock: None,
         id: id.into(),
         op,
@@ -1873,6 +1884,8 @@ pub fn add_totp(p: &mut Project) {
         vec![
             // Five tries by account every 15 minutes, before the code is looked at.
             Step::RateLimit {
+                code: None,
+                message: None,
                 id: "f5".into(),
                 key: path("input.account"),
                 max: 5,
@@ -1901,6 +1914,8 @@ pub fn add_totp(p: &mut Project) {
         "CodeAck",
         vec![
             Step::RateLimit {
+                code: None,
+                message: None,
                 id: "f9".into(),
                 key: path("input.account"),
                 max: 5,
@@ -2054,6 +2069,8 @@ pub fn add_passkeys(p: &mut Project) {
         vec![
             // An account without a passkey is refused: that tells it has none, so the attempts are counted.
             Step::RateLimit {
+                code: None,
+                message: None,
                 id: "p7".into(),
                 key: path("input.account"),
                 max: 10,
@@ -2116,6 +2133,8 @@ pub fn add_passkeys(p: &mut Project) {
         "PasskeyChallenge",
         vec![
             Step::RateLimit {
+                code: None,
+                message: None,
                 id: "p13".into(),
                 key: path("input.client"),
                 max: 30,
@@ -2455,6 +2474,81 @@ pub fn add_refresh_tokens(p: &mut Project) {
     });
 }
 
+/// A catalogue people search by words (Meilisearch): `PUT /catalog` keeps a product in the index `products` (or takes it out
+/// when it has no price any more), `GET /catalog/search` finds the products of one shop that match what was typed, the
+/// cheapest first, with how many match in all. The index is declared once on the service: its schema, the field that
+/// identifies a document, and the fields a search can filter on and sort by.
+pub fn add_search(p: &mut Project) {
+    let string = || FieldType::String;
+    p.messages.push(api(
+        "ProductDoc",
+        vec![
+            field("id", string()),
+            field("shop", string()),
+            field("name", string()),
+            field("description", string()),
+            field("price", FieldType::Int64),
+        ],
+    ));
+    p.messages.push(api(
+        "ProductSearch",
+        vec![field("q", string()), field("shop", string())],
+    ));
+    let mut items = msg_field("items", "ProductDoc");
+    items.repeated = true;
+    p.messages.push(api(
+        "ProductHits",
+        vec![items, field("total", FieldType::Int64)],
+    ));
+    p.services[0].search_indexes.push(SearchIndex {
+        name: "products".into(),
+        schema: "ProductDoc".into(),
+        key: "id".into(),
+        searchable: vec!["name".into(), "description".into()],
+        filterable: vec!["shop".into()],
+        sortable: vec!["price".into()],
+    });
+    let routes: Vec<Route> = serde_json::from_value(serde_json::json!([
+        {
+            "name": "keep_product", "method": "put", "path": "/catalog",
+            "request": "ProductDoc", "response": "ProductDoc", "status": 200,
+            "steps": [
+                { "type": "branch", "id": "se1",
+                  "condition": { "kind": "compare", "left": { "kind": "path", "path": "input.price" }, "op": "eq",
+                                 "right": { "kind": "literal", "value": 0 } },
+                  "then": [
+                      { "type": "searchDelete", "id": "se2", "index": "products",
+                        "document": { "kind": "path", "path": "input.id" } } ],
+                  "otherwise": [
+                      { "type": "searchPut", "id": "se3", "index": "products",
+                        "value": { "kind": "path", "path": "input" } } ] },
+                { "type": "respond", "id": "se4", "fields": [
+                    { "field": "id", "value": { "kind": "path", "path": "input.id" } },
+                    { "field": "shop", "value": { "kind": "path", "path": "input.shop" } },
+                    { "field": "name", "value": { "kind": "path", "path": "input.name" } },
+                    { "field": "description", "value": { "kind": "path", "path": "input.description" } },
+                    { "field": "price", "value": { "kind": "path", "path": "input.price" } } ] }
+            ]
+        },
+        {
+            "name": "search_products", "method": "get", "path": "/catalog/search",
+            "request": "ProductSearch", "response": "ProductHits", "status": 200,
+            "steps": [
+                { "type": "searchQuery", "id": "se5", "index": "products",
+                  "query": { "kind": "path", "path": "input.q" },
+                  "filters": [{ "field": "shop", "value": { "kind": "path", "path": "input.shop" } }],
+                  "sort": "price", "limit": { "kind": "literal", "value": 20 },
+                  "bind": "found", "totalBind": "total" },
+                { "type": "respond", "id": "se6", "fields": [
+                    { "field": "items", "value": { "kind": "path", "path": "found" } },
+                    { "field": "total", "value": { "kind": "path", "path": "total" } } ] }
+            ]
+        }
+    ]))
+    .expect("the routes of the catalogue");
+    p.services[0].routes.extend(routes);
+}
+
 /// The account of the caller, kept in the cache so that `GET /me` does not query the database each time: a hit answers from
 /// the cache, a miss reads the row and keeps it for five minutes. `PATCH /me` changes the name in the database, then only that
 /// field of the cached object; `DELETE /me` purges it, and the next read fills it again. Needs [`add_jwt`].
@@ -2514,7 +2608,7 @@ pub fn add_cached_account(p: &mut Project) {
         value: path("claims.sub"),
         test: Default::default(),
     };
-    let sql = |id: &str, op: SqlOp, bind: Option<&str>, values: Vec<Assignment>| Step::Sql {
+    let sql = |id: &str, op: SqlOp, bind: Option<&str>, values: Vec<Assignment>| Step::Sql { found_bind: None,
         lock: None,
         id: id.into(),
         op,
@@ -3357,7 +3451,7 @@ pub fn add_notes(p: &mut Project) {
                columns: &[&str],
                conditions: Vec<SqlCondition>,
                values: Vec<Assignment>,
-               bind: Option<&str>| Step::Sql {
+               bind: Option<&str>| Step::Sql { found_bind: None,
         lock: None,
         id: id.into(),
         op,
@@ -3698,7 +3792,7 @@ pub fn add_sql_reads(p: &mut Project) {
             value: path("claims.tid"),
             metric: None,
         },
-        Step::Sql {
+        Step::Sql { found_bind: None,
             lock: None,
             id: "q5".into(),
             op: SqlOp::Select,
@@ -3786,7 +3880,7 @@ pub fn add_sql_reads(p: &mut Project) {
 
 /// An SQL step that reads, with nothing set but what every read has: the caller fills in the rest.
 fn sql_read(id: &str, op: SqlOp, table: &str, bind: &str) -> Step {
-    Step::Sql {
+    Step::Sql { found_bind: None,
         lock: None,
         id: id.into(),
         op,
@@ -4697,6 +4791,8 @@ pub fn add_mailer(p: &mut Project) {
         routes: vec![],
         tables: vec![],
         dropped_tables: vec![],
+        search_indexes: vec![],
+        memory: None,
         consumers: vec![Consumer {
             name: "welcome".into(),
             topic: "accounts.registered".into(),
@@ -4797,6 +4893,8 @@ pub fn add_realtime(p: &mut Project) {
         routes: vec![],
         tables: vec![],
         dropped_tables: vec![],
+        search_indexes: vec![],
+        memory: None,
         consumers: vec![],
         jobs: vec![],
         position: Position { x: 920.0, y: 640.0 },
@@ -5029,7 +5127,7 @@ pub fn add_basket_lines(p: &mut Project) {
                     otherwise: vec![],
                     metric: None,
                 },
-                Step::Sql {
+                Step::Sql { found_bind: None,
                     lock: None,
                     id: "l7".into(),
                     op: SqlOp::Insert,
@@ -5121,7 +5219,7 @@ pub fn add_basket_lines(p: &mut Project) {
     });
 
     let steps = vec![
-        Step::Sql {
+        Step::Sql { found_bind: None,
             lock: None,
             id: "l9".into(),
             op: SqlOp::Select,

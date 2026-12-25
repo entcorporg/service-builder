@@ -422,7 +422,16 @@ fn step_statuses(project: &Project, service: &Service, route: &Route) -> Vec<(u1
                 Step::RequirePermission {
                     status, message, ..
                 } => Some((*status, message.clone(), false)),
-                Step::RateLimit { .. } => Some((429, "Too many attempts".into(), true)),
+                Step::RateLimit { code, message, .. } => Some((
+                    429,
+                    told(
+                        429,
+                        message.as_deref().unwrap_or("Too many attempts"),
+                        code.as_deref(),
+                        &[],
+                    ),
+                    true,
+                )),
                 Step::VerifyChallenge { .. } => Some((
                     400,
                     "The challenge is missing, wrong, expired or already used".into(),
@@ -500,8 +509,12 @@ fn step_statuses(project: &Project, service: &Service, route: &Route) -> Vec<(u1
                     bind: Some(_),
                     columns,
                     missing,
+                    found_bind,
                     ..
-                } if *op == SqlOp::Select || !columns.is_empty() => match (missing, op) {
+                    // With `foundBind`, a select that finds no row goes on.
+                } if (*op == SqlOp::Select && found_bind.is_none())
+                    || (*op != SqlOp::Select && !columns.is_empty()) =>
+                    match (missing, op) {
                     (Some(m), _) => {
                         let text = told(m.status, &m.message, m.code.as_deref(), &m.params);
                         Some((m.status, text, false))

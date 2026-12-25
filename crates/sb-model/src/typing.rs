@@ -359,7 +359,7 @@ pub fn is_time_zone(name: &str) -> bool {
 
 impl Func {
     /// Every operation, in the order the editors list them.
-    pub const ALL: [Func; 45] = [
+    pub const ALL: [Func; 56] = [
         Func::Concat,
         Func::Lower,
         Func::Upper,
@@ -405,6 +405,17 @@ impl Func {
         Func::PageCount,
         Func::FormatNumber,
         Func::FormatCents,
+        Func::Eq,
+        Func::Ne,
+        Func::Lt,
+        Func::Lte,
+        Func::Gt,
+        Func::Gte,
+        Func::And,
+        Func::Or,
+        Func::Not,
+        Func::At,
+        Func::PadLeft,
     ];
 
     /// The name used in JSON and in the compact syntax (`startsWith`).
@@ -424,14 +435,24 @@ impl Func {
         use Func::*;
         match self {
             NewUuid | NewUuidV7 | NowSeconds => (0, Some(0)),
-            AddDays | AddMonths | FormatNumber | FormatDateTime => (3, Some(3)),
+            AddDays | AddMonths | FormatNumber | FormatDateTime | PadLeft => (3, Some(3)),
             Concat => (1, None),
+            And | Or => (2, None),
+            Not => (1, Some(1)),
             Lower | Upper | Trim | SanitizeHtml | Length | Round | Floor | Ceil | ToInt32
             | ToInt64 | ToDouble | ToText | ParseInt64 | ParseDouble | ShortId | FromShortId
             | ListLength => (1, Some(1)),
             Replace => (3, Some(3)),
             _ => (2, Some(2)),
         }
+    }
+
+    /// Whether it compares its two arguments (`eq`, `lt`...).
+    pub fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Func::Eq | Func::Ne | Func::Lt | Func::Lte | Func::Gt | Func::Gte
+        )
     }
 
     /// Whether the arguments are numbers of one same type.
@@ -450,6 +471,22 @@ pub fn is_number(t: &TypeRef) -> bool {
             t.ty,
             FieldType::Int32 | FieldType::Int64 | FieldType::Float | FieldType::Double
         )
+}
+
+/// The type the two sides of a comparison (`eq`, `lt`...) are read as: the one of the first side that is not a literal,
+/// else the one a literal has by itself. `None` when both are Rust the editor cannot see into.
+pub fn comparison_type(project: &Project, scope: &Scope, args: &[Expr]) -> Result<Option<TypeRef>, String> {
+    for a in args.iter().filter(|a| !matches!(a, Expr::Literal { .. })) {
+        if let Some(t) = expr_type(project, scope, a, None)? {
+            return Ok(Some(t));
+        }
+    }
+    for a in args {
+        if let Expr::Literal { value } = a {
+            return Ok(infer_literal(value));
+        }
+    }
+    Ok(None)
 }
 
 fn is_integer(t: &FieldType) -> bool {
@@ -683,6 +720,53 @@ fn call_type(
             check(1, &int)?;
             result(FieldType::Int64)
         }
+        Eq | Ne | Lt | Lte | Gt | Gte => {
+            if let Some(ty) = comparison_type(project, scope, args)? {
+                if !ty.is_simple_scalar() {
+                    return Err(format!(
+                        "`{name}` compares two plain values that are there (`default` gives one to an optional value), found a {ty}"
+                    ));
+                }
+                if !matches!(func, Eq | Ne) && !(is_number(&ty) || ty.ty == FieldType::String) {
+                    return Err(format!("`{name}` orders numbers or texts, found a {ty}"));
+                }
+                check(0, &ty)?;
+                check(1, &ty)?;
+            }
+            result(FieldType::Bool)
+        }
+        And | Or | Not => {
+            let flag = TypeRef::scalar(FieldType::Bool);
+            for i in 0..args.len() {
+                check(i, &flag)?;
+            }
+            result(FieldType::Bool)
+        }
+        At => {
+            check(1, &TypeRef::scalar(FieldType::Int64))?;
+            let Some(list) = expr_type(project, scope, &args[0], None)? else {
+                return Ok(None);
+            };
+            let element = TypeRef {
+                repeated: false,
+                ..list.clone()
+            };
+            if !list.repeated || !element.is_simple_scalar() {
+                return Err(format!(
+                    "`at` takes an element of a list of plain values (texts, numbers), found a {list}; a `forEach` reads the objects of a list"
+                ));
+            }
+            Ok(Some(TypeRef {
+                optional: true,
+                ..element
+            }))
+        }
+        PadLeft => {
+            check(0, &text)?;
+            check(1, &TypeRef::scalar(FieldType::Int64))?;
+            check(2, &text)?;
+            result(FieldType::String)
+        }
         FormatNumber => {
             if let Some(t) = expr_type(project, scope, &args[0], None)?
                 && !is_number(&t)
@@ -802,7 +886,40 @@ mod tests {
         // An int32 is not an amount in cents: nothing is converted silently.
         assert!(cents(vec![path("input.age"), lit("fr".into())]).is_err());
         assert_eq!(Func::from_name("formatCents"), Some(Func::FormatCents));
-        assert_eq!(Func::ALL.len(), 45);
+        assert_eq!(Func::ALL.len(), 56);
+    }
+
+    #[test]
+    fn comparisons_give_a_bool_and_a_list_gives_an_element_that_may_be_absent() {
+        let (p, scope) = (crate::sample::orders(), Scope::with_input("CreateOrderRequest"));
+        let lit = |v: serde_json::Value| Expr::Literal { value: v };
+        let path = |s: &str| Expr::Path { path: s.into() };
+        let call = |func, args| Expr::Call { func, args };
+        let ty = |e: &Expr| expr_type(&p, &scope, e, None);
+        let flag = Some(TypeRef::scalar(FieldType::Bool));
+        // The literal takes the type of the other side, whichever side it is on.
+        assert_eq!(ty(&call(Func::Gt, vec![path("input.amount"), lit(0.into())])), Ok(flag.clone()));
+        assert_eq!(ty(&call(Func::Lte, vec![lit(0.into()), path("input.amount")])), Ok(flag.clone()));
+        assert_eq!(ty(&call(Func::Eq, vec![lit("you".into()), lit("me".into())])), Ok(flag.clone()));
+        // Two types are not compared, and a list has no order.
+        assert!(ty(&call(Func::Eq, vec![path("input.amount"), lit("me".into())])).is_err());
+        assert!(ty(&call(Func::Lt, vec![path("input.items"), path("input.items")])).is_err());
+        let positive = call(Func::Gt, vec![path("input.amount"), lit(0.into())]);
+        assert_eq!(ty(&call(Func::And, vec![positive.clone(), call(Func::Not, vec![positive.clone()])])), Ok(flag.clone()));
+        assert!(ty(&call(Func::Or, vec![positive.clone(), path("input.amount")])).is_err());
+        assert!(ty(&call(Func::And, vec![positive])).is_err());
+        // An element of a list of texts is a text that may be absent; `default` settles it.
+        let first = call(Func::At, vec![path("input.items"), lit(0.into())]);
+        assert_eq!(ty(&first), Ok(Some(TypeRef { optional: true, ..TypeRef::scalar(FieldType::String) })));
+        assert_eq!(
+            ty(&call(Func::Default, vec![first, lit("".into())])),
+            Ok(Some(TypeRef::scalar(FieldType::String)))
+        );
+        assert!(ty(&call(Func::At, vec![path("input.amount"), lit(0.into())])).is_err());
+        assert!(ty(&call(Func::At, vec![path("input.items"), lit("0".into())])).is_err());
+        let padded = call(Func::PadLeft, vec![call(Func::ToText, vec![path("input.amount")]), lit(4.into()), lit("0".into())]);
+        assert_eq!(ty(&padded), Ok(Some(TypeRef::scalar(FieldType::String))));
+        assert!(ty(&call(Func::PadLeft, vec![path("input.amount"), lit(4.into()), lit("0".into())])).is_err());
     }
 
     #[test]

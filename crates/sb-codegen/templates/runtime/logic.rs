@@ -25,6 +25,21 @@ pub fn int<T: TryFrom<i64>>(value: i64) -> Result<T> {
     T::try_from(value).map_err(|_| anyhow!("{value} does not fit the target integer type"))
 }
 
+/// `padLeft`: `text` with the first character of `pad` before it until it is `length` characters long. A text that is
+/// long enough is left as it is (never cut), and so is any text when `pad` is empty.
+pub fn pad_left(text: &str, length: i64, pad: &str) -> String {
+    let have = text.chars().count();
+    let want = usize::try_from(length).unwrap_or(0).min(10_000);
+    match pad.chars().next() {
+        Some(with) if want > have => {
+            let mut out: String = std::iter::repeat(with).take(want - have).collect();
+            out.push_str(text);
+            out
+        }
+        _ => text.to_string(),
+    }
+}
+
 /// How many pages of `size` rows `total` rows make: rounded up, and 0 when there is no row or `size` is not positive.
 pub fn page_count(total: i64, size: i64) -> i64 {
     if total <= 0 || size <= 0 {
@@ -111,6 +126,15 @@ pub fn new_uuid_v7() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_is_completed_on_its_left_and_never_cut() {
+        assert_eq!(pad_left("42", 4, "0"), "0042");
+        assert_eq!(pad_left("12345", 4, "0"), "12345");
+        assert_eq!(pad_left("é", 3, "·-"), "··é");
+        assert_eq!(pad_left("42", 4, ""), "42");
+        assert_eq!(pad_left("42", -1, "0"), "42");
+    }
 
     #[test]
     fn overflow_and_division_by_zero_fail() {

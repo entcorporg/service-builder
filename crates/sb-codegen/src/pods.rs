@@ -428,7 +428,10 @@ fn dockerfile() -> String {
          FROM docker.io/library/debian:bookworm-slim AS runtime\n\
          RUN apt-get update \\\n\
          \x20&& apt-get install -y --no-install-recommends ca-certificates libssl3 libcurl4 \\\n\
-         \x20&& rm -rf /var/lib/apt/lists/*\n"
+         \x20&& rm -rf /var/lib/apt/lists/*\n\
+         # glibc keeps the memory a thread freed in an arena of its own: with a few big blocks (a password hash takes\n\
+         # 19 MiB) a service would grow past its limit while it uses little. Two arenas, and big blocks given back at once.\n\
+         ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072\n"
     )
 }
 
@@ -702,6 +705,21 @@ fn compose(project: &Project, env: &EnvFile) -> String {
         y.line(2, "ulimits:");
         y.line(3, "memlock: -1");
     }
+    if project.uses_search() {
+        y.comment(
+            1,
+            "The search server of the `searchPut`, `searchDelete` and `searchQuery` steps. No key here: give it one in production (MEILI_MASTER_KEY, on both sides).",
+        );
+        y.line(1, "meilisearch:");
+        y.line(2, "<<: *limits");
+        y.line(2, "image: getmeili/meilisearch:v1.12");
+        y.memory(2, "512m");
+        y.line(2, "environment:");
+        y.line(3, "MEILI_ENV: development");
+        y.line(3, "MEILI_NO_ANALYTICS: \"true\"");
+        y.line(2, "volumes:");
+        y.line(3, "- meili-data:/meili_data");
+    }
     if garage {
         y.comment(
             1,
@@ -770,6 +788,10 @@ fn compose(project: &Project, env: &EnvFile) -> String {
         y.blank();
         y.line(1, format!("{}:", crate_name(service)));
         y.line(2, "<<: *service");
+        // Its own ceiling, over the one every service has.
+        if let Some(memory) = &service.memory {
+            y.memory(2, memory);
+        }
         y.line(
             2,
             format!("command: [\"{BIN_DIR}/{}\"]", crate_name(service)),
@@ -803,9 +825,12 @@ fn compose(project: &Project, env: &EnvFile) -> String {
         if stores {
             needs.push("garage");
         }
+        if service.uses_search() {
+            needs.push("meilisearch");
+        }
         y.line(2, "depends_on:");
         for need in needs {
-            let condition = if matches!(need, "dragonfly" | "garage") {
+            let condition = if matches!(need, "dragonfly" | "garage" | "meilisearch") {
                 "service_started"
             } else {
                 "service_healthy"
@@ -842,6 +867,9 @@ fn compose(project: &Project, env: &EnvFile) -> String {
     y.blank();
     y.line(0, "volumes:");
     y.line(1, "postgres-data:");
+    if project.uses_search() {
+        y.line(1, "meili-data:");
+    }
     if garage {
         y.line(1, "garage-meta:");
         y.line(1, "garage-data:");
@@ -911,6 +939,9 @@ fn environment(project: &Project, service: &Service) -> Vec<(String, String)> {
             }
             if has(project, ServiceKind::Realtime) || service.uses_key_value() {
                 env.push(dragonfly);
+            }
+            if service.uses_search() {
+                env.push(("MEILI_URL".into(), "http://meilisearch:7700".into()));
             }
             // The object store: where the service reaches it, where a browser does, and the bucket of each variable
             // its steps name. The access key comes from the file drawn next to the stack.
@@ -1677,6 +1708,29 @@ mod tests {
         assert!(over.contains("EXTERNAL://localhost:9092"));
         assert!(over.contains("docker compose up -d"));
         assert!(!over.contains("compose -f"));
+    }
+
+    #[test]
+    fn the_image_keeps_glibc_from_holding_the_memory_its_threads_freed() {
+        let image = dockerfile();
+        let runtime = image.split("AS runtime").nth(1).unwrap();
+        assert!(runtime.contains("ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072"), "{image}");
+    }
+
+    #[test]
+    fn a_service_can_have_its_own_memory_ceiling() {
+        let mut p = sample::orders();
+        p.services[0].memory = Some("320m".into());
+        assert_eq!(sb_model::validate(&p), vec![]);
+        let compose = file(&files(&p), COMPOSE_FILE);
+        let own = compose.split("\n  orders:\n").nth(1).unwrap();
+        let own = own.split("\n\n").next().unwrap();
+        assert!(own.contains("mem_limit: 320m") && own.contains("memswap_limit: 320m"), "{own}");
+        // The others keep the amount of the stack.
+        assert_eq!(compose.matches("mem_limit: 320m").count(), 1, "{compose}");
+        assert!(compose.contains("mem_limit: 160m"), "{compose}");
+        p.services[0].memory = Some("lots".into());
+        assert!(sb_model::validate(&p).iter().any(|d| d.code == "E_PODS_MEMORY" && d.path == "/services/0/memory"));
     }
 
     #[test]

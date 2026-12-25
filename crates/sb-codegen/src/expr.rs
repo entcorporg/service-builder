@@ -517,6 +517,47 @@ fn call_code(
             arg(0, &TypeRef::scalar(FieldType::Int64))?,
             by_ref(&arg(1, &text)?)
         ),
+        Eq | Ne | Lt | Lte | Gt | Gte => {
+            // Both sides are read as one type; Rust that the editor cannot see into is written as it is.
+            let side = sb_model::typing::comparison_type(project, scope, args)
+                .map_err(CodegenError::Internal)?
+                .unwrap_or_else(|| text.clone());
+            let op = match func {
+                Eq => "==",
+                Ne => "!=",
+                Lt => "<",
+                Lte => "<=",
+                Gt => ">",
+                _ => ">=",
+            };
+            format!(
+                "({} {op} {})",
+                grouped(&arg(0, &side)?),
+                grouped(&arg(1, &side)?)
+            )
+        }
+        And | Or => {
+            let flag = TypeRef::scalar(FieldType::Bool);
+            let parts = (0..args.len())
+                .map(|i| arg(i, &flag).map(|a| grouped(&a)))
+                .collect::<Result<Vec<_>, _>>()?;
+            format!("({})", parts.join(if func == And { " && " } else { " || " }))
+        }
+        Not => format!("!{}", grouped(&arg(0, &TypeRef::scalar(FieldType::Bool))?)),
+        At => {
+            let from = typed(project, scope, &args[0])?;
+            format!(
+                "{}.get(usize::try_from({}).unwrap_or(usize::MAX)).cloned()",
+                receiver(&arg(0, &from)?),
+                arg(1, &TypeRef::scalar(FieldType::Int64))?
+            )
+        }
+        PadLeft => format!(
+            "eda_runtime::logic::pad_left({}, {}, {})",
+            by_ref(&arg(0, &text)?),
+            arg(1, &TypeRef::scalar(FieldType::Int64))?,
+            by_ref(&arg(2, &text)?)
+        ),
     })
 }
 
@@ -937,6 +978,27 @@ mod tests {
             lower(&p, &scope, &min, &int).unwrap(),
             "std::cmp::min(input.amount, 10)"
         );
+    }
+
+    #[test]
+    fn comparisons_are_plain_rust_and_an_element_may_be_absent() {
+        let (p, scope) = orders_scope();
+        let flag = TypeRef::scalar(FieldType::Bool);
+        let positive = call(Func::Gt, vec![path("input.amount"), lit(0)]);
+        assert_eq!(lower(&p, &scope, &positive, &flag).unwrap(), "(input.amount > 0)");
+        let both = call(Func::And, vec![positive.clone(), call(Func::Not, vec![positive])]);
+        assert_eq!(
+            lower(&p, &scope, &both, &flag).unwrap(),
+            "((input.amount > 0) && (!(input.amount > 0)))"
+        );
+        let text = TypeRef::scalar(FieldType::String);
+        let first = call(Func::At, vec![path("input.items"), lit(0)]);
+        let or_empty = call(Func::Default, vec![first, lit("")]);
+        let code = lower(&p, &scope, &or_empty, &text).unwrap();
+        assert!(code.contains("input.items.get(usize::try_from(0).unwrap_or(usize::MAX)).cloned()"), "{code}");
+        let padded = call(Func::PadLeft, vec![call(Func::ToText, vec![path("input.amount")]), lit(4), lit("0")]);
+        let code = lower(&p, &scope, &padded, &text).unwrap();
+        assert!(code.starts_with("eda_runtime::logic::pad_left(&input.amount.to_string(), 4, "), "{code}");
     }
 
     #[test]

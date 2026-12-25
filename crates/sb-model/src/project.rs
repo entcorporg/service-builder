@@ -746,6 +746,13 @@ pub struct Service {
     /// explicit list, like `Table::dropped_columns`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped_tables: Vec<String>,
+    /// The search indexes of the service (Meilisearch): what the steps `searchPut`, `searchDelete` and `searchQuery` name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search_indexes: Vec<SearchIndex>,
+    /// The most memory the container of this service may take in the generated stack (`256m`, `1g`), instead of the amount
+    /// every service gets (`pods.serviceMemory`): a service that hashes passwords needs more than one that relays events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
     #[serde(default)]
     pub consumers: Vec<Consumer>,
     /// Tasks run on a schedule, with no request and no event: purging what expired, for instance.
@@ -1248,6 +1255,29 @@ pub enum DedupFallback {
 /// A task a service runs every `every_secs` seconds, from its start-up and in the transaction of its steps. It has
 /// no `input`, and no response to give. Every instance of the service runs it: its steps should be safe to repeat
 /// (a `DELETE` of what expired is).
+/// A search index of Meilisearch (`MEILI_URL`): documents of one API schema, found by the words they hold. The database
+/// stays the truth: the index is a copy the flows keep up to date (`searchPut` after a write, `searchDelete` after a removal),
+/// through a queue written in the transaction of the handler, so that nothing committed is ever missing from it for long.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchIndex {
+    /// The name of the index: lowercase letters, digits, `_` and `-` (`products`).
+    pub name: String,
+    /// The API schema of a document.
+    pub schema: String,
+    /// The field of the schema that identifies a document (its primary key): a text, a uuid or a whole number.
+    pub key: String,
+    /// The fields the words are looked for in, most important first. Empty: every field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub searchable: Vec<String>,
+    /// The fields a `searchQuery` can filter on (`filters`): the tenant, a status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filterable: Vec<String>,
+    /// The fields a `searchQuery` can sort by (`sort`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sortable: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
@@ -1450,6 +1480,11 @@ pub struct Table {
     /// this is destructive, so it is an explicit list and not the mere absence of the column.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped_columns: Vec<String>,
+    /// Indexes and unique constraints removed from the design, by name. The migration drops them from a database that still
+    /// has them: left there, a unique index would go on refusing what the design now allows. An explicit list, like
+    /// `dropped_columns`. (An index that keeps its name but changes its columns or its uniqueness is rebuilt by itself.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_indexes: Vec<String>,
     /// The roles allowed to read this table through the GraphQL endpoint (the token's claim `roles`, a list, or `role`, a
     /// string). Empty: any signed-in caller. The check runs before any row is read, for a root query as well as for a
     /// relation that reaches the table, and a refusal is `ACCES_REFUSE`.
@@ -1472,6 +1507,7 @@ impl Table {
             soft_delete: false,
             renamed_from: vec![],
             dropped_columns: vec![],
+            dropped_indexes: vec![],
             graphql_roles: vec![],
         }
     }
@@ -2015,6 +2051,12 @@ pub enum Step {
         /// cannot be reached the step counts in memory, as it would without this option: it never refuses a request for that.
         #[serde(default)]
         shared: bool,
+        /// The machine code of the 429 (`TROP_DE_TENTATIVES`), so that a client tells this refusal from any other. None by default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        /// What the 429 says, instead of `too many attempts, try again later`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
         /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metric: Option<String>,
@@ -2222,6 +2264,10 @@ pub enum Step {
         /// One row expected and none found: the answer, instead of the 404 of the table.
         #[serde(default)]
         missing: Option<SqlMissing>,
+        /// Select of one row: no row is not an error. This variable (a `bool`) says whether there was one, and `bind` is then
+        /// the empty row (empty texts, zeros, absent optional fields): a login in constant time, an object that may not exist.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        found_bind: Option<String>,
         /// Select: other tables of the service joined to `table`. Their columns are then written `table.column` (in
         /// `columns`, `where`, `orderBy`, `thenBy`), and the rule of each table (tenant, soft delete) applies to it too.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2525,6 +2571,67 @@ pub enum Step {
     CacheDelete {
         id: String,
         key: Expr,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
+    },
+    /// Keeps a document in a search index of the service ([`SearchIndex`], Meilisearch): `value` is a value of the schema of
+    /// the index, and replaces the document that has the same key. Queued **in the transaction of the handler** and sent by
+    /// a task of the service: a run that fails indexes nothing, one that commits always ends up indexed, even when
+    /// Meilisearch is away for a while. To run after the write that changed the row.
+    #[serde(rename_all = "camelCase")]
+    SearchPut {
+        id: String,
+        /// The name of the index.
+        index: String,
+        /// The document: a value of the schema of the index (a variable, a row read `into` it).
+        value: Expr,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
+    },
+    /// Removes a document from a search index, by its key. Queued in the transaction of the handler, like `searchPut`.
+    /// Removing a document the index does not have is not an error.
+    #[serde(rename_all = "camelCase")]
+    SearchDelete {
+        id: String,
+        index: String,
+        /// The key of the document: a value of the type of the key field of the index.
+        document: Expr,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
+    },
+    /// Searches an index: `bind` receives the documents that match `query` (a text, as a person types it: typos are
+    /// forgiven, the best match comes first), as a list of the schema of the index, and `totalBind` how many match in all
+    /// (an estimate). `filters` narrows the search to the documents whose fields have these values (all of them; the
+    /// fields are `filterable` ones of the index): **always filter on the tenant** in a multi-tenant service. An empty
+    /// `query` lists the documents. Meilisearch being away is a `503` (`RECHERCHE_INDISPONIBLE`) with a `Retry-After`.
+    #[serde(rename_all = "camelCase")]
+    SearchQuery {
+        id: String,
+        index: String,
+        /// What is looked for (a text).
+        query: Expr,
+        /// `field = value` conditions that must all hold, on filterable fields of the index.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        filters: Vec<Assignment>,
+        /// A sortable field of the index to sort by, instead of the best match first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sort: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        descending: bool,
+        /// How many documents at most (a whole number, 1 to 1000; 20 by default).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<Expr>,
+        /// How many documents to skip (a whole number; 0 by default).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<Expr>,
+        /// Receives the documents: a list of the schema of the index.
+        bind: String,
+        /// Receives how many documents match in all (an `int64`, an estimate).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bind: Option<String>,
         /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metric: Option<String>,
@@ -4069,6 +4176,9 @@ impl Step {
             | Step::CacheGet { metric, .. }
             | Step::CacheSet { metric, .. }
             | Step::CacheUpdate { metric, .. }
+            | Step::SearchPut { metric, .. }
+            | Step::SearchDelete { metric, .. }
+            | Step::SearchQuery { metric, .. }
             | Step::PasswordStrength { metric, .. }
             | Step::Sha256 { metric, .. }
             | Step::SignJwt { metric, .. }
@@ -4144,6 +4254,9 @@ impl Step {
             | Step::CacheGet { metric, .. }
             | Step::CacheSet { metric, .. }
             | Step::CacheUpdate { metric, .. }
+            | Step::SearchPut { metric, .. }
+            | Step::SearchDelete { metric, .. }
+            | Step::SearchQuery { metric, .. }
             | Step::PasswordStrength { metric, .. }
             | Step::Sha256 { metric, .. }
             | Step::SignJwt { metric, .. }
@@ -4245,6 +4358,9 @@ impl Step {
             | Step::CacheSet { id, .. }
             | Step::CacheUpdate { id, .. }
             | Step::CacheDelete { id, .. }
+            | Step::SearchPut { id, .. }
+            | Step::SearchDelete { id, .. }
+            | Step::SearchQuery { id, .. }
             | Step::Sha256 { id, .. }
             | Step::PdfDocument { id, .. }
             | Step::PdfText { id, .. }
@@ -4614,6 +4730,30 @@ pub enum Func {
     /// `formatCents(cents, language)`: an amount kept as a whole number of cents (int64, the exact way to keep money),
     /// written with two decimals: `formatCents(123450, "fr")` is `1 234,50`. Nothing is rounded.
     FormatCents,
+    /// `eq(a, b)`: whether two plain values of one type are equal, as a bool (to fill a bool field without a branch).
+    Eq,
+    /// `ne(a, b)`: whether they differ.
+    Ne,
+    /// `lt(a, b)`: whether a number or a text is before another.
+    Lt,
+    /// `lte(a, b)`: before or equal.
+    Lte,
+    /// `gt(a, b)`: after.
+    Gt,
+    /// `gte(a, b)`: after or equal.
+    Gte,
+    /// `and(a, b, ...)`: whether every bool is true.
+    And,
+    /// `or(a, b, ...)`: whether one bool at least is true.
+    Or,
+    /// `not(a)`: the other bool.
+    Not,
+    /// `at(list, index)`: the element of a list of plain values at this place, the first one being 0; absent when the list
+    /// is shorter (or the index negative): `default(at(split(name, " "), 0), "")`.
+    At,
+    /// `padLeft(text, length, pad)`: the text with the first character of `pad` repeated before it until it is `length`
+    /// characters long (never cut): `padLeft(toText(number), 4, "0")` is `0042`.
+    PadLeft,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -4711,6 +4851,11 @@ impl Project {
         self.services
             .iter()
             .any(|s| s.kind == ServiceKind::Realtime || s.uses_key_value())
+    }
+
+    /// Whether the stack holds a search server (Meilisearch): a service has a search step.
+    pub fn uses_search(&self) -> bool {
+        self.services.iter().any(Service::uses_search)
     }
 
     /// Whether the exported stack holds Garage: it is asked for, and a service has an object step.
@@ -5252,6 +5397,25 @@ impl Service {
             });
         }
         used
+    }
+
+    /// Whether a step of the service keeps, removes or searches documents of a search index: it then needs `MEILI_URL`, the
+    /// queue table and the task that sends it.
+    pub fn uses_search(&self) -> bool {
+        let mut used = false;
+        for step in self.handler_steps() {
+            step.walk(&mut |s| {
+                used |= matches!(
+                    s,
+                    Step::SearchPut { .. } | Step::SearchDelete { .. } | Step::SearchQuery { .. }
+                )
+            });
+        }
+        used
+    }
+
+    pub fn search_index(&self, name: &str) -> Option<&SearchIndex> {
+        self.search_indexes.iter().find(|i| i.name == name)
     }
 
     /// Whether a step of the service writes the cache: a run then keeps those writes until its commit.

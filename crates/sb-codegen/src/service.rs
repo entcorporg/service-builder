@@ -294,6 +294,9 @@ fn cargo_toml(project: &Project, service: &Service) -> String {
     if service.uses_cache() {
         features.push("\"cache\"");
     }
+    if service.uses_search() {
+        features.push("\"search\"");
+    }
     if service.uses_password_strength() {
         features.push("\"password-strength\"");
     }
@@ -433,6 +436,8 @@ fn has_schema(service: &Service) -> bool {
     !service.tables.is_empty()
         || !service.dropped_tables.is_empty()
         || service.has_idempotent_consumers()
+        // The queue of the search steps, in a service that may have no table of its own.
+        || service.uses_search()
 }
 
 /// Whether the service measures a step: one of them has a `metric` name and the project sends the measures somewhere.
@@ -506,6 +511,13 @@ fn main_rs(
     c.line("let ctx = app::ctx::Ctx::new(db)?;");
     if publishes {
         c.line("transport::outbox::spawn_relay(&config, &ctx)?;");
+    }
+    if service.uses_search() {
+        c.line("// Sets the search indexes up, then sends Meilisearch the documents the handlers queue.");
+        c.line(format!(
+            "tokio::spawn(eda_runtime::search::relay(ctx.db.clone(), &[{}]));",
+            search_indexes_code(project, service).unwrap_or_default()
+        ));
     }
     if !service.consumers.is_empty() {
         c.line("transport::kafka::spawn_consumers(&config, &ctx);");
@@ -629,6 +641,10 @@ fn config_rs(project: &Project, service: &Service, publishes: bool) -> String {
             "// The cache lives in DragonflyDB: in production the service must know where it is.",
         );
         c.line("eda_runtime::cache::check_config()?;");
+    }
+    if service.uses_search() {
+        c.line("// The search lives in Meilisearch: in production the service must know where it is.");
+        c.line("eda_runtime::search::check_config()?;");
     }
     let buckets = bucket_envs(service);
     if !buckets.is_empty() {
@@ -854,6 +870,15 @@ fn schema_rs(service: &Service) -> String {
                 quoted(name)
             ));
         }
+        // A unique constraint owns its index: the constraint goes first, then what is a plain index.
+        for name in &t.dropped_indexes {
+            statements.push(format!(
+                "ALTER TABLE {} DROP CONSTRAINT IF EXISTS {}",
+                quoted(&t.name),
+                quoted(name)
+            ));
+            statements.push(format!("DROP INDEX IF EXISTS {}", quoted(name)));
+        }
     }
     for name in &service.dropped_tables {
         statements.push(format!("DROP TABLE IF EXISTS {} CASCADE", quoted(name)));
@@ -867,6 +892,7 @@ fn schema_rs(service: &Service) -> String {
             ));
         }
         for i in &t.indexes {
+            statements.push(drop_changed_index(i));
             statements.push(format!(
                 "CREATE {}INDEX IF NOT EXISTS {} ON {} ({})",
                 if i.unique { "UNIQUE " } else { "" },
@@ -942,6 +968,10 @@ fn schema_rs(service: &Service) -> String {
         // The refresh tokens, in families: only the hash of each.
         c.line("eda_runtime::refresh::CREATE_TABLE,");
         c.line("eda_runtime::refresh::CREATE_FAMILY_INDEX,");
+    }
+    if service.uses_search() {
+        // The documents queued with what a handler writes, until Meilisearch has them.
+        c.line("eda_runtime::search::CREATE_TABLE,");
     }
     if service.uses_challenge_check() {
         // The solutions already accepted: a solution is worth one form, for every replica.
@@ -1068,6 +1098,25 @@ fn column_list(columns: &[impl AsRef<str>]) -> String {
 
 /// Postgres has no `ADD CONSTRAINT IF NOT EXISTS`: the constraint is added unless the table already has
 /// one of that name.
+/// Drops the index of this name a database still has when it is not the one of the design any more (it became unique or
+/// stopped being so, or covers other columns): `CREATE INDEX IF NOT EXISTS` would skip it for its name alone, and the old
+/// rule would go on applying. Nothing happens on a database that is up to date. An index a constraint owns is not touched.
+fn drop_changed_index(index: &sb_model::Index) -> String {
+    let columns: Vec<String> = index.columns.iter().map(|c| format!("'{c}'")).collect();
+    format!(
+        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+         WHERE c.relname = '{name}' AND c.relnamespace = current_schema()::regnamespace \
+         AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid) \
+         AND (i.indisunique <> {unique} OR (SELECT array_agg(a.attname::text ORDER BY k.ord) FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum) IS DISTINCT FROM ARRAY[{columns}]::text[])) \
+         THEN DROP INDEX {quoted}; END IF; END $$",
+        name = index.name,
+        unique = index.unique,
+        columns = columns.join(", "),
+        quoted = quoted(&index.name),
+    )
+}
+
 fn add_constraint(table: &str, name: &str, definition: &str) -> String {
     format!(
         "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = '{name}' AND conrelid = '{}'::regclass) \
@@ -1190,6 +1239,9 @@ fn ctx_rs(project: &Project, service: &Service) -> String {
         c.close_open("else");
         c.line("tonic::Status::failed_precondition(refused.message)");
         c.close_with(";");
+        c.close();
+        c.open("if let Some(refused) = eda_runtime::db::unstorable(e)");
+        c.line("return tonic::Status::invalid_argument(refused.message);");
         c.close();
         c.open("let Some(seconds) = eda_runtime::resilience::passing_wait(e) else");
         c.line("return tonic::Status::internal(format!(\"{e:#}\"));");
@@ -1884,6 +1936,9 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
         let reply = needs_reply(r);
         c.open(if reply {
             ") -> Result<Response, ApiError>".to_string()
+        } else if r.status == 204 {
+            // No body: the answer is the status alone.
+            ") -> Result<StatusCode, ApiError>".to_string()
         } else {
             format!(
                 ") -> Result<(StatusCode, Json<pb::{}>), ApiError>",
@@ -2261,6 +2316,21 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     c.line("tracing::warn!(\"write refused by the database: {error:#}\");");
     c.line(format!("return Self {{ status: StatusCode::CONFLICT, message: e.message, retry_after: None, code: e.code{no_fields} }};"));
     c.close();
+    c.line("// A text the database cannot hold (a NUL character): the request is wrong, not the service.");
+    c.open("if let Some(e) = eda_runtime::db::unstorable(&error)");
+    c.line("tracing::warn!(\"value refused by the database: {error:#}\");");
+    c.line(format!("return Self {{ status: StatusCode::BAD_REQUEST, message: e.message, retry_after: None, code: e.code{no_fields} }};"));
+    c.close();
+    c.line("// The database is not there, or has no connection left: a passing failure, worth trying again.");
+    c.open("if let Some(seconds) = eda_runtime::resilience::passing_wait(&error)");
+    c.line("tracing::error!(\"HTTP handler failed for a passing reason: {error:#}\");");
+    c.line(if french {
+        "let message = eda_runtime::language::server_error(503).to_string();"
+    } else {
+        "let message = \"service unavailable\".to_string();"
+    });
+    c.line(format!("return Self {{ status: StatusCode::SERVICE_UNAVAILABLE, message, retry_after: Some(seconds), code: Some(eda_runtime::resilience::UNAVAILABLE.to_string()){no_fields} }};"));
+    c.close();
     c.line("tracing::error!(\"HTTP handler failed: {error:#}\");");
     c.line(format!(
         "Self::new(StatusCode::INTERNAL_SERVER_ERROR, {internal})"
@@ -2321,7 +2391,7 @@ fn flows_header(doc: &str) -> Code {
     let mut c = Code::new();
     c.line(HEADER);
     c.line(format!("//! {doc}"));
-    c.line("#![allow(unused, unreachable_code, clippy::all)]");
+    c.line("#![allow(unused, unreachable_code, non_snake_case, clippy::all)]");
     c.blank();
     c.line("use contracts::{pb, topics};");
     c.line("use sqlx::Row as _;");
@@ -4259,17 +4329,25 @@ fn steps(
                 max,
                 window_secs,
                 shared,
+                code,
+                message,
                 metric: _,
             } => {
                 let key = lower(project, scope, key, &TypeRef::scalar(FieldType::String))?;
+                // The 429 with the code and the words of the step.
+                let told = if code.is_some() || message.is_some() {
+                    format!(".map_err(|e| eda_runtime::rate_limit::named(e, {code:?}, {message:?}))")
+                } else {
+                    String::new()
+                };
                 if *shared {
                     // Counted in the key-value server, so that every replica sees the same attempts; in memory if it is down.
                     c.line(format!(
-                        "eda_runtime::rate_limit::check_shared({id:?}, {key_ref}, {max}, {window_secs}).await?;", key_ref = crate::expr::by_ref(&key)
+                        "eda_runtime::rate_limit::check_shared({id:?}, {key_ref}, {max}, {window_secs}).await{told}?;", key_ref = crate::expr::by_ref(&key)
                     ));
                 } else {
                     c.line(format!(
-                        "eda_runtime::rate_limit::check({id:?}, {key_ref}, {max}, {window_secs})?;",
+                        "eda_runtime::rate_limit::check({id:?}, {key_ref}, {max}, {window_secs}){told}?;",
                         key_ref = crate::expr::by_ref(&key)
                     ));
                 }
@@ -4510,6 +4588,85 @@ fn steps(
             Step::CacheDelete { key, .. } => {
                 let key = lower(project, scope, key, &TypeRef::scalar(FieldType::String))?;
                 c.line(format!("__cache.delete({key});"));
+            }
+            Step::SearchPut { index, value, .. } => {
+                let (found, schema) = search_index(project, service, index)?;
+                let key = search_key(schema, &found.key)?;
+                let document = lower_bare(project, scope, value, &TypeRef::message(found.schema.as_str()))?;
+                // Queued with what the handler writes: sent once it has committed.
+                c.line(format!(
+                    "eda_runtime::search::put(&mut tx, {index:?}, {:?}, {}).await?;",
+                    key.json_key(),
+                    crate::expr::by_ref(&document)
+                ));
+            }
+            Step::SearchDelete {
+                index, document, ..
+            } => {
+                let (found, schema) = search_index(project, service, index)?;
+                let key = search_key(schema, &found.key)?;
+                let id = lower(project, scope, document, &TypeRef::scalar(key.ty.clone()))?;
+                c.line(format!(
+                    "eda_runtime::search::delete(&mut tx, {index:?}, {}).await?;",
+                    crate::expr::by_ref(&id)
+                ));
+            }
+            Step::SearchQuery {
+                index,
+                query,
+                filters,
+                sort,
+                descending,
+                limit,
+                offset,
+                bind,
+                total_bind,
+                ..
+            } => {
+                let (found, schema) = search_index(project, service, index)?;
+                let text = lower(project, scope, query, &TypeRef::scalar(FieldType::String))?;
+                let mut conditions = Vec::new();
+                for filter in filters {
+                    let field = search_key(schema, &filter.field)?;
+                    let value = lower(project, scope, &filter.value, &TypeRef::scalar(field.ty.clone()))?;
+                    conditions.push(format!("({:?}, serde_json::json!({value}))", field.json_key()));
+                }
+                let sort = match sort {
+                    Some(name) => format!("Some(({:?}, {descending}))", search_key(schema, name)?.json_key()),
+                    None => "None".to_string(),
+                };
+                // A whole number of any width, read as the 64 bits the runtime takes.
+                let whole = |e: &Option<Expr>, default: i64| -> Result<String, CodegenError> {
+                    let Some(e) = e else {
+                        return Ok(default.to_string());
+                    };
+                    let int64 = TypeRef::scalar(FieldType::Int64);
+                    let own = match e {
+                        Expr::Literal { .. } => int64,
+                        _ => sb_model::typing::expr_type(project, scope, e, None)
+                            .map_err(CodegenError::Internal)?
+                            .unwrap_or(int64),
+                    };
+                    Ok(format!("i64::from({})", lower(project, scope, e, &own)?))
+                };
+                let (limit, offset) = (whole(limit, 20)?, whole(offset, 0)?);
+                c.line(format!(
+                    "let ({bind}, {total}): (Vec<pb::{schema}>, i64) = eda_runtime::search::query(eda_runtime::search::Query {{ index: {index:?}, text: {text}, filters: &[{conditions}], sort: {sort}, limit: {limit}, offset: {offset} }}).await?;",
+                    total = total_bind.as_deref().unwrap_or("_"),
+                    schema = found.schema,
+                    text = crate::expr::by_ref(&text),
+                    conditions = conditions.join(", "),
+                ));
+                scope.bind(
+                    bind.clone(),
+                    TypeRef {
+                        repeated: true,
+                        ..TypeRef::message(found.schema.as_str())
+                    },
+                );
+                if let Some(total) = total_bind {
+                    scope.bind(total.clone(), TypeRef::scalar(FieldType::Int64));
+                }
             }
             Step::Flag {
                 key,
@@ -5870,6 +6027,7 @@ fn sql_step(
     step: &Step,
 ) -> Result<(), CodegenError> {
     let Step::Sql {
+        found_bind,
         id,
         op,
         table,
@@ -6563,9 +6721,17 @@ fn sql_step(
                     )
                 }
             };
-            c.open(format!("let {var} = "));
+            // With `foundBind`, no row is the empty row and a `false`, not an answer.
+            let found_var = found_bind.as_ref().filter(|_| *op == SqlOp::Select);
+            match found_var {
+                Some(found) => c.open(format!("let ({var}, {found}) = ")),
+                None => c.open(format!("let {var} = ")),
+            };
             if into.is_none() {
                 // The row is a struct of its own, local to the step.
+                if found_var.is_some() {
+                    c.line("#[derive(Default)]");
+                }
                 c.line(format!("struct {ty} {{"));
                 for o in &outs {
                     let mut shown = o.column.clone();
@@ -6577,10 +6743,23 @@ fn sql_step(
             let q = query(&main_ref(c, &sql), &binds);
             c.line(format!("let row = {q}"));
             c.line("    .fetch_optional(&mut *tx)");
-            c.line(format!("    .await{ran}"));
-            c.line(format!("    .ok_or_else(|| {missing_error})?;"));
-            c.line(lit);
-            c.close_with(";");
+            match found_var {
+                Some(found) => {
+                    c.line(format!("    .await{ran};"));
+                    c.line("match row {");
+                    c.line(format!("Some(row) => ({lit}, true),"));
+                    c.line(format!("None => ({ty}::default(), false),"));
+                    c.line("}");
+                    c.close_with(";");
+                    scope.bind(found.clone(), TypeRef::scalar(FieldType::Bool));
+                }
+                None => {
+                    c.line(format!("    .await{ran}"));
+                    c.line(format!("    .ok_or_else(|| {missing_error})?;"));
+                    c.line(lit);
+                    c.close_with(";");
+                }
+            }
             scope.bind(var, bound);
         }
     }
@@ -6852,6 +7031,9 @@ fn describe(step: &Step) -> String {
         },
         Step::CacheUpdate { .. } => "change fields of a cached object".into(),
         Step::CacheDelete { .. } => "purge a cached object".into(),
+        Step::SearchPut { index, .. } => format!("index a document in {index}"),
+        Step::SearchDelete { index, .. } => format!("remove a document from the index {index}"),
+        Step::SearchQuery { index, bind, .. } => format!("search {index} into {bind}"),
         Step::RefreshRotate { bind, .. } => format!("rotate a refresh token into {bind}"),
         Step::Meter { key, .. } => format!("meter {key}"),
         Step::CheckQuota { key, .. } => format!("check the quota of {key}"),
@@ -6919,6 +7101,51 @@ fn describe(step: &Step) -> String {
 }
 
 /// Where a password is in the request, as the client writes it (`account.newPassword`); `password` for a value that is not a
+/// The search index a step names, with the schema of its documents (both checked by the validation).
+fn search_index<'a>(
+    project: &'a Project,
+    service: &'a Service,
+    name: &str,
+) -> Result<(&'a sb_model::SearchIndex, &'a sb_model::Message), CodegenError> {
+    let index = service
+        .search_index(name)
+        .ok_or_else(|| CodegenError::Internal(format!("unknown search index `{name}`")))?;
+    let schema = project
+        .message(&index.schema)
+        .ok_or_else(|| CodegenError::Internal(format!("unknown schema `{}`", index.schema)))?;
+    Ok((index, schema))
+}
+
+fn search_key<'a>(schema: &'a sb_model::Message, field: &str) -> Result<&'a sb_model::Field, CodegenError> {
+    schema
+        .field(field)
+        .ok_or_else(|| CodegenError::Internal(format!("`{}` has no field `{field}`", schema.name)))
+}
+
+/// The indexes of the service as the runtime sets them up, their fields named as the JSON of a document names them.
+fn search_indexes_code(project: &Project, service: &Service) -> Result<String, CodegenError> {
+    let mut out = Vec::new();
+    for index in &service.search_indexes {
+        let (_, schema) = search_index(project, service, &index.name)?;
+        let names = |fields: &[String]| -> Result<String, CodegenError> {
+            let mut keys = Vec::new();
+            for f in fields {
+                keys.push(format!("{:?}", search_key(schema, f)?.json_key()));
+            }
+            Ok(keys.join(", "))
+        };
+        out.push(format!(
+            "eda_runtime::search::Index {{ name: {:?}, key: {:?}, searchable: &[{}], filterable: &[{}], sortable: &[{}] }}",
+            index.name,
+            search_key(schema, &index.key)?.json_key(),
+            names(&index.searchable)?,
+            names(&index.filterable)?,
+            names(&index.sortable)?,
+        ));
+    }
+    Ok(out.join(", "))
+}
+
 /// field of the request.
 fn request_path(project: &Project, scope: &Scope, value: &Expr) -> String {
     let Expr::Path { path } = value else {

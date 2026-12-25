@@ -866,6 +866,9 @@ fn journal(app: &mut App, ui: &mut Ui, svc: &Service, table: &Table) {
             "Colonne {d} supprimée de la base, avec ses valeurs"
         ));
     }
+    for d in &table.dropped_indexes {
+        lines.push(format!("Index ou contrainte {d} supprimé de la base"));
+    }
     for d in &svc.dropped_tables {
         lines.push(format!("Table {d} supprimée de la base, avec ses lignes"));
     }
@@ -901,6 +904,7 @@ fn journal(app: &mut App, ui: &mut Ui, svc: &Service, table: &Table) {
                                 if let Some(t) = s.tables.iter_mut().find(|t| t.name == name) {
                                     t.renamed_from.clear();
                                     t.dropped_columns.clear();
+                                    t.dropped_indexes.clear();
                                     for c in &mut t.columns {
                                         c.renamed_from.clear();
                                         c.retyped_from = None;
@@ -1051,6 +1055,7 @@ fn constraints(app: &mut App, ui: &mut Ui, svc: &Service, table: &Table) {
                 let columns: Vec<String> =
                     tb.columns.iter().take(1).map(|c| c.name.clone()).collect();
                 let name = constraint_name(tb, &columns, "uq");
+                tb.dropped_indexes.retain(|d| *d != name);
                 tb.uniques.push(UniqueConstraint { name, columns });
             }
         });
@@ -1076,7 +1081,10 @@ fn constraints(app: &mut App, ui: &mut Ui, svc: &Service, table: &Table) {
                     if let Some(tb) = table_mut(p, s, t)
                         && i < tb.uniques.len()
                     {
-                        tb.uniques.remove(i);
+                        let gone = tb.uniques.remove(i).name;
+                        if !tb.dropped_indexes.contains(&gone) {
+                            tb.dropped_indexes.push(gone);
+                        }
                     }
                 });
             }
@@ -1097,6 +1105,7 @@ fn constraints(app: &mut App, ui: &mut Ui, svc: &Service, table: &Table) {
                 let columns: Vec<String> =
                     tb.columns.iter().take(1).map(|c| c.name.clone()).collect();
                 let name = constraint_name(tb, &columns, "idx");
+                tb.dropped_indexes.retain(|d| *d != name);
                 tb.indexes.push(Index {
                     name,
                     columns,
@@ -1135,7 +1144,10 @@ fn constraints(app: &mut App, ui: &mut Ui, svc: &Service, table: &Table) {
                     if let Some(tb) = table_mut(p, s, t)
                         && i < tb.indexes.len()
                     {
-                        tb.indexes.remove(i);
+                        let gone = tb.indexes.remove(i).name;
+                        if !tb.dropped_indexes.contains(&gone) {
+                            tb.dropped_indexes.push(gone);
+                        }
                     }
                 });
             }

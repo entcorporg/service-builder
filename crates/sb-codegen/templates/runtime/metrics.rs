@@ -66,6 +66,8 @@ struct Line {
 #[derive(Default)]
 struct State {
     service: String,
+    /// What names this instance to an OTLP collector, `service.name` first.
+    resource: Vec<(String, String)>,
     started_nanos: u128,
     series: BTreeMap<&'static str, Series>,
     /// The runs to tell Loki, when it is one of the exporters.
@@ -254,7 +256,7 @@ pub fn otlp() -> serde_json::Value {
     metrics.extend(crate::dead_letters::otlp(&start, &now));
     json!({
         "resourceMetrics": [{
-            "resource": { "attributes": [text("service.name", &state.service)] },
+            "resource": { "attributes": resource_attributes(&state) },
             "scopeMetrics": [{
                 "scope": { "name": "eda-runtime" },
                 "metrics": metrics,
@@ -299,12 +301,52 @@ fn allowed(authorization: Option<&str>, token: Option<&str>, open: bool) -> bool
     }
 }
 
+/// The attributes of the OTLP resource: those [`init`] computed, or the name of the service alone before it.
+fn resource_attributes(state: &State) -> Vec<serde_json::Value> {
+    let text = |key: &str, value: &str| serde_json::json!({ "key": key, "value": { "stringValue": value } });
+    if state.resource.is_empty() {
+        return vec![text("service.name", &state.service)];
+    }
+    state.resource.iter().map(|(name, value)| text(name, value)).collect()
+}
+
+/// What an instance says of itself, as the OpenTelemetry SDKs read it: `OTEL_SERVICE_NAME` wins over the `service.name` of
+/// `OTEL_RESOURCE_ATTRIBUTES` (`name=value,name=value`), which wins over the name of the design. `service.instance.id` is
+/// always there (`instance` unless the environment gives one): without it a collector merges the cumulative series of the
+/// replicas of a service, whose counters then overwrite each other.
+fn resource(service: &str, name: Option<String>, attributes: Option<String>, instance: &str) -> Vec<(String, String)> {
+    let mut given: Vec<(String, String)> = Vec::new();
+    for pair in attributes.as_deref().unwrap_or("").split(',') {
+        if let Some((key, value)) = pair.split_once('=') {
+            let (key, value) = (key.trim(), value.trim());
+            if !key.is_empty() && !given.iter().any(|(k, _)| k == key) {
+                given.push((key.to_string(), value.to_string()));
+            }
+        }
+    }
+    let take = |given: &mut Vec<(String, String)>, key: &str| {
+        given.iter().position(|(k, _)| k == key).map(|at| given.remove(at).1).filter(|v| !v.is_empty())
+    };
+    let from_attributes = take(&mut given, "service.name");
+    let service_name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).or(from_attributes).unwrap_or_else(|| service.to_string());
+    let instance_id = take(&mut given, "service.instance.id").unwrap_or_else(|| instance.to_string());
+    let mut out = vec![("service.name".to_string(), service_name), ("service.instance.id".to_string(), instance_id)];
+    out.extend(given);
+    out
+}
+
 /// Names the service, remembers when it started, and starts the exporters. `port` is where Prometheus scrapes when
 /// `METRICS_PORT` says nothing else. Call once, in `main`, inside the Tokio runtime.
 pub fn init(service: &str, exporters: &[Exporter], port: u16) {
     {
         let mut state = lock();
         state.service = service.to_string();
+        state.resource = resource(
+            service,
+            std::env::var("OTEL_SERVICE_NAME").ok(),
+            std::env::var("OTEL_RESOURCE_ATTRIBUTES").ok(),
+            &uuid::Uuid::new_v4().to_string(),
+        );
         state.started_nanos = now_nanos();
         if exporters.contains(&Exporter::Loki) {
             state.lines = Some(Default::default());
@@ -551,6 +593,32 @@ mod tests {
         assert!(text.contains(r#"step="t_slow",le="10"} 0"#));
         assert!(text.contains(r#"step="t_slow",le="+Inf"} 1"#));
         assert!(text.contains("# TYPE sb_step_duration_seconds histogram"));
+    }
+
+    #[test]
+    fn an_instance_names_itself_so_that_replicas_do_not_overwrite_each_other() {
+        let pairs = |r: Vec<(String, String)>| r.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>();
+        assert_eq!(pairs(resource("Orders", None, None, "i-1")), ["service.name=Orders", "service.instance.id=i-1"]);
+        // The environment wins, as with the OpenTelemetry SDKs, and its other attributes follow.
+        assert_eq!(
+            pairs(resource("Orders", None, Some("deployment.environment=prod, service.name=shop ,service.instance.id=pod-7,broken".into()), "i-1")),
+            ["service.name=shop", "service.instance.id=pod-7", "deployment.environment=prod"]
+        );
+        assert_eq!(
+            pairs(resource("Orders", Some("named".into()), Some("service.name=shop".into()), "i-1")),
+            ["service.name=named", "service.instance.id=i-1"]
+        );
+        let _alone = alone();
+        {
+            let mut state = lock();
+            state.service = "Orders".into();
+            state.resource = resource("Orders", None, None, "i-2");
+        }
+        let attributes = otlp()["resourceMetrics"][0]["resource"]["attributes"].clone();
+        lock().resource.clear();
+        assert_eq!(attributes[0]["value"]["stringValue"], "Orders");
+        assert_eq!(attributes[1]["key"], "service.instance.id");
+        assert_eq!(attributes[1]["value"]["stringValue"], "i-2");
     }
 
     #[test]

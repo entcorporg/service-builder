@@ -45,6 +45,15 @@ pub fn is_hex_color(text: &str) -> bool {
 }
 
 /// Why a text is not a machine error code (`E_ERROR_CODE`): letters, digits and `_`, starting with a letter.
+/// Whether a `respond` of the route answers 204, whatever the status of the route.
+fn answers_no_content(r: &Route) -> bool {
+    let mut found = false;
+    for step in &r.steps {
+        step.walk(&mut |s| found |= matches!(s, Step::Respond { status: Some(204), .. }));
+    }
+    found
+}
+
 pub fn error_code_problem(code: &str) -> Option<String> {
     let ok = code.len() <= 64
         && code.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -237,6 +246,9 @@ pub const USAGE_TABLES: [&str; 2] = ["usage_events", "usage_daily"];
 pub const API_KEYS_TABLE: &str = "api_keys";
 /// The table `refreshRotate` keeps its tokens in (hashed).
 pub const REFRESH_TOKENS_TABLE: &str = "refresh_tokens";
+
+/// The table the search steps queue their documents in, until Meilisearch has them.
+pub const SEARCH_QUEUE_TABLE: &str = "search_queue";
 
 /// What the audit steps keep in the database of the service: the journal.
 pub const AUDIT_TABLE: &str = "audit_events";
@@ -1102,6 +1114,15 @@ impl<'a> Checker<'a> {
                     format!("service `{}` is defined twice", s.name),
                 );
             }
+            if let Some(memory) = &s.memory
+                && !crate::pods::is_memory(memory)
+            {
+                self.error(
+                    "E_PODS_MEMORY",
+                    format!("{base}/memory"),
+                    "a memory amount is a number and a unit, like `160m` or `1g`",
+                );
+            }
             if s.port == 0 {
                 self.error(
                     "E_PORT",
@@ -1734,7 +1755,7 @@ impl<'a> Checker<'a> {
         let p = self.project;
         if r.response_format == BodyFormat::Csv {
             let at = format!("{rp}/responseFormat");
-            if r.status == 204 {
+            if r.status == 204 || answers_no_content(r) {
                 self.error(
                     "E_CSV_RESPONSE",
                     &at,
@@ -1776,7 +1797,7 @@ impl<'a> Checker<'a> {
                     "`partial` reports the refused lines in the JSON answer: it cannot answer as CSV",
                 );
             }
-            if r.status == 204 {
+            if r.status == 204 || answers_no_content(r) {
                 self.error(
                     "E_CSV_MODE",
                     &at,
@@ -2462,6 +2483,27 @@ impl<'a> Checker<'a> {
                 );
             }
         }
+        for (k, name) in t.dropped_indexes.iter().enumerate() {
+            let still = t.indexes.iter().any(|i| i.name == *name)
+                || t.uniques.iter().any(|u| u.name == *name)
+                || t.foreign_keys.iter().any(|f| f.name == *name);
+            let problem = if !is_snake_ident(name) {
+                Some("must be snake_case")
+            } else if still {
+                Some("is still an index or a constraint of the table: remove it there first")
+            } else if t.dropped_indexes[..k].contains(name) {
+                Some("is listed twice")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                self.error(
+                    "E_DROPPED_NAME",
+                    format!("{tp}/droppedIndexes/{k}"),
+                    format!("dropped index `{name}` of `{}` {problem}", t.name),
+                );
+            }
+        }
         for (j, c) in t.columns.iter().enumerate() {
             let cp = format!("{tp}/columns/{j}");
             for (k, old) in c.renamed_from.iter().enumerate() {
@@ -2570,7 +2612,123 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The search indexes of a service: a name Meilisearch takes, an API schema, a key that identifies a document, and fields
+    /// of the schema that can be searched, filtered on and sorted by.
+    fn search_indexes(&mut self, s: &Service, base: &str) {
+        let mut names = HashSet::new();
+        for (i, index) in s.search_indexes.iter().enumerate() {
+            let at = format!("{base}/searchIndexes/{i}");
+            let named = !index.name.is_empty()
+                && index.name.len() <= 100
+                && index.name.starts_with(|c: char| c.is_ascii_lowercase())
+                && index
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+            if !named {
+                self.error(
+                    "E_SEARCH_INDEX_NAME",
+                    format!("{at}/name"),
+                    format!("`{}` is not a name of index: lowercase letters, digits, `_` and `-`, starting with a letter (`products`)", index.name),
+                );
+            } else if !names.insert(index.name.as_str()) {
+                self.error(
+                    "E_SEARCH_INDEX_NAME",
+                    format!("{at}/name"),
+                    format!("`{}` has two search indexes named `{}`", s.name, index.name),
+                );
+            }
+            let schema = match self.project.message(&index.schema) {
+                Some(m) if m.kind == MessageKind::Api => m,
+                Some(_) => {
+                    self.error(
+                        "E_SEARCH_SCHEMA",
+                        format!("{at}/schema"),
+                        format!("`{}` is not an API schema: a document is kept as JSON", index.schema),
+                    );
+                    continue;
+                }
+                None => {
+                    self.error(
+                        "E_SEARCH_SCHEMA",
+                        format!("{at}/schema"),
+                        format!("unknown schema `{}`: pick the API schema of the documents", index.schema),
+                    );
+                    continue;
+                }
+            };
+            match schema.field(&index.key) {
+                Some(f)
+                    if !f.repeated
+                        && !f.optional
+                        && matches!(
+                            f.ty,
+                            FieldType::String | FieldType::Uuid | FieldType::Int32 | FieldType::Int64
+                        ) => {}
+                Some(_) => self.error(
+                    "E_SEARCH_KEY",
+                    format!("{at}/key"),
+                    format!("`{}` cannot identify a document: the key is a text, a uuid or a whole number, always there", index.key),
+                ),
+                None => self.error(
+                    "E_SEARCH_KEY",
+                    format!("{at}/key"),
+                    format!("`{}` has no field `{}` to identify a document", index.schema, index.key),
+                ),
+            }
+            for (list, fields, plain) in [
+                ("searchable", &index.searchable, false),
+                ("filterable", &index.filterable, true),
+                ("sortable", &index.sortable, true),
+            ] {
+                for (k, name) in fields.iter().enumerate() {
+                    let problem = match schema.field(name) {
+                        None => Some(format!("`{}` has no field `{name}`", index.schema)),
+                        Some(_) if fields[..k].contains(name) => Some(format!("`{name}` is listed twice")),
+                        Some(f)
+                            if plain
+                                && matches!(
+                                    f.ty,
+                                    FieldType::Message { .. } | FieldType::Bytes | FieldType::Json | FieldType::Map { .. }
+                                ) =>
+                        {
+                            Some(format!("`{name}` is not a plain value (a text, a number, a bool, a date): it cannot be {list}"))
+                        }
+                        Some(f) if list == "sortable" && f.repeated => {
+                            Some(format!("`{name}` is a list: it cannot be sorted by"))
+                        }
+                        Some(_) => None,
+                    };
+                    if let Some(problem) = problem {
+                        self.error("E_SEARCH_FIELD", format!("{at}/{list}/{k}"), problem);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The index a search step names, with its schema. An unknown one is reported.
+    fn search_index<'s>(&mut self, service: &'s Service, path: &str, name: &str) -> Option<(&'s SearchIndex, &'a Message)> {
+        let Some(index) = service.search_index(name) else {
+            let known: Vec<&str> = service.search_indexes.iter().map(|i| i.name.as_str()).collect();
+            self.error(
+                "E_SEARCH_INDEX",
+                format!("{path}/index"),
+                if known.is_empty() {
+                    format!("`{}` has no search index: declare `{name}` in its `searchIndexes` (name, schema, key)", service.name)
+                } else {
+                    format!("`{}` has no search index `{name}` (it has: {})", service.name, known.join(", "))
+                },
+            );
+            return None;
+        };
+        // A schema that is not one is reported on the index itself.
+        let schema = self.project.message(&index.schema)?;
+        Some((index, schema))
+    }
+
     fn tables(&mut self, s: &Service, base: &str) {
+        self.search_indexes(s, base);
         self.dropped_tables(s, base);
         let mut names = HashSet::new();
         for (i, t) in s.tables.iter().enumerate() {
@@ -2596,6 +2754,7 @@ impl<'a> Checker<'a> {
                 || (s.uses_challenge_check() && t.name == CHALLENGE_TABLE)
                 || (s.uses_api_keys() && t.name == API_KEYS_TABLE)
                 || (s.uses_refresh_tokens() && t.name == REFRESH_TOKENS_TABLE)
+                || (s.uses_search() && t.name == SEARCH_QUEUE_TABLE)
                 || (s.uses_sequences() && t.name == SEQUENCES_TABLE)
                 || (s.uses_audit() && t.name == AUDIT_TABLE)
                 || (s.uses_flags() && t.name == FLAGS_TABLE)
@@ -2604,7 +2763,7 @@ impl<'a> Checker<'a> {
                     "E_TABLE_RESERVED",
                     format!("{tp}/name"),
                     format!(
-                        "`{}` is kept by the meter, quota, challenge, API key, numbering, audit or flag steps of this service, pick another name",
+                        "`{}` is kept by the meter, quota, challenge, API key, numbering, audit, flag or search steps of this service, pick another name",
                         t.name
                     ),
                 );
@@ -4023,6 +4182,9 @@ impl<'a> Checker<'a> {
             total_bind,
             more_bind,
             last_bind,
+            op,
+            missing,
+            found_bind,
             ..
         } = step
         else {
@@ -4081,6 +4243,34 @@ impl<'a> Checker<'a> {
             }
         };
         scope.bind(var.clone(), ty);
+        // A row that may not be there: the flow goes on, and reads whether it was.
+        if let Some(found) = found_bind {
+            let at = format!("{path}/foundBind");
+            self.check_var_name(found, &at);
+            let shaped = read.is_shaped(into.as_ref().and_then(|schema| self.project.message(schema)));
+            if *op != SqlOp::Select || *many || shaped {
+                self.error(
+                    "E_SQL_FOUND_BIND",
+                    &at,
+                    "`foundBind` is for a select of one plain row (not a list, no nested field, computed field, aggregate or child)",
+                );
+            }
+            if missing.is_some() {
+                self.error(
+                    "E_SQL_FOUND_BIND",
+                    &at,
+                    "a missing row either answers (`missing`) or lets the flow go on (`foundBind`), not both",
+                );
+            }
+            if found == var {
+                self.error(
+                    "E_VAR_NAME",
+                    &at,
+                    "the row and whether it was found need two variables",
+                );
+            }
+            scope.bind(found.clone(), TypeRef::scalar(FieldType::Bool));
+        }
         // What a page adds: the number of rows that match, whether a page follows, the last row.
         if let Some(v) = total_bind {
             scope.bind(v.clone(), TypeRef::scalar(FieldType::Int64));
@@ -4557,7 +4747,16 @@ impl<'a> Checker<'a> {
                         }
                     }
                     Handler::Route { response } => {
-                        if let Some(msg) = p.message(response) {
+                        if *status == Some(204) {
+                            // No content: there is no body to fill.
+                            if !fields.is_empty() {
+                                self.error(
+                                    "E_RESPOND_STATUS",
+                                    format!("{path}/fields"),
+                                    "a 204 has no body: leave `fields` empty, or answer another status",
+                                );
+                            }
+                        } else if let Some(msg) = p.message(response) {
                             self.assignments(msg, fields, scope, &format!("{path}/fields"));
                         }
                         self.respond_extras(path, scope, *status, cookies);
@@ -5374,8 +5573,18 @@ impl<'a> Checker<'a> {
                 max,
                 window_secs,
                 shared,
+                code,
+                message,
                 ..
             } => {
+                self.check_error_code(code.as_deref(), &format!("{path}/code"));
+                if message.as_deref().is_some_and(|m| m.trim().is_empty()) {
+                    self.error(
+                        "E_RATE_LIMIT_MESSAGE",
+                        format!("{path}/message"),
+                        "the message of the 429 is empty: write it, or leave it out for the default one",
+                    );
+                }
                 if !matches!(env.handler, Handler::Route { .. }) {
                     self.error(
                         "E_RATE_LIMIT_OUTSIDE_ROUTE",
@@ -5660,6 +5869,99 @@ impl<'a> Checker<'a> {
             }
             Step::CacheDelete { key, .. } => {
                 self.cache_key(scope, path, key);
+                false
+            }
+            Step::SearchPut { index, value, .. } => {
+                if let Some((found, _)) = self.search_index(env.service, path, index) {
+                    let document = TypeRef::message(found.schema.as_str());
+                    self.check_expr(scope, value, Some(&document), &format!("{path}/value"));
+                }
+                false
+            }
+            Step::SearchDelete { index, document, .. } => {
+                if let Some((found, schema)) = self.search_index(env.service, path, index)
+                    && let Some(key) = schema.field(&found.key)
+                {
+                    let id = TypeRef::scalar(key.ty.clone());
+                    self.check_expr(scope, document, Some(&id), &format!("{path}/document"));
+                }
+                false
+            }
+            Step::SearchQuery {
+                index,
+                query,
+                filters,
+                sort,
+                limit,
+                offset,
+                bind,
+                total_bind,
+                ..
+            } => {
+                let text = TypeRef::scalar(FieldType::String);
+                self.check_expr(scope, query, Some(&text), &format!("{path}/query"));
+                for (e, name) in [(limit, "limit"), (offset, "offset")] {
+                    if let Some(e) = e {
+                        self.sql_int(scope, e, &format!("{path}/{name}"));
+                    }
+                }
+                self.check_var_name(bind, &format!("{path}/bind"));
+                if let Some(total) = total_bind {
+                    self.check_var_name(total, &format!("{path}/totalBind"));
+                    if total == bind {
+                        self.error(
+                            "E_VAR_NAME",
+                            format!("{path}/totalBind"),
+                            "the documents and how many match are two variables",
+                        );
+                    }
+                }
+                if let Some((found, schema)) = self.search_index(env.service, path, index) {
+                    for (k, filter) in filters.iter().enumerate() {
+                        let at = format!("{path}/filters/{k}");
+                        if filters[..k].iter().any(|f| f.field == filter.field) {
+                            self.error(
+                                "E_SEARCH_FILTER",
+                                format!("{at}/field"),
+                                format!("`{}` is filtered on twice", filter.field),
+                            );
+                        }
+                        match schema.field(&filter.field).filter(|_| found.filterable.contains(&filter.field)) {
+                            Some(f) => {
+                                // A list field matches when it holds the value.
+                                let one = TypeRef::scalar(f.ty.clone());
+                                self.check_expr(scope, &filter.value, Some(&one), &format!("{at}/value"));
+                            }
+                            None => self.error(
+                                "E_SEARCH_FILTER",
+                                format!("{at}/field"),
+                                format!(
+                                    "`{}` is not a filterable field of the index `{index}`: add it to its `filterable` list",
+                                    filter.field
+                                ),
+                            ),
+                        }
+                    }
+                    if let Some(sort) = sort
+                        && !found.sortable.contains(sort)
+                    {
+                        self.error(
+                            "E_SEARCH_SORT",
+                            format!("{path}/sort"),
+                            format!("`{sort}` is not a sortable field of the index `{index}`: add it to its `sortable` list"),
+                        );
+                    }
+                    scope.bind(
+                        bind.clone(),
+                        TypeRef {
+                            repeated: true,
+                            ..TypeRef::message(found.schema.as_str())
+                        },
+                    );
+                }
+                if let Some(total) = total_bind {
+                    scope.bind(total.clone(), TypeRef::scalar(FieldType::Int64));
+                }
                 false
             }
             Step::ApiKeyRevoke { key_id, owner, .. } => {
@@ -6581,12 +6883,12 @@ impl<'a> Checker<'a> {
         cookies: &[Cookie],
     ) {
         if let Some(s) = status
-            && !matches!(s, 200..=202)
+            && !matches!(s, 200..=202 | 204)
         {
             self.error(
                 "E_RESPOND_STATUS",
                 format!("{path}/status"),
-                format!("`{s}` is not a success status of a route (200, 201 or 202)"),
+                format!("`{s}` is not a success status of a route (200, 201, 202, or 204 for no content)"),
             );
         }
         let text = TypeRef::scalar(FieldType::String);
@@ -10334,6 +10636,18 @@ mod tests {
             *status = Some(404);
         }
         assert!(errors(&p).contains(&"E_RESPOND_STATUS".to_string()));
+        // A 204 is a success that has no body: nothing to fill, and nothing is asked for.
+        let mut kept = vec![];
+        if let Step::Respond { fields, status, .. } = respond_of(&mut p) {
+            *status = Some(204);
+            kept = std::mem::take(fields);
+        }
+        assert!(!kept.is_empty(), "the sample answers with fields");
+        assert!(errors(&p).is_empty(), "{:?}", errors(&p));
+        if let Step::Respond { fields, .. } = respond_of(&mut p) {
+            *fields = kept;
+        }
+        assert!(errors(&p).contains(&"E_RESPOND_STATUS".to_string()));
     }
 
     #[test]
@@ -11710,6 +12024,8 @@ mod tests {
     fn a_shared_rate_limit_keeps_to_what_the_store_can_count() {
         let mut p = sample::orders();
         let limit = |max: u32, shared: bool| Step::RateLimit {
+            code: None,
+            message: None,
             id: "rl".into(),
             key: Expr::Literal { value: "k".into() },
             max,
@@ -11736,9 +12052,125 @@ mod tests {
     }
 
     #[test]
+    fn found_bind_is_for_a_select_of_one_plain_row_without_a_missing_answer() {
+        let with = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut p = sample::orders();
+            let mut step = serde_json::json!({
+                "type": "sql", "id": "f_read", "op": "select", "table": "orders", "bind": "row",
+                "columns": ["order_id", "status"], "foundBind": "found",
+                "where": [{ "column": "order_id", "op": "eq", "value": { "kind": "path", "path": "input.order_id" } }]
+            });
+            change(&mut step);
+            p.services[0].routes[1].steps.insert(0, serde_json::from_value(step).unwrap());
+            errors(&p)
+        };
+        assert!(!with(&|_| {}).contains(&"E_SQL_FOUND_BIND".to_string()));
+        assert!(with(&|s| {
+            s["many"] = true.into();
+            s["into"] = "OrderView".into();
+        })
+        .contains(&"E_SQL_FOUND_BIND".to_string()));
+        assert!(with(&|s| s["missing"] = serde_json::json!({ "status": 404, "message": "none" }))
+            .contains(&"E_SQL_FOUND_BIND".to_string()));
+        assert!(with(&|s| {
+            s["op"] = "update".into();
+            s["values"] = serde_json::json!([{ "field": "status", "value": { "kind": "literal", "value": "X" } }]);
+        })
+        .contains(&"E_SQL_FOUND_BIND".to_string()));
+        assert!(with(&|s| s["foundBind"] = "row".into()).contains(&"E_VAR_NAME".to_string()));
+        assert!(with(&|s| s["foundBind"] = "Not A Name".into()).contains(&"E_VAR_NAME".to_string()));
+    }
+
+    #[test]
+    fn a_search_index_and_the_steps_that_use_it_are_checked() {
+        let p = sample::showcase();
+        assert!(p.services[0].uses_search() && p.uses_search());
+        let codes = |p: &Project| errors(p);
+        assert!(!codes(&p).iter().any(|c| c.starts_with("E_SEARCH")), "{:?}", codes(&p));
+        fn index(p: &mut Project) -> &mut SearchIndex {
+            &mut p.services[0].search_indexes[0]
+        }
+        let with = |change: &dyn Fn(&mut Project)| {
+            let mut p = sample::showcase();
+            change(&mut p);
+            codes(&p)
+        };
+        // The index: a name Meilisearch takes, an API schema, a key that is always there, fields of the schema.
+        assert!(with(&|p| index(p).name = "Products!".into()).contains(&"E_SEARCH_INDEX_NAME".to_string()));
+        assert!(with(&|p| {
+            let twin = index(p).clone();
+            p.services[0].search_indexes.push(twin);
+        })
+        .contains(&"E_SEARCH_INDEX_NAME".to_string()));
+        assert!(with(&|p| index(p).schema = "Nothing".into()).contains(&"E_SEARCH_SCHEMA".to_string()));
+        assert!(with(&|p| index(p).schema = "OrderCreated".into()).contains(&"E_SEARCH_SCHEMA".to_string()));
+        assert!(with(&|p| index(p).key = "price_tag".into()).contains(&"E_SEARCH_KEY".to_string()));
+        assert!(with(&|p| index(p).filterable.push("colour".into())).contains(&"E_SEARCH_FIELD".to_string()));
+        assert!(with(&|p| index(p).sortable.push("price".into())).contains(&"E_SEARCH_FIELD".to_string()));
+        // The steps: an index of the service, a filter on a filterable field with a value of its type, a sortable field.
+        let step = |p: &mut Project, id: &str, change: &dyn Fn(&mut Step)| {
+            for route in &mut p.services[0].routes {
+                for s in &mut route.steps {
+                    visit_mut(s, id, change);
+                }
+            }
+        };
+        fn visit_mut(s: &mut Step, id: &str, change: &dyn Fn(&mut Step)) {
+            if s.id() == id {
+                change(s);
+            }
+            if let Step::Branch { then, otherwise, .. } = s {
+                for inner in then.iter_mut().chain(otherwise) {
+                    visit_mut(inner, id, change);
+                }
+            }
+        }
+        assert!(with(&|p| step(p, "se3", &|s| {
+            if let Step::SearchPut { index, .. } = s {
+                *index = "orders".into();
+            }
+        }))
+        .contains(&"E_SEARCH_INDEX".to_string()));
+        assert!(with(&|p| step(p, "se3", &|s| {
+            if let Step::SearchPut { value, .. } = s {
+                *value = Expr::Path { path: "input.name".into() };
+            }
+        }))
+        .contains(&"E_TYPE_MISMATCH".to_string()));
+        assert!(with(&|p| step(p, "se2", &|s| {
+            if let Step::SearchDelete { document, .. } = s {
+                *document = Expr::Path { path: "input.price".into() };
+            }
+        }))
+        .contains(&"E_TYPE_MISMATCH".to_string()));
+        assert!(with(&|p| step(p, "se5", &|s| {
+            if let Step::SearchQuery { filters, .. } = s {
+                filters[0].field = "name".into();
+            }
+        }))
+        .contains(&"E_SEARCH_FILTER".to_string()));
+        assert!(with(&|p| step(p, "se5", &|s| {
+            if let Step::SearchQuery { sort, .. } = s {
+                *sort = Some("name".into());
+            }
+        }))
+        .contains(&"E_SEARCH_SORT".to_string()));
+        assert!(with(&|p| step(p, "se5", &|s| {
+            if let Step::SearchQuery { total_bind, .. } = s {
+                *total_bind = Some("found".into());
+            }
+        }))
+        .contains(&"E_VAR_NAME".to_string()));
+        // The table of the queue is the runtime's.
+        assert!(with(&|p| p.services[0].tables.push(Table::new("search_queue", vec![]))).contains(&"E_TABLE_RESERVED".to_string()));
+    }
+
+    #[test]
     fn a_rate_limit_is_checked() {
         let mut p = sample::orders();
         let limit = |max: u32, window_secs: u32, key: Expr| Step::RateLimit {
+            code: None,
+            message: None,
             id: "rl".into(),
             key,
             max,
@@ -11768,6 +12200,18 @@ mod tests {
             None,
         );
         check(limit(0, 900, lit("k")), Some("E_RATE_LIMIT_MAX"));
+        // The 429 can carry a code and its own words: a code is checked like any other, and words are not empty.
+        let told = |code: Option<&str>, message: Option<&str>| {
+            let mut step = limit(5, 900, lit("k"));
+            if let Step::RateLimit { code: c, message: m, .. } = &mut step {
+                *c = code.map(str::to_string);
+                *m = message.map(str::to_string);
+            }
+            step
+        };
+        check(told(Some("TROP_DE_TENTATIVES"), Some("wait a little")), None);
+        check(told(Some("not a code"), None), Some("E_ERROR_CODE"));
+        check(told(None, Some("  ")), Some("E_RATE_LIMIT_MESSAGE"));
         check(limit(5, 0, lit("k")), Some("E_RATE_LIMIT_WINDOW"));
         check(limit(5, 86_401, lit("k")), Some("E_RATE_LIMIT_WINDOW"));
         // The key is text: a number is refused.
@@ -12075,6 +12519,8 @@ mod tests {
             },
             fail(400, None),
             Step::RateLimit {
+                code: None,
+                message: None,
                 id: "l".into(),
                 key: Expr::Literal { value: "k".into() },
                 max: 1,

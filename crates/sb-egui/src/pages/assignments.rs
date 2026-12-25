@@ -379,6 +379,17 @@ fn func_label(f: Func) -> &'static str {
         Func::PageCount => "Nombre de pages (total, taille de page)",
         Func::FormatNumber => "Écrire un nombre (1 234,50)",
         Func::FormatCents => "Écrire un montant en centimes (1 234,50)",
+        Func::Eq => "Égal à (oui/non)",
+        Func::Ne => "Différent de (oui/non)",
+        Func::Lt => "Plus petit que (oui/non)",
+        Func::Lte => "Plus petit ou égal (oui/non)",
+        Func::Gt => "Plus grand que (oui/non)",
+        Func::Gte => "Plus grand ou égal (oui/non)",
+        Func::And => "Et (tous vrais)",
+        Func::Or => "Ou (au moins un vrai)",
+        Func::Not => "Non (le contraire)",
+        Func::At => "Élément d’une liste (le premier est 0)",
+        Func::PadLeft => "Compléter à gauche (0042)",
     }
 }
 
@@ -479,6 +490,28 @@ fn arg_spec(f: Func, i: usize) -> (String, Option<Field>) {
                 Some(Field::new("", FieldType::Int64)),
             ),
             _ => ("Langue (fr, en, de)".into(), text()),
+        },
+        Func::Eq | Func::Ne | Func::Lt | Func::Lte | Func::Gt | Func::Gte => {
+            (["Première valeur", "Seconde valeur"][i.min(1)].into(), None)
+        }
+        Func::And | Func::Or | Func::Not => (
+            format!("Condition {}", i + 1),
+            Some(Field::new("", FieldType::Bool)),
+        ),
+        Func::At => match i {
+            0 => ("Liste".into(), list(FieldType::String)),
+            _ => (
+                "Position (0 pour le premier)".into(),
+                Some(Field::new("", FieldType::Int64)),
+            ),
+        },
+        Func::PadLeft => match i {
+            0 => ("Texte".into(), text()),
+            1 => (
+                "Longueur voulue".into(),
+                Some(Field::new("", FieldType::Int64)),
+            ),
+            _ => ("Caractère de remplissage (0)".into(), text()),
         },
     }
 }

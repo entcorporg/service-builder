@@ -607,6 +607,7 @@ impl Service {
             soft_delete: false,
             renamed_from: Vec::new(),
             dropped_columns: Vec::new(),
+            dropped_indexes: Vec::new(),
             graphql_roles: Default::default(),
         };
         let mut push = |name: &str, ty: SqlTy| {

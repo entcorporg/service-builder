@@ -233,6 +233,8 @@ fn new_service(name: &str, port: u16, http_port: Option<u16>, n: f64) -> Service
         routes: vec![],
         tables: vec![],
         dropped_tables: vec![],
+        search_indexes: vec![],
+        memory: None,
         consumers: vec![],
         jobs: vec![],
         position: Position {

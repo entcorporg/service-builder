@@ -363,6 +363,31 @@ fn service(app: &mut App, ui: &mut Ui, name: &str) {
                     }
                 });
             }
+            if let Some(v) = field(
+                ui,
+                "Mémoire",
+                "Le plafond du conteneur de ce service dans la pile générée (256m, 1g). Vide : celui de tous les services (onglet Infra). Un service qui hache des mots de passe en demande plus.",
+                |ui| {
+                    commit_entry(
+                        ui,
+                        ("svc-memory", &sname),
+                        svc.memory.as_deref().unwrap_or_default(),
+                        true,
+                        &project.pods.service_memory,
+                        true,
+                    )
+                },
+            ) {
+                if !v.is_empty() && !sb_model::pods::is_memory(&v) {
+                    app.say("Une quantité de mémoire est un nombre et une unité, par exemple 256m ou 1g.");
+                } else {
+                    app.edit(|p| {
+                        if let Some(s) = svc_mut(p, &sname) {
+                            s.memory = (!v.is_empty()).then_some(v);
+                        }
+                    });
+                }
+            }
         },
     );
 
@@ -392,6 +417,7 @@ fn service(app: &mut App, ui: &mut Ui, name: &str) {
     compression(app, ui, svc, &sname);
     graphql(app, ui, svc, &sname);
     challenge(app, ui, svc, &sname);
+    search_indexes(app, ui, &project, svc, &sname);
     jwks_publish(app, ui, &project, svc, &sname);
     consumers(app, ui, &project, si);
     jobs(app, ui, svc, si);
@@ -785,6 +811,195 @@ fn challenge(app: &mut App, ui: &mut Ui, svc: &Service, sname: &str) {
             }
         });
     }
+}
+
+/// The search indexes of the service (Meilisearch): what the blocks « Indexer un document » and « Rechercher » name. Each
+/// has the schema of its documents, the field that identifies one, and the fields a search reads, filters on and sorts by.
+fn search_indexes(app: &mut App, ui: &mut Ui, project: &Project, svc: &Service, sname: &str) {
+    enum Change {
+        Add,
+        Remove(usize),
+        Name(usize, String),
+        Schema(usize, String),
+        Key(usize, String),
+        Fields(usize, u8, String),
+    }
+    separator(ui);
+    let schemas = names_of(project, MessageKind::Api);
+    let mut add = false;
+    let mut change = section(
+        ui,
+        "Recherche (Meilisearch)",
+        "publish",
+        |ui| {
+            if add_button(
+                ui,
+                if schemas.is_empty() {
+                    "Créez d’abord le schéma API des documents"
+                } else {
+                    "Ajouter un index de recherche"
+                },
+                !schemas.is_empty(),
+            ) {
+                add = true;
+            }
+        },
+        |ui| {
+            let mut change = None;
+            if svc.search_indexes.is_empty() {
+                empty(
+                    ui,
+                    "Aucun index. Un index garde des documents d’un schéma pour la recherche plein texte ; les blocs de recherche le nomment.",
+                );
+            }
+            for (i, index) in svc.search_indexes.iter().enumerate() {
+                let fields: Vec<String> = project
+                    .message(&index.schema)
+                    .map(|m| m.fields.iter().map(|f| f.name.clone()).collect())
+                    .unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&index.name).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_btn(ui, "trash", "Supprimer l’index", true).clicked() {
+                            change = Some(Change::Remove(i));
+                        }
+                    });
+                });
+                if let Some(v) = field(
+                    ui,
+                    "Nom",
+                    "En minuscules (lettres, chiffres, _ et -). MEILI_INDEX_PREFIX le préfixe dans Meilisearch.",
+                    |ui| commit_entry(ui, ("search-name", sname, i), &index.name, true, "products", false),
+                ) {
+                    change = Some(Change::Name(i, v));
+                }
+                if let Some(v) = field(ui, "Schéma", "Le schéma API d’un document.", |ui| {
+                    choice(ui, ("search-schema", sname, i), &schemas, &index.schema)
+                }) {
+                    change = Some(Change::Schema(i, v));
+                }
+                if let Some(v) = field(
+                    ui,
+                    "Clé",
+                    "Le champ qui identifie un document (texte, uuid ou entier) : un document de même clé remplace l’ancien.",
+                    |ui| choice(ui, ("search-key", sname, i), &fields, &index.key),
+                ) {
+                    change = Some(Change::Key(i, v));
+                }
+                for (which, label, hint, list) in [
+                    (
+                        0u8,
+                        "Champs cherchés",
+                        "Séparés par des virgules, du plus important au moins important. Vide : tous.",
+                        &index.searchable,
+                    ),
+                    (
+                        1,
+                        "Champs filtrables",
+                        "Ceux qu’une recherche peut filtrer (le tenant, un statut…).",
+                        &index.filterable,
+                    ),
+                    (
+                        2,
+                        "Champs triables",
+                        "Ceux par lesquels une recherche peut trier.",
+                        &index.sortable,
+                    ),
+                ] {
+                    if let Some(v) = field(ui, label, hint, |ui| {
+                        commit_entry(
+                            ui,
+                            ("search-fields", sname, i, which),
+                            &list.join(", "),
+                            true,
+                            "",
+                            true,
+                        )
+                    }) {
+                        change = Some(Change::Fields(i, which, v));
+                    }
+                }
+            }
+            change
+        },
+    );
+    if add {
+        change = Some(Change::Add);
+    }
+    let Some(change) = change else { return };
+    let sname = sname.to_string();
+    let first_schema = schemas.first().cloned().unwrap_or_default();
+    app.edit(|p| {
+        let key_of = |p: &Project, schema: &str| {
+            p.message(schema)
+                .and_then(|m| m.fields.first())
+                .map(|f| f.name.clone())
+                .unwrap_or_default()
+        };
+        let first_key = key_of(p, &first_schema);
+        let schema_key = match &change {
+            Change::Schema(_, schema) => key_of(p, schema),
+            _ => String::new(),
+        };
+        let Some(s) = svc_mut(p, &sname) else { return };
+        match change {
+            Change::Add => {
+                let mut name = "documents".to_string();
+                let mut n = 2;
+                while s.search_indexes.iter().any(|i| i.name == name) {
+                    name = format!("documents{n}");
+                    n += 1;
+                }
+                s.search_indexes.push(sb_model::SearchIndex {
+                    name,
+                    schema: first_schema,
+                    key: first_key,
+                    searchable: vec![],
+                    filterable: vec![],
+                    sortable: vec![],
+                });
+            }
+            Change::Remove(i) if i < s.search_indexes.len() => {
+                s.search_indexes.remove(i);
+            }
+            Change::Remove(_) => {}
+            Change::Name(i, v) => {
+                if let Some(index) = s.search_indexes.get_mut(i) {
+                    let old = std::mem::replace(&mut index.name, v.clone());
+                    // The blocks that named the index follow it.
+                    sb_app::rename::search_index(s, &old, &v);
+                }
+            }
+            Change::Schema(i, v) => {
+                if let Some(index) = s.search_indexes.get_mut(i) {
+                    index.schema = v;
+                    index.key = schema_key;
+                    index.searchable.clear();
+                    index.filterable.clear();
+                    index.sortable.clear();
+                }
+            }
+            Change::Key(i, v) => {
+                if let Some(index) = s.search_indexes.get_mut(i) {
+                    index.key = v;
+                }
+            }
+            Change::Fields(i, which, v) => {
+                if let Some(index) = s.search_indexes.get_mut(i) {
+                    let list = v
+                        .split(',')
+                        .map(|f| f.trim().to_string())
+                        .filter(|f| !f.is_empty())
+                        .collect();
+                    match which {
+                        0 => index.searchable = list,
+                        1 => index.filterable = list,
+                        _ => index.sortable = list,
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn delete_service_button(app: &mut App, ui: &mut Ui, si: usize) {

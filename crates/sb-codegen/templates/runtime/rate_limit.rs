@@ -105,6 +105,24 @@ fn too_many(wait: Duration) -> anyhow::Error {
         .into()
 }
 
+/// The refusal of a step with the code and the words its design gives: a client tells it from any other 429. Any other error
+/// is left as it is.
+pub fn named(error: anyhow::Error, code: Option<&str>, message: Option<&str>) -> anyhow::Error {
+    match error.downcast::<HttpError>() {
+        Ok(mut refused) if refused.status == 429 => {
+            if let Some(code) = code {
+                refused = refused.with_code(code);
+            }
+            if let Some(message) = message {
+                refused.message = message.to_string();
+            }
+            refused.into()
+        }
+        Ok(other) => other.into(),
+        Err(other) => other,
+    }
+}
+
 /// The step: `scope` is the step, `key` what it counts by (an e-mail, an address). Past `max` attempts in
 /// `window_secs`, the answer is a 429 with the seconds to wait in `Retry-After`.
 pub fn check(scope: &str, key: &str, max: u32, window_secs: u32) -> Result<()> {
@@ -315,6 +333,14 @@ mod tests {
         // Another key, and another step, are not affected.
         check(scope, "someone else", 2, 900).unwrap();
         check("another-step", "someone", 2, 900).unwrap();
+        // The design of the step can give the refusal a code and its own words; the wait stays.
+        let refusal = named(check(scope, "someone", 2, 900).unwrap_err(), Some("TROP_DE_TENTATIVES"), Some("wait a little"));
+        let http = refusal.downcast_ref::<HttpError>().unwrap();
+        assert_eq!((http.status, http.code.as_deref(), http.message.as_str()), (429, Some("TROP_DE_TENTATIVES"), "wait a little"));
+        assert!(http.retry_after.is_some());
+        let plain = named(check(scope, "someone", 2, 900).unwrap_err(), None, None);
+        assert_eq!(plain.downcast_ref::<HttpError>().unwrap().code, None);
+        assert_eq!(named(anyhow::anyhow!("something else"), Some("X"), None).to_string(), "something else");
     }
 
     /// A key no other run of the tests has used, so that a server that keeps its counters does not make them depend on each other.

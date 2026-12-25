@@ -61,6 +61,8 @@ pub fn add_service(app: &mut App, kind: ServiceKind) {
             routes: vec![],
             tables: vec![],
             dropped_tables: vec![],
+            search_indexes: vec![],
+            memory: None,
             consumers: vec![],
             jobs: vec![],
             position: at,

@@ -424,6 +424,7 @@ mod tests {
                 "runtime/src/resilience.rs",
                 "runtime/src/retry.rs",
                 "runtime/src/s3.rs",
+                "runtime/src/search.rs",
                 "runtime/src/sequence.rs",
                 "runtime/src/short_id.rs",
                 "runtime/src/time_zone.rs",
@@ -514,6 +515,109 @@ mod tests {
         assert!(!body.contains("tx.commit()"), "{body}");
         // The rows of a query are a list like any other.
         assert!(api.contains("for row in found.clone() {"));
+    }
+
+    /// A job and a consumer publish one event per element of a list, and the validator sees these publications.
+    #[test]
+    fn a_job_and_a_consumer_publish_one_event_per_element_of_a_list() {
+        let steps = |v: serde_json::Value| -> Vec<sb_model::Step> { serde_json::from_value(v).unwrap() };
+        let mut p = sample::orders();
+        p.services[0].jobs[0].steps = steps(serde_json::json!([
+            { "type": "sql", "id": "j_read", "op": "select", "table": "orders", "bind": "found",
+              "columns": ["order_id", "status"], "many": true, "into": "OrderView" },
+            { "type": "forEach", "id": "j_each", "item": "row", "list": { "kind": "path", "path": "found" }, "steps": [
+                { "type": "publish", "id": "j_tell", "topic": "orders.created", "payload": [
+                    { "field": "order_id", "value": { "kind": "path", "path": "row.order_id" } },
+                    { "field": "amount", "value": { "kind": "literal", "value": 1 } } ] } ] }
+        ]));
+        // The only publication of this service is now the one of the loop: it is still a producer that publishes.
+        p.services[0].routes[0].steps.retain(|s| !matches!(s, sb_model::Step::Publish { .. }));
+        p.services[0].rpcs.iter_mut().for_each(|r| r.steps.retain(|s| !matches!(s, sb_model::Step::Publish { .. })));
+        p.services[1].consumers[0].steps.extend(steps(serde_json::json!([
+            { "type": "forEach", "id": "c_each", "item": "item", "list": { "kind": "path", "path": "input.items" }, "steps": [
+                { "type": "publish", "id": "c_tell", "topic": "payments.completed", "payload": [
+                    { "field": "order_id", "value": { "kind": "path", "path": "input.order_id" } },
+                    { "field": "reference", "value": { "kind": "path", "path": "item" } } ] } ] }
+        ])));
+        let report = sb_model::validate(&p);
+        assert!(report.iter().all(|d| d.code != "W_PRODUCER_NEVER_PUBLISHES" && d.severity != sb_model::Severity::Error), "{report:?}");
+        let files = generate(&p).unwrap();
+        let body_of = |path: &str, head: &str| {
+            let text = file(&files, path);
+            let start = text.find(head).unwrap_or_else(|| panic!("{head} in {text}"));
+            let body = &text[start..];
+            body[..body.find("\n    }\n").unwrap()].to_string()
+        };
+        let job = body_of("services/orders/src/flows/jobs.rs", "for row in found.clone() {");
+        assert!(job.contains("eda_runtime::outbox::enqueue(&mut tx, topics::ORDERS_CREATED"), "{job}");
+        let consumer = body_of("services/payments/src/flows/consumers.rs", "for item in input.items.clone() {");
+        assert!(consumer.contains("eda_runtime::outbox::enqueue(&mut tx, topics::PAYMENTS_COMPLETED"), "{consumer}");
+    }
+
+    /// A variable that holds an object is given another object as it is: the row of a select, not `Some(row)`.
+    #[test]
+    fn an_object_variable_is_assigned_the_row_of_a_select() {
+        let steps = |v: serde_json::Value| -> Vec<sb_model::Step> { serde_json::from_value(v).unwrap() };
+        let path = |p: &str| serde_json::json!({ "kind": "path", "path": p });
+        let mut p = sample::orders();
+        p.services[0].routes[1].steps = steps(serde_json::json!([
+            { "type": "let", "id": "o_view", "name": "view", "valueType": { "kind": "message", "name": "OrderView" },
+              "optional": false, "repeated": false, "mutable": true,
+              "value": { "kind": "object", "schema": "OrderView", "fields": [
+                  { "field": "order_id", "value": { "kind": "literal", "value": "" } },
+                  { "field": "status", "value": { "kind": "literal", "value": "" } } ] } },
+            { "type": "sql", "id": "o_read", "op": "select", "table": "orders", "bind": "row", "into": "OrderView",
+              "columns": ["order_id", "status"],
+              "where": [{ "column": "order_id", "op": "eq", "value": path("input.order_id") }] },
+            { "type": "assign", "id": "o_set", "name": "view", "value": path("row") },
+            { "type": "respond", "id": "o_answer", "fields": [
+                { "field": "order_id", "value": path("view.order_id") },
+                { "field": "status", "value": path("view.status") } ] }
+        ]));
+        assert_eq!(sb_model::validate(&p), vec![]);
+        let files = generate(&p).unwrap();
+        let api = file(&files, "services/orders/src/flows/api.rs");
+        assert!(api.contains("let mut view: pb::OrderView = "), "{api}");
+        assert!(api.contains("view = row.clone();"), "{api}");
+        assert!(!api.contains("view = Some("), "{api}");
+    }
+
+    /// A select of one row with `foundBind` goes on when there is no row: the flow reads whether there was one, the row
+    /// being then the empty one. With or without a schema; and the route no longer documents the 404 of the table.
+    #[test]
+    fn a_select_with_found_bind_goes_on_without_its_row() {
+        let steps = |v: serde_json::Value| -> Vec<sb_model::Step> { serde_json::from_value(v).unwrap() };
+        let path = |p: &str| serde_json::json!({ "kind": "path", "path": p });
+        let project = |into: Option<&str>| {
+            let mut p = sample::orders();
+            p.services[0].routes[1].steps = steps(serde_json::json!([
+                { "type": "sql", "id": "f_read", "op": "select", "table": "orders", "bind": "row", "into": into,
+                  "columns": ["order_id", "status"], "foundBind": "found",
+                  "where": [{ "column": "order_id", "op": "eq", "value": path("input.order_id") }] },
+                { "type": "branch", "id": "f_if", "condition": { "kind": "compare", "left": path("found"), "op": "eq",
+                                 "right": { "kind": "literal", "value": true } },
+                  "then": [], "otherwise": [
+                    { "type": "log", "id": "f_log", "level": "info", "message": "no such order" } ] },
+                { "type": "respond", "id": "f_answer", "fields": [
+                    { "field": "order_id", "value": path("row.order_id") },
+                    { "field": "status", "value": path("row.status") } ] }
+            ]));
+            p
+        };
+        for into in [Some("OrderView"), None] {
+            let p = project(into);
+            assert_eq!(sb_model::validate(&p), vec![], "{into:?}");
+            let files = generate(&p).unwrap();
+            let api = file(&files, "services/orders/src/flows/api.rs");
+            assert!(api.contains("let (row, found) = "), "{api}");
+            assert!(api.contains("Some(row) => ("), "{api}");
+            assert!(api.contains("::default(), false),"), "{api}");
+            assert_eq!(api.contains("#[derive(Default)]"), into.is_none(), "{api}");
+            assert!(!api.contains("no row matches"), "{api}");
+            let doc = crate::openapi::openapi(&p, &p.services[0]).unwrap();
+            let answers = &doc["paths"]["/orders/{order_id}"]["get"]["responses"];
+            assert!(answers.get("404").is_none(), "{answers}");
+        }
     }
 
     #[test]
@@ -682,6 +786,14 @@ mod tests {
         let files = generate(&p).unwrap();
         let http = file(&files, "services/orders/src/transport/http.rs");
         assert!(http.contains(".map(|_| StatusCode::NO_CONTENT)"), "{name}");
+        // The handler promises what it gives: a status alone, not a status and a body.
+        let handler = http.split("async fn handle_get_order(").nth(1).unwrap();
+        let signature = handler.split('{').next().unwrap();
+        assert!(signature.contains(") -> Result<StatusCode, ApiError>"), "{signature}");
+        // A passing failure of the database is a 503 that says when to come back, and a text it cannot hold a 400.
+        assert!(http.contains("eda_runtime::resilience::passing_wait(&error)"));
+        assert!(http.contains("status: StatusCode::SERVICE_UNAVAILABLE, message, retry_after: Some(seconds)"));
+        assert!(http.contains("eda_runtime::db::unstorable(&error)"));
     }
 
     #[test]
@@ -2662,6 +2774,92 @@ mod tests {
         let plain = generate(&sample::orders()).unwrap();
         assert!(!file(&plain, "services/orders/Cargo.toml").contains("live"));
         assert!(!file(&plain, "services/orders/src/flows/rpc.rs").contains("live"));
+    }
+
+    /// The search steps: documents are queued in the transaction of the handler, a task sends them to Meilisearch, and a
+    /// search goes there with its filters as values, never as text of the filter.
+    #[test]
+    fn the_search_steps_queue_with_the_transaction_and_ask_meilisearch() {
+        let p = sb_model::sample::showcase();
+        let files = generate(&p).unwrap();
+        let api: String = files
+            .iter()
+            .filter(|f| f.path.starts_with("services/orders/src/flows/"))
+            .map(|f| f.content.as_str())
+            .collect();
+        assert!(api.contains("eda_runtime::search::put(&mut tx, \"products\", \"id\", &input).await?;"), "{api}");
+        assert!(api.contains("eda_runtime::search::delete(&mut tx, \"products\", &input.id).await?;"), "{api}");
+        assert!(
+            api.contains("let (found, total): (Vec<pb::ProductDoc>, i64) = eda_runtime::search::query(eda_runtime::search::Query { index: \"products\", text: &input.q, filters: &[(\"shop\", serde_json::json!(input.shop.clone()))], sort: Some((\"price\", false)), limit: i64::from(20), offset: 0 }).await?;"),
+            "{api}"
+        );
+        // The service turns the feature on, checks its address, creates the queue and starts the task with its indexes.
+        assert!(file(&files, "services/orders/Cargo.toml").contains("\"search\""));
+        assert!(file(&files, "services/orders/src/app/config.rs").contains("eda_runtime::search::check_config()?;"));
+        assert!(file(&files, "services/orders/src/app/schema.rs").contains("eda_runtime::search::CREATE_TABLE,"));
+        let main = file(&files, "services/orders/src/main.rs");
+        assert!(
+            main.contains("tokio::spawn(eda_runtime::search::relay(ctx.db.clone(), &[eda_runtime::search::Index { name: \"products\", key: \"id\", searchable: &[\"name\", \"description\"], filterable: &[\"shop\"], sortable: &[\"price\"] }]));"),
+            "{main}"
+        );
+        // The stack holds the server, and only the service that searches is told where it is.
+        let base = file(&files, "docker-compose.yml");
+        assert!(base.contains("meilisearch:") && base.contains("127.0.0.1:7700:7700"), "{base}");
+        let pods = crate::pods::files(&p);
+        let compose = file(&pods, "docker-compose.override.yml");
+        assert!(compose.contains("meilisearch:") && compose.contains("meili-data:/meili_data"), "{compose}");
+        assert!(compose.contains("MEILI_URL: \"http://meilisearch:7700\""));
+        assert!(compose.contains("meilisearch: { condition: service_started }"));
+        // A project without a search step has none of it.
+        let plain = generate(&sample::orders()).unwrap();
+        assert!(!file(&plain, "docker-compose.yml").contains("meili"));
+        assert!(!file(&crate::pods::files(&sample::orders()), "docker-compose.override.yml").contains("meili"));
+        assert!(!file(&plain, "services/orders/Cargo.toml").contains("\"search\""));
+    }
+
+    #[test]
+    fn a_rate_limit_answers_with_the_code_and_the_words_of_its_step() {
+        let mut p = sample::orders();
+        for step in &mut p.services[0].routes[0].steps {
+            if let sb_model::Step::RateLimit { code, message, .. } = step {
+                *code = Some("TROP_DE_TENTATIVES".into());
+                *message = Some("wait a little".into());
+            }
+        }
+        assert_eq!(sb_model::validate(&p), vec![]);
+        let files = generate(&p).unwrap();
+        let flat = file(&files, "services/orders/src/flows/api.rs");
+        assert!(
+            flat.contains(
+                "eda_runtime::rate_limit::check(\"h8\", &\"place_order\".to_string(), 100, 60).map_err(|e| eda_runtime::rate_limit::named(e, Some(\"TROP_DE_TENTATIVES\"), Some(\"wait a little\")))?;"
+            ),
+            "{flat}"
+        );
+        // Names made of the ids of an include and of its step are not snake case: no warning for them.
+        assert!(flat.contains("#![allow(unused, unreachable_code, non_snake_case, clippy::all)]"));
+        let doc = file(&files, "services/orders/openapi.json");
+        assert!(doc.contains("wait a little (code `TROP_DE_TENTATIVES`)"), "{doc}");
+    }
+
+    #[test]
+    fn a_respond_can_answer_no_content_whatever_the_status_of_its_route() {
+        let mut p = sample::orders();
+        let mut found = 0;
+        if let Some(sb_model::Step::Respond { status, fields, .. }) =
+            p.services[0].routes[0].steps.last_mut()
+        {
+            *status = Some(204);
+            fields.clear();
+            found += 1;
+        }
+        assert_eq!(found, 1, "the first route of the sample ends with a respond");
+        assert_eq!(sb_model::validate(&p), vec![]);
+        let files = generate(&p).unwrap();
+        let flat = file(&files, "services/orders/src/flows/api.rs");
+        assert!(flat.contains("eda_runtime::http::Reply::new(reply).status(204)"), "{flat}");
+        // The transport sends a 204 without a body.
+        let http = file(&files, "services/orders/src/transport/http.rs");
+        assert!(http.contains("if status == StatusCode::NO_CONTENT { status.into_response() }"));
     }
 
     #[test]

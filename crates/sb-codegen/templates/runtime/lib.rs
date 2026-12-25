@@ -26,6 +26,8 @@ pub mod api_key;
 pub mod audit;
 #[cfg(feature = "cache")]
 pub mod cache;
+#[cfg(feature = "search")]
+pub mod search;
 pub mod challenge;
 pub mod logic;
 #[cfg(feature = "live")]

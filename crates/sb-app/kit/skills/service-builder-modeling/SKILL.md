@@ -62,10 +62,11 @@ Each step has a `type` and an `id` unique in the project. The families:
 | Need | Steps |
 |---|---|
 | Flow | `let`, `assign`, `append`, `branch`, `forEach`, `include`, `respond`, `fail`, `log` |
-| Data | `sql` (select, count, aggregate, insert, update, upsert, delete on a table of the service, in the handler's transaction) |
+| Data | `sql` (select, count, aggregate, insert, update, upsert, delete on a table of the service, in the handler's transaction). A select of one row that may not exist: `"foundBind": "found"` (a `bool`; the row is then the empty one) instead of the 404 or `missing` |
 | Events and calls | `publish`, `callRpc`, `httpCall` (an external API; with `service`, one of the project over HTTP: `"service": "Mta", "baseUrlEnv": "MTA_HTTP_URL"` for the `/mailboxes` of a mail service) |
 | Real time | `publishLive`, `liveGrants`, `sessionTrace`, `sessionRevoke` |
 | Cache | `cacheGet`, `cacheSet`, `cacheUpdate`, `cacheDelete` |
+| Full-text search (Meilisearch) | `searchPut`, `searchDelete` (queued in the handler's transaction, sent after the commit), `searchQuery` (typo-tolerant, `filters` on filterable fields, `sort`, `limit`, `bind` = list of the schema, `totalBind`). The index is declared on the service: `"searchIndexes": [{ "name": "products", "schema": "ProductDoc", "key": "id", "searchable": ["name"], "filterable": ["tenant_id"], "sortable": ["price"] }]`. Always filter on the tenant |
 | Protection | `rateLimit`, `verifyChallenge`, `verifyHmac`, `requirePermission`, `checkQuota`, `meter`, `flag` |
 | Passwords and tokens | `hashPassword`, `verifyPassword`, `passwordStrength`, `randomToken`, `sha256`, `signJwt`, `verifyJwt`, `jwks`, `refreshRotate`, `refreshRevoke` |
 | API keys | `apiKeyCreate`, `apiKeyVerify`, `apiKeyRevoke` |

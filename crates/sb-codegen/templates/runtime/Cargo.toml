@@ -46,6 +46,8 @@ live = ["dep:redis"]
 shared-limit = ["dep:redis"]
 # The cache steps (`cacheGet`, `cacheSet`, `cacheUpdate`, `cacheDelete`) keep their objects there too.
 cache = ["dep:redis"]
+# The search steps (`searchPut`, `searchDelete`, `searchQuery`) talk to Meilisearch over HTTP.
+search = ["dep:reqwest"]
 # Judging a password (`passwordStrength`) brings the estimator and, for the check against known breaches, the HTTP client in.
 password-strength = ["dep:zxcvbn", "dep:reqwest"]
 # Cleaning an HTML text (`sanitizeHtml`) brings the HTML parser in: only the services that use it build it.

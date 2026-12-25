@@ -336,6 +336,22 @@ impl Player<'_> {
                 Some(a) => a.clone(),
             },
             Func::ListLength => json!(v.first().and_then(Value::as_array).map_or(0, Vec::len)),
+            Func::At => match (v.first().and_then(Value::as_array), int(1)) {
+                (Some(list), Some(i)) => usize::try_from(i)
+                    .ok()
+                    .and_then(|i| list.get(i).cloned())
+                    .unwrap_or(Value::Null),
+                _ => unknown(),
+            },
+            Func::PadLeft => {
+                let (text, pad) = (s(0), s(2));
+                let missing = usize::try_from(int(1).unwrap_or(0))
+                    .unwrap_or(0)
+                    .min(10_000)
+                    .saturating_sub(text.chars().count());
+                let before: String = pad.chars().take(1).cycle().take(missing).collect();
+                json!(format!("{before}{text}"))
+            }
             Func::FormatNumber => match f(0) {
                 Some(x) => json!(format_number(x, int(1).unwrap_or(2), &s(2))),
                 None => unknown(),

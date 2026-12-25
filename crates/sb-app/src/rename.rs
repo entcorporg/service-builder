@@ -179,6 +179,22 @@ fn handlers(
         )
 }
 
+/// The search steps of `service` that name the index `from` name `to` (the index itself is renamed by the caller).
+pub fn search_index(service: &mut sb_model::Service, from: &str, to: &str) {
+    let rename = |steps: &mut Vec<Step>| {
+        rewrite(steps, |o| {
+            if matches!(kind(o), "searchPut" | "searchDelete" | "searchQuery") {
+                set_if(o, "index", from, to);
+            }
+        });
+    };
+    service.rpcs.iter_mut().for_each(|r| rename(&mut r.steps));
+    service.routes.iter_mut().for_each(|r| rename(&mut r.steps));
+    service.consumers.iter_mut().for_each(|c| rename(&mut c.steps));
+    service.jobs.iter_mut().for_each(|j| rename(&mut j.steps));
+    service.fragments.iter_mut().for_each(|f| rename(&mut f.steps));
+}
+
 pub fn message(p: &mut Project, from: &str, to: &str) {
     for m in &mut p.messages {
         if m.name == from {
@@ -198,6 +214,11 @@ pub fn message(p: &mut Project, from: &str, to: &str) {
         }
     }
     for s in &mut p.services {
+        for index in &mut s.search_indexes {
+            if index.schema == from {
+                index.schema = to.into();
+            }
+        }
         for r in &mut s.rpcs {
             if r.request == from {
                 r.request = to.into();
@@ -892,6 +913,7 @@ pub fn drop_column(p: &mut Project, service: &str, table: &str, name: &str) {
             }
             t.uniques.retain(|u| !u.columns.iter().any(|c| c == name));
             t.indexes.retain(|i| !i.columns.iter().any(|c| c == name));
+            // (the dropped column takes them along in the database: no need to list them as dropped)
             t.foreign_keys
                 .retain(|f| !f.columns.iter().any(|c| c == name));
             if t.tenant_column.as_deref() == Some(name) {

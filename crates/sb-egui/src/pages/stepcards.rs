@@ -72,6 +72,9 @@ pub fn title(kind: &str) -> &'static str {
         "cacheSet" => "Écrire en cache",
         "cacheUpdate" => "Modifier un objet en cache",
         "cacheDelete" => "Purger du cache",
+        "searchPut" => "Indexer un document (recherche)",
+        "searchDelete" => "Retirer un document de la recherche",
+        "searchQuery" => "Rechercher (plein texte)",
         "hashPassword" => "Hacher un mot de passe",
         "verifyPassword" => "Vérifier un mot de passe",
         "randomToken" => "Jeton aléatoire",
@@ -110,6 +113,7 @@ fn tone(kind: &str) -> (Color32, u8, Color32) {
         "rateLimit" | "meter" | "checkQuota" | "verifyChallenge" => (0xff8c5a, 41, 0xff9c6e),
         "nextNumber" | "audit" | "auditRead" | "flag" => (0x3ecf8e, 43, 0x3ecf8e),
         "cacheGet" | "cacheSet" | "cacheUpdate" | "cacheDelete" => (0x56b6ff, 41, 0x7cc8ff),
+        "searchPut" | "searchDelete" | "searchQuery" => (0xff5caa, 41, 0xff7fbd),
         "code" => (0x78dcff, 38, 0x7fdcff),
         "imageSniff" | "objectPut" | "objectGet" | "objectDelete" | "objectPresignGet"
         | "objectPresignPut" => (0x4ecdc4, 38, 0x4ecdc4),
@@ -175,6 +179,9 @@ fn summary(step: &Step, kind: &str) -> String {
             format!("{} de {}", names.join(", "), get("key"))
         }
         "cacheDelete" => get("key"),
+        "searchPut" => format!("{} dans {}", get("value"), get("index")),
+        "searchDelete" => format!("{} de {}", get("document"), get("index")),
+        "searchQuery" => format!("{} dans {}, vers {}", get("query"), get("index"), get("bind")),
         "refreshRotate" => {
             if get("token").is_empty() {
                 format!(
@@ -873,7 +880,7 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
 }
 
 /// The blocks that can be added, in the order of the web version.
-const ORDER: [&str; 68] = [
+const ORDER: [&str; 71] = [
     "publish",
     "publishLive",
     "liveGrants",
@@ -936,6 +943,9 @@ const ORDER: [&str; 68] = [
     "cacheSet",
     "cacheUpdate",
     "cacheDelete",
+    "searchPut",
+    "searchDelete",
+    "searchQuery",
     "hashPassword",
     "verifyPassword",
     "randomToken",
@@ -1087,6 +1097,15 @@ fn hint(kind: &str) -> &'static str {
         }
         "cacheDelete" => {
             "Purge un objet du cache (invalidation) : la lecture suivante le reprend en base. Après le commit"
+        }
+        "searchPut" => {
+            "Garde un document dans un index de recherche du service (Meilisearch) ; remplace celui de même clé. Mis en file dans la transaction, envoyé après le commit, même si Meilisearch est absent un moment"
+        }
+        "searchDelete" => {
+            "Retire un document d’un index de recherche, par sa clé. Mis en file dans la transaction, comme l’indexation"
+        }
+        "searchQuery" => {
+            "Cherche dans un index : les documents qui correspondent au texte (fautes de frappe tolérées, le meilleur d’abord), filtrés sur des champs « filterable ». Filtrez toujours sur le tenant. Meilisearch absent : 503"
         }
         "refreshRevoke" => {
             "Déconnexion : révoque toute la famille du jeton présenté. Sans erreur si le jeton est inconnu, expiré ou déjà révoqué ; avec un sujet, seulement ses propres familles"

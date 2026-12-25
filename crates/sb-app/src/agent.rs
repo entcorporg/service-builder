@@ -973,6 +973,9 @@ mod tests {
             "cacheSet",
             "cacheUpdate",
             "cacheDelete",
+            "searchPut",
+            "searchDelete",
+            "searchQuery",
         ] {
             assert!(text.contains(&format!("\"type\": \"{kind}\"")), "{kind}");
         }

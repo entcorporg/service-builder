@@ -63,6 +63,20 @@ pub fn conflict(error: &anyhow::Error) -> Option<HttpError> {
     })
 }
 
+/// The code of the 400 answered for a text the database cannot hold.
+pub const UNSTORABLE: &str = "TEXTE_INVALIDE";
+
+/// What is answered for a value PostgreSQL cannot store, whatever the flow: a NUL character in a text (22021) or in a
+/// json (22P05). The request is wrong; nothing of the database is in the answer. `None` for any other error.
+pub fn unstorable(error: &anyhow::Error) -> Option<HttpError> {
+    let refused = error
+        .chain()
+        .find_map(|e| e.downcast_ref::<sqlx::Error>())?
+        .as_database_error()?;
+    matches!(refused.code()?.as_ref(), "22021" | "22P05")
+        .then(|| HttpError::new(400, "a text holds a character that cannot be stored").with_code(UNSTORABLE))
+}
+
 pub fn already_used() -> HttpError {
     HttpError::conflict("this value is already used").with_code(ALREADY_USED)
 }
@@ -123,6 +137,17 @@ mod tests {
 
     fn refused(code: &'static str) -> sqlx::Error {
         sqlx::Error::Database(Box::new(Refused(code)))
+    }
+
+    #[test]
+    fn a_text_the_database_cannot_hold_is_a_400_and_nothing_else_is() {
+        for code in ["22021", "22P05"] {
+            let told = unstorable(&anyhow::Error::from(refused(code)).context("insert")).unwrap();
+            assert_eq!((told.status, told.code.as_deref()), (400, Some(UNSTORABLE)));
+            assert!(refusal(&anyhow::Error::from(refused(code))).is_none());
+        }
+        assert!(unstorable(&anyhow::Error::from(refused("23505"))).is_none());
+        assert!(unstorable(&anyhow::anyhow!("anything else")).is_none());
     }
 
     #[test]

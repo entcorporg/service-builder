@@ -37,6 +37,7 @@ const RUNTIME: &[&str] = &[
     "OUTBOX_MAX_ATTEMPTS",
     "DATABASE_MAX_CONNECTIONS",
     "DATABASE_READ_RESERVED_CONNECTIONS",
+    "DATABASE_ACQUIRE_TIMEOUT_MS",
     "LIMIT_WAIT_MS",
     "LIMIT_MAX_WAITING",
     "JWKS_PUBLISH_EVERY_SECS",
@@ -62,11 +63,20 @@ const GRAPHQL: &[&str] = &[
     "GRAPHQL_MAX_COMPLEXITY",
 ];
 const METRICS: &[&str] = &["METRICS_PORT", "METRICS_TOKEN", "METRICS_ALLOW_OPEN"];
+/// What a service that has a search step reads: where Meilisearch is, its key, and what is put before the names of its indexes.
+const SEARCH: &[&str] = &[
+    "MEILI_URL",
+    "MEILI_MASTER_KEY",
+    "MEILI_API_KEY",
+    "MEILI_INDEX_PREFIX",
+];
 const OTLP: &[&str] = &[
     "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
     "OTEL_EXPORTER_OTLP_ENDPOINT",
     "OTEL_EXPORTER_OTLP_HEADERS",
     "OTEL_METRIC_EXPORT_INTERVAL",
+    "OTEL_SERVICE_NAME",
+    "OTEL_RESOURCE_ATTRIBUTES",
 ];
 const LOKI: &[&str] = &["LOKI_URL", "LOKI_TENANT", "LOKI_AUTH", "LOKI_PUSH_EVERY_MS"];
 const MTA: &[&str] = &[
@@ -131,6 +141,9 @@ pub fn read_by(project: &Project, service: &Service, file: &EnvFile) -> BTreeSet
             }
             if service.uses_key_value() || crate::service::uses_live(service) {
                 add(&["DRAGONFLY_URL"]);
+            }
+            if service.uses_search() {
+                add(SEARCH);
             }
             if let Some(challenge) = &service.challenge {
                 add(&[&challenge.key_env]);
@@ -270,7 +283,7 @@ mod tests {
         }
         // The runtime: each variable is in one of the lists.
         let known: BTreeSet<&str> = [
-            ANY, RUNTIME, PASSKEYS, OBJECTS, GRAPHQL, METRICS, OTLP, LOKI,
+            ANY, RUNTIME, PASSKEYS, OBJECTS, GRAPHQL, METRICS, OTLP, LOKI, SEARCH,
         ]
         .concat()
         .into_iter()

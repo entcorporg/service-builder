@@ -102,8 +102,14 @@ fn bind(project: &Project, scope: &mut BTreeMap<String, Ty>, step: &Step) {
     {
         scope.insert(var.into(), scalar("string"));
     }
-    // Whether the cache held the object that `bind` receives.
-    if kind == "cacheGet"
+    // How many documents a search matches comes apart from the documents that `bind` holds.
+    if kind == "searchQuery"
+        && let Some(var) = text("totalBind")
+    {
+        scope.insert(var.into(), scalar("int64"));
+    }
+    // Whether the cache held the object (or the table the row) that `bind` receives.
+    if matches!(kind, "cacheGet" | "sql")
         && let Some(var) = text("foundBind")
     {
         scope.insert(var.into(), scalar("bool"));
@@ -135,6 +141,17 @@ fn bind(project: &Project, scope: &mut BTreeMap<String, Ty>, step: &Step) {
         // The file, in base64. (`pdfDocument` names a document, which is not a value: nothing reads it.)
         "pdfRender" => scalar("string"),
         "verifyJwt" | "cacheGet" => message(text("schema").unwrap_or_default()),
+        // The documents found: a list of the schema of the index.
+        "searchQuery" => {
+            let index = text("index").unwrap_or_default();
+            let Some(found) = project.services.iter().find_map(|s| s.search_index(index)) else {
+                return;
+            };
+            Ty {
+                repeated: true,
+                ..message(&found.schema)
+            }
+        }
         "totpGenerate" => message("TotpSetup"),
         "recoveryCodes" => Ty {
             repeated: true,

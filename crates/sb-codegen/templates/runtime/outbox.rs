@@ -129,8 +129,25 @@ fn read_reserved(value: Option<String>, pool: u32) -> Result<u32> {
     }
 }
 
-/// How long a transaction waits for its place, then for its connection.
-const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The variable that says how long a transaction waits for its place, then for its connection, in milliseconds.
+const ACQUIRE_TIMEOUT_MS: &str = "DATABASE_ACQUIRE_TIMEOUT_MS";
+
+fn acquire_wait(value: Option<String>) -> Result<Duration> {
+    match value.as_deref().map(str::trim) {
+        None | Some("") => Ok(Duration::from_secs(5)),
+        Some(text) => match text.parse() {
+            Ok(ms) if ms > 0 => Ok(Duration::from_millis(ms)),
+            _ => anyhow::bail!("{ACQUIRE_TIMEOUT_MS} must be a number of milliseconds, 1 or more: `{text}`"),
+        },
+    }
+}
+
+/// The wait of this instance, read once by [`connect`]; 5 seconds until then.
+static ACQUIRE_TIMEOUT: OnceLock<Duration> = OnceLock::new();
+
+fn acquire_timeout() -> Duration {
+    ACQUIRE_TIMEOUT.get().copied().unwrap_or(Duration::from_secs(5))
+}
 
 /// The places of the transactions that write: the pool, less what is reserved to the reads.
 static WRITERS: OnceLock<Semaphore> = OnceLock::new();
@@ -150,7 +167,7 @@ pub async fn write_place() -> Result<WritePlace, sqlx::Error> {
 }
 
 async fn place_in(places: &Semaphore) -> Result<SemaphorePermit<'_>, sqlx::Error> {
-    match tokio::time::timeout(ACQUIRE_TIMEOUT, places.acquire()).await {
+    match tokio::time::timeout(acquire_timeout(), places.acquire()).await {
         Ok(place) => place.map_err(|_| sqlx::Error::PoolClosed),
         Err(_) => Err(sqlx::Error::PoolTimedOut),
     }
@@ -162,13 +179,15 @@ pub async fn connect(url: &str) -> Result<PgPool> {
     let options: PgConnectOptions = url.parse().context("invalid database URL")?;
     let size = pool_size(std::env::var(POOL_SIZE).ok())?;
     let reserved = read_reserved(std::env::var(READ_RESERVED).ok(), size)?;
+    let wait = acquire_wait(std::env::var(ACQUIRE_TIMEOUT_MS).ok())?;
+    let _ = ACQUIRE_TIMEOUT.set(wait);
     let mut attempt = 0;
     let mut created = false;
     loop {
         attempt += 1;
         let pool = PgPoolOptions::new()
             .max_connections(size)
-            .acquire_timeout(ACQUIRE_TIMEOUT)
+            .acquire_timeout(wait)
             .connect_with(options.clone())
             .await;
         match pool {
@@ -519,7 +538,8 @@ async fn park(producer: &Producer, event: &Event, attempts: u32, error: &str, tr
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, by_key, place_in, pool_size, read_reserved};
+    use super::{Event, acquire_wait, by_key, place_in, pool_size, read_reserved};
+    use std::time::Duration;
     use tokio::sync::Semaphore;
 
     #[test]
@@ -529,6 +549,15 @@ mod tests {
         assert_eq!(pool_size(Some(" 40 ".into())).unwrap(), 40);
         assert!(pool_size(Some("0".into())).is_err());
         assert!(pool_size(Some("many".into())).is_err());
+    }
+
+    #[test]
+    fn a_connection_is_waited_for_5_seconds_unless_the_environment_says_otherwise() {
+        assert_eq!(acquire_wait(None).unwrap(), Duration::from_secs(5));
+        assert_eq!(acquire_wait(Some(String::new())).unwrap(), Duration::from_secs(5));
+        assert_eq!(acquire_wait(Some(" 1500 ".into())).unwrap(), Duration::from_millis(1500));
+        assert!(acquire_wait(Some("0".into())).is_err());
+        assert!(acquire_wait(Some("5s".into())).is_err());
     }
 
     #[test]

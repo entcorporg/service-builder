@@ -335,6 +335,15 @@ pub fn execute(args: &[&str], stdin: &mut dyn Read) -> Result<Done, String> {
         Ok(done)
     };
 
+    // `sb <command> --help` says how the command is used and does nothing else: a flag is never
+    // taken for a title, a file or an identifier.
+    if let [name, rest @ ..] = args.as_slice()
+        && rest.iter().any(|a| matches!(*a, "--help" | "-h"))
+        && let Some(c) = COMMANDS.iter().find(|c| c.name == *name)
+    {
+        return out(format!("usage: sb {} {}\n{}", c.name, c.args, c.about));
+    }
+
     match args.as_slice() {
         [] | ["help" | "--help" | "-h"] => out(usage()),
 
@@ -839,6 +848,16 @@ mod tests {
                 .contains("suggestions")
         );
         assert!(f.run(&["report"]).unwrap_err().contains("usage"));
+
+        // Asking a command for its help prints the usage and files nothing.
+        for flag in ["--help", "-h"] {
+            let help = f.run(&["report", flag]).unwrap();
+            assert!(help.out.starts_with("usage: sb report"), "{}", help.out);
+            assert!(help.err.is_empty());
+        }
+        assert_eq!(feedback::load(&f.file).unwrap().reports.len(), 2);
+        let help = f.run(&["patch", "--help"]).unwrap();
+        assert!(help.out.starts_with("usage: sb patch"), "{}", help.out);
     }
 
     #[test]

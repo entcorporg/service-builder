@@ -32,6 +32,13 @@ pub fn check(project: &Project) -> Vec<Diagnostic> {
                 &mut out,
             );
         }
+        for (ji, j) in s.jobs.iter().enumerate() {
+            steps(
+                &format!("/services/{si}/jobs/{ji}/steps"),
+                &j.steps,
+                &mut out,
+            );
+        }
         for (fi, f) in s.fragments.iter().enumerate() {
             steps(
                 &format!("/services/{si}/fragments/{fi}/steps"),
@@ -176,6 +183,23 @@ fn steps(base: &str, list: &[Step], out: &mut Vec<Diagnostic>) {
             }
             Step::CacheGet { key, .. } | Step::CacheDelete { key, .. } => {
                 expr(key, &format!("{path}/key"), out)
+            }
+            Step::SearchPut { value, .. } => expr(value, &format!("{path}/value"), out),
+            Step::SearchDelete { document, .. } => expr(document, &format!("{path}/document"), out),
+            Step::SearchQuery {
+                query,
+                filters,
+                limit,
+                offset,
+                ..
+            } => {
+                expr(query, &format!("{path}/query"), out);
+                assignments(filters, &format!("{path}/filters"), out);
+                for (e, name) in [(limit, "limit"), (offset, "offset")] {
+                    if let Some(e) = e {
+                        expr(e, &format!("{path}/{name}"), out);
+                    }
+                }
             }
             Step::CacheSet { key, value, .. } => {
                 expr(key, &format!("{path}/key"), out);
@@ -594,10 +618,21 @@ mod tests {
             code: "let a = ;".into(),
             metric: None,
         });
+        // The steps of a job are read like the others.
+        p.services[0].jobs.push(sb_model::Job {
+            name: "sweeper".into(),
+            every_secs: 60,
+            steps: vec![Step::Code {
+                id: "j".into(),
+                code: "let b = (;".into(),
+                metric: None,
+            }],
+        });
         let d = check(&p);
-        assert_eq!(d.len(), 2);
+        assert_eq!(d.len(), 3, "{d:?}");
         assert_eq!(d[0].path, "/services/0/rpcs/0/steps/0/value");
-        assert_eq!(d[1].path, "/services/1/consumers/0/steps/2/code");
+        assert_eq!(d[1].path, "/services/0/jobs/1/steps/0/code");
+        assert_eq!(d[2].path, "/services/1/consumers/0/steps/2/code");
         assert!(d.iter().all(|d| d.code == "E_RUST_SYNTAX"));
     }
 }

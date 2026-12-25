@@ -55,7 +55,7 @@ vérité : le canvas, l'inspecteur et le code généré en sont des vues.
   Un producteur sans étape *Publier* donne un avertissement. Les projets enregistrés avant (`schemaVersion` 1) sont
   migrés à l'ouverture : tout service qui publiait sur un topic en devient producteur.
 - **Services** : des RPC (gRPC), des routes HTTP, des consumers (Kafka) et des tâches planifiées. Chacun contient une **liste d'étapes**.
-- **Étapes** : `log`, `let`, `publish`, `publishLive`, `liveGrants`, `sessionTrace`, `sessionRevoke`, `callRpc`, `include` (rejoue un fragment du service), `branch` (étapes imbriquées), `forEach` (une boucle, étapes imbriquées), `respond`, `fail`, `requirePermission` (403 si la liste de permissions du jeton ne contient pas la permission), `rateLimit`, `checkQuota`, `verifyChallenge`, `passwordStrength`, `apiKeyVerify`, `apiKeyRevoke`, `refreshRotate`, `refreshRevoke` et `verifyHmac` (routes HTTP), `cacheGet`, `cacheSet`, `cacheUpdate`, `cacheDelete`, `meter`, `nextNumber`, `audit`, `auditRead`, `flag`, `apiKeyCreate`, `sql`, `httpCall`, `hashPassword`, `verifyPassword`, `randomToken`, `sha256`, `encrypt`, `decrypt`, `signJwt`, `verifyJwt`, `jwks`, `pdfDocument`, `pdfText`, `pdfColumns`, `pdfTable`, `pdfFields`, `pdfImage`, `pdfSeparator`, `pdfRender` (voir [Documents PDF](#documents-pdf)), `code`.
+- **Étapes** : `log`, `let`, `publish`, `publishLive`, `liveGrants`, `sessionTrace`, `sessionRevoke`, `callRpc`, `include` (rejoue un fragment du service), `branch` (étapes imbriquées), `forEach` (une boucle, étapes imbriquées), `respond`, `fail`, `requirePermission` (403 si la liste de permissions du jeton ne contient pas la permission), `rateLimit`, `checkQuota`, `verifyChallenge`, `passwordStrength`, `apiKeyVerify`, `apiKeyRevoke`, `refreshRotate`, `refreshRevoke` et `verifyHmac` (routes HTTP), `cacheGet`, `cacheSet`, `cacheUpdate`, `cacheDelete`, `searchPut`, `searchDelete`, `searchQuery`, `meter`, `nextNumber`, `audit`, `auditRead`, `flag`, `apiKeyCreate`, `sql`, `httpCall`, `hashPassword`, `verifyPassword`, `randomToken`, `sha256`, `encrypt`, `decrypt`, `signJwt`, `verifyJwt`, `jwks`, `pdfDocument`, `pdfText`, `pdfColumns`, `pdfTable`, `pdfFields`, `pdfImage`, `pdfSeparator`, `pdfRender` (voir [Documents PDF](#documents-pdf)), `code`.
   Une liste d'étapes est un arbre (pas un graphe arbitraire) : cela se génère en Rust structuré et s'édite comme
   une pile de blocs, comme dans un page builder.
 
@@ -99,6 +99,13 @@ la validation et la génération.
     `toInt32`, `toInt64`, `toDouble`, `toText` ; `parseInt64` et `parseDouble` donnent un nombre **optionnel**
     (absent si le texte n'en est pas un). Aucune conversion n'est implicite ;
   - valeurs : `default(optionnel, repli)` (le repli a le type de la valeur), `newUuid`, `listLength` (int64) ;
+  - booléens : `eq`, `ne`, `lt`, `lte`, `gt`, `gte` comparent deux valeurs simples du même type et rendent un bool (pour
+    remplir un champ bool sans `branch` : `gt(total, 0)`) ; un littéral prend le type de l'autre côté ; une valeur
+    optionnelle passe d'abord par `default`. `and(a, b, …)`, `or(a, b, …)` et `not(a)` les combinent ;
+  - listes : `at(liste, index)` donne l'élément d'une liste de valeurs simples (le premier est 0), **absent** si la liste est
+    plus courte : `default(at(split(nom, " "), 0), "")`. Les objets d'une liste se lisent avec `forEach` ;
+  - `padLeft(texte, longueur, caractère)` complète à gauche sans jamais couper : `padLeft(toText(n), 4, "0")` donne `0042`
+    (un numéro `FA-2026-0042` s'écrit avec `concat`) ;
   - écriture des nombres : `formatNumber(nombre, décimales, langue)` donne le texte qu'une personne lit, avec 0 à 6
     décimales (arrondi au plus proche) et les milliers groupés à la façon de la langue (`formatNumber(1234.5, 2, "fr")` :
     `1 234,50`, avec une espace insécable ; `"en"` : `1,234.50` ; `"de"` : `1.234,50` ; une langue inconnue s'écrit comme
@@ -417,6 +424,33 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
   le même handler écrit sans rien vérifier. La durée de vie reste le plus long qu'un lecteur puisse voir un objet ancien. Pendant
   un déploiement, une instance de l'ancienne version purge sans poser de marque. Un succès du cache répond sans ouvrir de
   transaction (voir « Persistance et outbox »).
+- **Recherche plein texte (Meilisearch)** : un service déclare ses index dans `searchIndexes`, chacun
+  `{ name, schema, key, searchable, filterable, sortable }` : le schéma d'API d'un document, le champ qui l'identifie (texte,
+  uuid ou entier, jamais optionnel), les champs cherchés (du plus important au moins important ; vide : tous), ceux qu'une
+  recherche peut filtrer et ceux par lesquels elle peut trier. Trois étapes les nomment, dans tous les handlers :
+  - `searchPut { index, value }` garde un document (un objet du schéma) ; celui de même clé est remplacé ;
+  - `searchDelete { index, document }` retire le document de cette clé ;
+  - `searchQuery { index, query, filters, sort, descending, limit, offset, bind, totalBind }` cherche : `bind` reçoit la liste
+    des documents (le meilleur d'abord, fautes de frappe tolérées, ou triés par `sort`), `totalBind` (un `int64`) le nombre de
+    documents qui correspondent, tel que Meilisearch l'estime. `filters` compare des champs `filterable` à des valeurs
+    (égalité, toutes vraies) : une valeur ne peut pas changer le sens du filtre. `limit` vaut 20 par défaut, 100 au plus.
+    Filtrez toujours sur le locataire : un index est partagé par tous.
+
+  Les écritures passent par une file : `searchPut` et `searchDelete` écrivent une ligne de la table `search_queue` (réservée)
+  dans la transaction du handler, et une tâche du service les envoie à Meilisearch après le commit, dans l'ordre, par lots.
+  Un handler qui échoue n'indexe donc rien, et Meilisearch absent ne fait que retarder l'envoi (un document refusé pour de
+  bon, 400 ou 413, est journalisé et écarté). Un seul réplica relaie à la fois (verrou consultatif) ; la livraison est « au
+  moins une fois », sans effet puisqu'un document remplace celui de même clé. La recherche, elle, est vue un court instant
+  après l'écriture. Au démarrage, puis après chaque panne, la tâche crée les index et leur donne leurs champs : un
+  Meilisearch revenu vide est reconfiguré, mais ses documents sont à réindexer par le projet (une tâche qui relit la table
+  et fait un `searchPut` par ligne). `searchQuery` interroge Meilisearch directement, sans transaction : injoignable, la
+  route répond 503 `RECHERCHE_INDISPONIBLE` avec `Retry-After`.
+  Environnement : `MEILI_URL` (défaut `http://localhost:7700`, exigée en production), `MEILI_MASTER_KEY` ou `MEILI_API_KEY`
+  (la clé, si le serveur en a une), `MEILI_INDEX_PREFIX` (devant le nom de chaque index : plusieurs environnements sur un
+  même serveur). Le générateur ajoute Meilisearch à la pile (`docker-compose.yml`, et la pile des pods) pour tout projet
+  qui a une de ces étapes. Codes : `E_SEARCH_INDEX_NAME`, `E_SEARCH_SCHEMA`, `E_SEARCH_KEY`, `E_SEARCH_FIELD`,
+  `E_SEARCH_INDEX`, `E_SEARCH_FILTER`, `E_SEARCH_SORT`. L'exemple complet (`sb showcase`) a un catalogue : `PUT /catalog`
+  et `GET /catalog/search`.
 - **Compter une consommation et poser un quota** : les étapes `meter` et `checkQuota` comptent un usage par locataire et par
   période, dans la base du service. Chaque usage est une ligne de `usage_events` (`meter`, `tenant`, `amount`, `idempotency_key`,
   `occurred_at`), écrite **dans la transaction du handler** : l'usage et ce qu'il paie sont validés ensemble ou pas du tout. Une
@@ -590,6 +624,10 @@ d'étapes, exactement comme un RPC (y compris *Publier* : l'événement passe pa
     vraiment la mémoire : `hashPassword` (inscription, changement de mot de passe) et `verifyPassword` (connexion) dans le
     groupe `argon2` à 4 places ne font jamais plus de 4 hachages à eux tous, soit 76 Mio. Sans groupe, l'étape a ses places
     à elle. Un groupe sans `maxConcurrent` est refusé.
+  - Dans la pile générée, l'image règle l'allocateur de la glibc (`MALLOC_ARENA_MAX=2`, seuils `mmap` et `trim` à 128 Kio) :
+    la mémoire d'un hachage est rendue au système au lieu de rester dans l'arène de son thread, sans quoi quelques
+    connexions à la suite dépassent le plafond du conteneur. Ce plafond est celui de tous les services
+    (`pods.serviceMemory`, 160m), ou celui du service : `"memory": "320m"` sur le service (`E_PODS_MEMORY`).
   - Pour `pdfDocument`, la place est tenue **tant que le document vit** (jusqu'à la fin du flux où il est commencé), pas
     seulement pendant `pdfRender`. Pour les autres, le temps de l'étape. Une requête abandonnée rend sa place, ou quitte la file.
   - L'état est en mémoire de chaque instance (`eda_runtime::limit`, livré avec ses tests) : la borne vaut par réplica. La
@@ -820,6 +858,12 @@ des champs optionnels (absents d'un projet ancien, qui se rouvre et génère les
   perdre ses lignes ni échouer à la deuxième exécution. Les renommages passent **avant** les `CREATE TABLE` / `ADD COLUMN`,
   sinon la colonne serait recréée vide à côté de l'ancienne ; ceux des tables avant ceux des colonnes. Contraintes, index
   et clés étrangères suivent la colonne (Postgres les rattache à la colonne, pas à son nom).
+- **`droppedIndexes`** (table) : les noms des index et contraintes d'unicité retirés de la conception. Sans cela un index
+  unique resterait dans une base existante et continuerait de refuser ce que la conception permet. La migration fait
+  `ALTER TABLE … DROP CONSTRAINT IF EXISTS` puis `DROP INDEX IF EXISTS`. Un nom encore présent dans la table est refusé
+  (`E_DROPPED_NAME`). Un index qui **garde son nom** mais change de colonnes ou d'unicité n'a pas besoin d'y figurer : avant
+  son `CREATE INDEX IF NOT EXISTS`, la migration supprime celui de la base s'il diffère (rien ne se passe sur une base à jour).
+  L'éditeur remplit la liste quand on supprime un index ou une contrainte d'unicité.
 - **`droppedColumns`** (table) et **`droppedTables`** (service) : la suppression est une liste explicite, jamais
   déduite de l'absence : `DROP COLUMN IF EXISTS … CASCADE` / `DROP TABLE IF EXISTS … CASCADE`. `CASCADE` retire aussi
   les index, contraintes et clés étrangères bâtis sur l'élément. Les suppressions viennent **avant** les contraintes de
@@ -921,6 +965,11 @@ Le bloc **SQL** est un bloc de logique à part entière. Il lit une table du ser
   un 400 « jeton invalide ou expiré » identique pour un jeton inconnu, expiré ou déjà utilisé, ou un 401 identique pour un
   compte inconnu. Routes seulement, et seulement pour une ligne : `E_SQL_MISSING_OUTSIDE_ROUTE`, `E_SQL_MISSING_USELESS`,
   `E_SQL_MISSING_STATUS`, `E_SQL_MISSING_MESSAGE`.
+  **Ou continuer sans elle** : `foundBind` sur un `select` d'une ligne nomme une variable (`bool`) qui dit si la ligne
+  existait ; sans ligne, le flux continue et `bind` est la ligne vide (textes vides, zéros, champs optionnels absents).
+  Pour une connexion à temps constant (vérifier le mot de passe même quand le compte n'existe pas), un objet « du cache ou
+  de la base », des préférences qui n'existent pas encore. Dans tous les handlers. Pas avec `missing`, ni pour une liste
+  ou une lecture imbriquée (`E_SQL_FOUND_BIND`) ; l'OpenAPI de la route n'annonce alors plus le 404 de la table.
 - **Si une contrainte est violée** : une route répond **409**, sans rien de la base dans la réponse (le détail est dans les
   journaux) : `DEJA_UTILISE` pour une valeur unique déjà prise (SQLSTATE 23505), `REFERENCE_EN_CONFLIT` pour une clé étrangère
   (23503, 23001 : la ligne liée n'existe pas, ou celle qu'on supprime est encore utilisée). C'est vrai de toute écriture d'une

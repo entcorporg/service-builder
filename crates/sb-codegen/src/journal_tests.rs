@@ -49,6 +49,29 @@ fn the_journal_is_replayed_in_a_safe_order() {
 }
 
 #[test]
+fn a_dropped_index_leaves_the_database_and_a_changed_one_is_rebuilt() {
+    let mut p = sample::orders();
+    let orders = &mut p.services[0].tables[0];
+    orders.dropped_indexes = vec!["orders_ref_uq".into()];
+    orders.indexes.push(sb_model::Index {
+        name: "orders_amount_idx".into(),
+        columns: vec!["amount".into()],
+        unique: false,
+    });
+    assert_eq!(sb_model::validate(&p), vec![]);
+    let s = schema(&p);
+    // As a constraint, then as a plain index: whichever it was.
+    let constraint = at(&s, "DROP CONSTRAINT IF EXISTS \\\"orders_ref_uq\\\"");
+    let index = at(&s, "DROP INDEX IF EXISTS \\\"orders_ref_uq\\\"");
+    // An index of the design that a database holds under the same name with another rule is dropped, then created.
+    let changed = at(&s, "WHERE c.relname = 'orders_amount_idx'");
+    let create = at(&s, "CREATE INDEX IF NOT EXISTS \\\"orders_amount_idx\\\"");
+    assert!(constraint < index && index < changed && changed < create);
+    assert!(s.contains("i.indisunique <> false"));
+    assert!(s.contains("IS DISTINCT FROM ARRAY['amount']::text[]"));
+}
+
+#[test]
 fn a_rename_chain_replays_every_step_oldest_first() {
     let mut p = sample::orders();
     p.services[0].tables[0].columns[1].renamed_from = vec!["a".into(), "b".into()];
