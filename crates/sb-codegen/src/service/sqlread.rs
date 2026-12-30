@@ -569,6 +569,7 @@ fn row_literal(
 /// from the key of a parent to its children. Returns the name of each map, in the order of `read.children`.
 /// `single` says that `rows` is exactly one row: its key is then compared with `=`, a statement whose plan PostgreSQL
 /// keeps, which it does not do for `= ANY` over joins.
+#[allow(clippy::too_many_arguments)]
 fn children(
     c: &mut Code,
     ctx: &Ctx,

@@ -190,9 +190,15 @@ pub fn search_index(service: &mut sb_model::Service, from: &str, to: &str) {
     };
     service.rpcs.iter_mut().for_each(|r| rename(&mut r.steps));
     service.routes.iter_mut().for_each(|r| rename(&mut r.steps));
-    service.consumers.iter_mut().for_each(|c| rename(&mut c.steps));
+    service
+        .consumers
+        .iter_mut()
+        .for_each(|c| rename(&mut c.steps));
     service.jobs.iter_mut().for_each(|j| rename(&mut j.steps));
-    service.fragments.iter_mut().for_each(|f| rename(&mut f.steps));
+    service
+        .fragments
+        .iter_mut()
+        .for_each(|f| rename(&mut f.steps));
 }
 
 pub fn message(p: &mut Project, from: &str, to: &str) {

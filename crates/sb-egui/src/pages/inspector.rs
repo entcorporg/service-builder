@@ -869,7 +869,16 @@ fn search_indexes(app: &mut App, ui: &mut Ui, project: &Project, svc: &Service, 
                     ui,
                     "Nom",
                     "En minuscules (lettres, chiffres, _ et -). MEILI_INDEX_PREFIX le préfixe dans Meilisearch.",
-                    |ui| commit_entry(ui, ("search-name", sname, i), &index.name, true, "products", false),
+                    |ui| {
+                        commit_entry(
+                            ui,
+                            ("search-name", sname, i),
+                            &index.name,
+                            true,
+                            "products",
+                            false,
+                        )
+                    },
                 ) {
                     change = Some(Change::Name(i, v));
                 }

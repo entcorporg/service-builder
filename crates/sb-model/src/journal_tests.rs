@@ -73,13 +73,32 @@ fn old_names_and_dropped_names_must_be_unambiguous() {
         unique: false,
     });
     p.services[0].tables[0].dropped_indexes = vec!["orders_old_idx".into()];
-    assert!(!has(&p, "E_DROPPED_NAME", "/services/0/tables/0/droppedIndexes/0"));
-    p.services[0].tables[0].dropped_indexes =
-        vec!["orders_amount_idx".into(), "Bad Name".into(), "gone".into(), "gone".into()];
+    assert!(!has(
+        &p,
+        "E_DROPPED_NAME",
+        "/services/0/tables/0/droppedIndexes/0"
+    ));
+    p.services[0].tables[0].dropped_indexes = vec![
+        "orders_amount_idx".into(),
+        "Bad Name".into(),
+        "gone".into(),
+        "gone".into(),
+    ];
     for k in [0, 1, 3] {
-        assert!(has(&p, "E_DROPPED_NAME", &format!("/services/0/tables/0/droppedIndexes/{k}")), "{k}");
+        assert!(
+            has(
+                &p,
+                "E_DROPPED_NAME",
+                &format!("/services/0/tables/0/droppedIndexes/{k}")
+            ),
+            "{k}"
+        );
     }
-    assert!(!has(&p, "E_DROPPED_NAME", "/services/0/tables/0/droppedIndexes/2"));
+    assert!(!has(
+        &p,
+        "E_DROPPED_NAME",
+        "/services/0/tables/0/droppedIndexes/2"
+    ));
     p.services[0].tables[0].dropped_indexes.clear();
     p.services[0].tables[0].indexes.pop();
     p.services[0].tables[0].renamed_from = vec!["orders".into()];

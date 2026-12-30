@@ -541,7 +541,10 @@ fn call_code(
             let parts = (0..args.len())
                 .map(|i| arg(i, &flag).map(|a| grouped(&a)))
                 .collect::<Result<Vec<_>, _>>()?;
-            format!("({})", parts.join(if func == And { " && " } else { " || " }))
+            format!(
+                "({})",
+                parts.join(if func == And { " && " } else { " || " })
+            )
         }
         Not => format!("!{}", grouped(&arg(0, &TypeRef::scalar(FieldType::Bool))?)),
         At => {
@@ -985,8 +988,14 @@ mod tests {
         let (p, scope) = orders_scope();
         let flag = TypeRef::scalar(FieldType::Bool);
         let positive = call(Func::Gt, vec![path("input.amount"), lit(0)]);
-        assert_eq!(lower(&p, &scope, &positive, &flag).unwrap(), "(input.amount > 0)");
-        let both = call(Func::And, vec![positive.clone(), call(Func::Not, vec![positive])]);
+        assert_eq!(
+            lower(&p, &scope, &positive, &flag).unwrap(),
+            "(input.amount > 0)"
+        );
+        let both = call(
+            Func::And,
+            vec![positive.clone(), call(Func::Not, vec![positive])],
+        );
         assert_eq!(
             lower(&p, &scope, &both, &flag).unwrap(),
             "((input.amount > 0) && (!(input.amount > 0)))"
@@ -995,10 +1004,23 @@ mod tests {
         let first = call(Func::At, vec![path("input.items"), lit(0)]);
         let or_empty = call(Func::Default, vec![first, lit("")]);
         let code = lower(&p, &scope, &or_empty, &text).unwrap();
-        assert!(code.contains("input.items.get(usize::try_from(0).unwrap_or(usize::MAX)).cloned()"), "{code}");
-        let padded = call(Func::PadLeft, vec![call(Func::ToText, vec![path("input.amount")]), lit(4), lit("0")]);
+        assert!(
+            code.contains("input.items.get(usize::try_from(0).unwrap_or(usize::MAX)).cloned()"),
+            "{code}"
+        );
+        let padded = call(
+            Func::PadLeft,
+            vec![
+                call(Func::ToText, vec![path("input.amount")]),
+                lit(4),
+                lit("0"),
+            ],
+        );
         let code = lower(&p, &scope, &padded, &text).unwrap();
-        assert!(code.starts_with("eda_runtime::logic::pad_left(&input.amount.to_string(), 4, "), "{code}");
+        assert!(
+            code.starts_with("eda_runtime::logic::pad_left(&input.amount.to_string(), 4, "),
+            "{code}"
+        );
     }
 
     #[test]

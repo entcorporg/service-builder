@@ -643,7 +643,9 @@ fn config_rs(project: &Project, service: &Service, publishes: bool) -> String {
         c.line("eda_runtime::cache::check_config()?;");
     }
     if service.uses_search() {
-        c.line("// The search lives in Meilisearch: in production the service must know where it is.");
+        c.line(
+            "// The search lives in Meilisearch: in production the service must know where it is.",
+        );
         c.line("eda_runtime::search::check_config()?;");
     }
     let buckets = bucket_envs(service);
@@ -4336,7 +4338,9 @@ fn steps(
                 let key = lower(project, scope, key, &TypeRef::scalar(FieldType::String))?;
                 // The 429 with the code and the words of the step.
                 let told = if code.is_some() || message.is_some() {
-                    format!(".map_err(|e| eda_runtime::rate_limit::named(e, {code:?}, {message:?}))")
+                    format!(
+                        ".map_err(|e| eda_runtime::rate_limit::named(e, {code:?}, {message:?}))"
+                    )
                 } else {
                     String::new()
                 };
@@ -4592,7 +4596,12 @@ fn steps(
             Step::SearchPut { index, value, .. } => {
                 let (found, schema) = search_index(project, service, index)?;
                 let key = search_key(schema, &found.key)?;
-                let document = lower_bare(project, scope, value, &TypeRef::message(found.schema.as_str()))?;
+                let document = lower_bare(
+                    project,
+                    scope,
+                    value,
+                    &TypeRef::message(found.schema.as_str()),
+                )?;
                 // Queued with what the handler writes: sent once it has committed.
                 c.line(format!(
                     "eda_runtime::search::put(&mut tx, {index:?}, {:?}, {}).await?;",
@@ -4628,11 +4637,22 @@ fn steps(
                 let mut conditions = Vec::new();
                 for filter in filters {
                     let field = search_key(schema, &filter.field)?;
-                    let value = lower(project, scope, &filter.value, &TypeRef::scalar(field.ty.clone()))?;
-                    conditions.push(format!("({:?}, serde_json::json!({value}))", field.json_key()));
+                    let value = lower(
+                        project,
+                        scope,
+                        &filter.value,
+                        &TypeRef::scalar(field.ty.clone()),
+                    )?;
+                    conditions.push(format!(
+                        "({:?}, serde_json::json!({value}))",
+                        field.json_key()
+                    ));
                 }
                 let sort = match sort {
-                    Some(name) => format!("Some(({:?}, {descending}))", search_key(schema, name)?.json_key()),
+                    Some(name) => format!(
+                        "Some(({:?}, {descending}))",
+                        search_key(schema, name)?.json_key()
+                    ),
                     None => "None".to_string(),
                 };
                 // A whole number of any width, read as the 64 bits the runtime takes.
@@ -7116,7 +7136,10 @@ fn search_index<'a>(
     Ok((index, schema))
 }
 
-fn search_key<'a>(schema: &'a sb_model::Message, field: &str) -> Result<&'a sb_model::Field, CodegenError> {
+fn search_key<'a>(
+    schema: &'a sb_model::Message,
+    field: &str,
+) -> Result<&'a sb_model::Field, CodegenError> {
     schema
         .field(field)
         .ok_or_else(|| CodegenError::Internal(format!("`{}` has no field `{field}`", schema.name)))

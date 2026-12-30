@@ -1714,7 +1714,10 @@ mod tests {
     fn the_image_keeps_glibc_from_holding_the_memory_its_threads_freed() {
         let image = dockerfile();
         let runtime = image.split("AS runtime").nth(1).unwrap();
-        assert!(runtime.contains("ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072"), "{image}");
+        assert!(
+            runtime.contains("ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072"),
+            "{image}"
+        );
     }
 
     #[test]
@@ -1725,12 +1728,19 @@ mod tests {
         let compose = file(&files(&p), COMPOSE_FILE);
         let own = compose.split("\n  orders:\n").nth(1).unwrap();
         let own = own.split("\n\n").next().unwrap();
-        assert!(own.contains("mem_limit: 320m") && own.contains("memswap_limit: 320m"), "{own}");
+        assert!(
+            own.contains("mem_limit: 320m") && own.contains("memswap_limit: 320m"),
+            "{own}"
+        );
         // The others keep the amount of the stack.
         assert_eq!(compose.matches("mem_limit: 320m").count(), 1, "{compose}");
         assert!(compose.contains("mem_limit: 160m"), "{compose}");
         p.services[0].memory = Some("lots".into());
-        assert!(sb_model::validate(&p).iter().any(|d| d.code == "E_PODS_MEMORY" && d.path == "/services/0/memory"));
+        assert!(
+            sb_model::validate(&p)
+                .iter()
+                .any(|d| d.code == "E_PODS_MEMORY" && d.path == "/services/0/memory")
+        );
     }
 
     #[test]

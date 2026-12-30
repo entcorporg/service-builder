@@ -49,7 +49,15 @@ pub fn is_hex_color(text: &str) -> bool {
 fn answers_no_content(r: &Route) -> bool {
     let mut found = false;
     for step in &r.steps {
-        step.walk(&mut |s| found |= matches!(s, Step::Respond { status: Some(204), .. }));
+        step.walk(&mut |s| {
+            found |= matches!(
+                s,
+                Step::Respond {
+                    status: Some(204),
+                    ..
+                }
+            )
+        });
     }
     found
 }
@@ -2644,7 +2652,10 @@ impl<'a> Checker<'a> {
                     self.error(
                         "E_SEARCH_SCHEMA",
                         format!("{at}/schema"),
-                        format!("`{}` is not an API schema: a document is kept as JSON", index.schema),
+                        format!(
+                            "`{}` is not an API schema: a document is kept as JSON",
+                            index.schema
+                        ),
                     );
                     continue;
                 }
@@ -2652,7 +2663,10 @@ impl<'a> Checker<'a> {
                     self.error(
                         "E_SEARCH_SCHEMA",
                         format!("{at}/schema"),
-                        format!("unknown schema `{}`: pick the API schema of the documents", index.schema),
+                        format!(
+                            "unknown schema `{}`: pick the API schema of the documents",
+                            index.schema
+                        ),
                     );
                     continue;
                 }
@@ -2684,15 +2698,22 @@ impl<'a> Checker<'a> {
                 for (k, name) in fields.iter().enumerate() {
                     let problem = match schema.field(name) {
                         None => Some(format!("`{}` has no field `{name}`", index.schema)),
-                        Some(_) if fields[..k].contains(name) => Some(format!("`{name}` is listed twice")),
+                        Some(_) if fields[..k].contains(name) => {
+                            Some(format!("`{name}` is listed twice"))
+                        }
                         Some(f)
                             if plain
                                 && matches!(
                                     f.ty,
-                                    FieldType::Message { .. } | FieldType::Bytes | FieldType::Json | FieldType::Map { .. }
+                                    FieldType::Message { .. }
+                                        | FieldType::Bytes
+                                        | FieldType::Json
+                                        | FieldType::Map { .. }
                                 ) =>
                         {
-                            Some(format!("`{name}` is not a plain value (a text, a number, a bool, a date): it cannot be {list}"))
+                            Some(format!(
+                                "`{name}` is not a plain value (a text, a number, a bool, a date): it cannot be {list}"
+                            ))
                         }
                         Some(f) if list == "sortable" && f.repeated => {
                             Some(format!("`{name}` is a list: it cannot be sorted by"))
@@ -2708,9 +2729,18 @@ impl<'a> Checker<'a> {
     }
 
     /// The index a search step names, with its schema. An unknown one is reported.
-    fn search_index<'s>(&mut self, service: &'s Service, path: &str, name: &str) -> Option<(&'s SearchIndex, &'a Message)> {
+    fn search_index<'s>(
+        &mut self,
+        service: &'s Service,
+        path: &str,
+        name: &str,
+    ) -> Option<(&'s SearchIndex, &'a Message)> {
         let Some(index) = service.search_index(name) else {
-            let known: Vec<&str> = service.search_indexes.iter().map(|i| i.name.as_str()).collect();
+            let known: Vec<&str> = service
+                .search_indexes
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect();
             self.error(
                 "E_SEARCH_INDEX",
                 format!("{path}/index"),
@@ -4247,7 +4277,10 @@ impl<'a> Checker<'a> {
         if let Some(found) = found_bind {
             let at = format!("{path}/foundBind");
             self.check_var_name(found, &at);
-            let shaped = read.is_shaped(into.as_ref().and_then(|schema| self.project.message(schema)));
+            let shaped = read.is_shaped(
+                into.as_ref()
+                    .and_then(|schema| self.project.message(schema)),
+            );
             if *op != SqlOp::Select || *many || shaped {
                 self.error(
                     "E_SQL_FOUND_BIND",
@@ -5878,7 +5911,9 @@ impl<'a> Checker<'a> {
                 }
                 false
             }
-            Step::SearchDelete { index, document, .. } => {
+            Step::SearchDelete {
+                index, document, ..
+            } => {
                 if let Some((found, schema)) = self.search_index(env.service, path, index)
                     && let Some(key) = schema.field(&found.key)
                 {
@@ -6156,14 +6191,14 @@ impl<'a> Checker<'a> {
                 bind,
                 ..
             } => {
-                if let (Some(min), Some(max)) = (min_length, max_length) {
-                    if min > max {
-                        self.error(
-                            "E_PASSWORD_LENGTH",
-                            format!("{path}/minLength"),
-                            "minLength is above maxLength: no password would pass",
-                        );
-                    }
+                if let (Some(min), Some(max)) = (min_length, max_length)
+                    && min > max
+                {
+                    self.error(
+                        "E_PASSWORD_LENGTH",
+                        format!("{path}/minLength"),
+                        "minLength is above maxLength: no password would pass",
+                    );
                 }
                 if !matches!(env.handler, Handler::Route { .. }) {
                     self.error(
@@ -6978,14 +7013,14 @@ impl<'a> Checker<'a> {
                 );
             }
         }
-        if let Some(claim) = &s.graphql_tenant_claim {
-            if claim.is_empty() || claim.contains(char::is_whitespace) {
-                self.error(
-                    "E_GRAPHQL_TENANT_CLAIM",
-                    format!("{base}/graphqlTenantClaim"),
-                    "the tenant claim is the name of a claim of the token (not empty, no space)",
-                );
-            }
+        if let Some(claim) = &s.graphql_tenant_claim
+            && (claim.is_empty() || claim.contains(char::is_whitespace))
+        {
+            self.error(
+                "E_GRAPHQL_TENANT_CLAIM",
+                format!("{base}/graphqlTenantClaim"),
+                "the tenant claim is the name of a claim of the token (not empty, no space)",
+            );
         }
         for (name, roles) in &s.graphql_mutation_roles {
             let at = format!("{base}/graphqlMutationRoles/{name}");
@@ -12061,24 +12096,32 @@ mod tests {
                 "where": [{ "column": "order_id", "op": "eq", "value": { "kind": "path", "path": "input.order_id" } }]
             });
             change(&mut step);
-            p.services[0].routes[1].steps.insert(0, serde_json::from_value(step).unwrap());
+            p.services[0].routes[1]
+                .steps
+                .insert(0, serde_json::from_value(step).unwrap());
             errors(&p)
         };
         assert!(!with(&|_| {}).contains(&"E_SQL_FOUND_BIND".to_string()));
-        assert!(with(&|s| {
-            s["many"] = true.into();
-            s["into"] = "OrderView".into();
-        })
-        .contains(&"E_SQL_FOUND_BIND".to_string()));
-        assert!(with(&|s| s["missing"] = serde_json::json!({ "status": 404, "message": "none" }))
-            .contains(&"E_SQL_FOUND_BIND".to_string()));
+        assert!(
+            with(&|s| {
+                s["many"] = true.into();
+                s["into"] = "OrderView".into();
+            })
+            .contains(&"E_SQL_FOUND_BIND".to_string())
+        );
+        assert!(
+            with(&|s| s["missing"] = serde_json::json!({ "status": 404, "message": "none" }))
+                .contains(&"E_SQL_FOUND_BIND".to_string())
+        );
         assert!(with(&|s| {
             s["op"] = "update".into();
             s["values"] = serde_json::json!([{ "field": "status", "value": { "kind": "literal", "value": "X" } }]);
         })
         .contains(&"E_SQL_FOUND_BIND".to_string()));
         assert!(with(&|s| s["foundBind"] = "row".into()).contains(&"E_VAR_NAME".to_string()));
-        assert!(with(&|s| s["foundBind"] = "Not A Name".into()).contains(&"E_VAR_NAME".to_string()));
+        assert!(
+            with(&|s| s["foundBind"] = "Not A Name".into()).contains(&"E_VAR_NAME".to_string())
+        );
     }
 
     #[test]
@@ -12086,7 +12129,11 @@ mod tests {
         let p = sample::showcase();
         assert!(p.services[0].uses_search() && p.uses_search());
         let codes = |p: &Project| errors(p);
-        assert!(!codes(&p).iter().any(|c| c.starts_with("E_SEARCH")), "{:?}", codes(&p));
+        assert!(
+            !codes(&p).iter().any(|c| c.starts_with("E_SEARCH")),
+            "{:?}",
+            codes(&p)
+        );
         fn index(p: &mut Project) -> &mut SearchIndex {
             &mut p.services[0].search_indexes[0]
         }
@@ -12096,17 +12143,33 @@ mod tests {
             codes(&p)
         };
         // The index: a name Meilisearch takes, an API schema, a key that is always there, fields of the schema.
-        assert!(with(&|p| index(p).name = "Products!".into()).contains(&"E_SEARCH_INDEX_NAME".to_string()));
-        assert!(with(&|p| {
-            let twin = index(p).clone();
-            p.services[0].search_indexes.push(twin);
-        })
-        .contains(&"E_SEARCH_INDEX_NAME".to_string()));
-        assert!(with(&|p| index(p).schema = "Nothing".into()).contains(&"E_SEARCH_SCHEMA".to_string()));
-        assert!(with(&|p| index(p).schema = "OrderCreated".into()).contains(&"E_SEARCH_SCHEMA".to_string()));
+        assert!(
+            with(&|p| index(p).name = "Products!".into())
+                .contains(&"E_SEARCH_INDEX_NAME".to_string())
+        );
+        assert!(
+            with(&|p| {
+                let twin = index(p).clone();
+                p.services[0].search_indexes.push(twin);
+            })
+            .contains(&"E_SEARCH_INDEX_NAME".to_string())
+        );
+        assert!(
+            with(&|p| index(p).schema = "Nothing".into()).contains(&"E_SEARCH_SCHEMA".to_string())
+        );
+        assert!(
+            with(&|p| index(p).schema = "OrderCreated".into())
+                .contains(&"E_SEARCH_SCHEMA".to_string())
+        );
         assert!(with(&|p| index(p).key = "price_tag".into()).contains(&"E_SEARCH_KEY".to_string()));
-        assert!(with(&|p| index(p).filterable.push("colour".into())).contains(&"E_SEARCH_FIELD".to_string()));
-        assert!(with(&|p| index(p).sortable.push("price".into())).contains(&"E_SEARCH_FIELD".to_string()));
+        assert!(
+            with(&|p| index(p).filterable.push("colour".into()))
+                .contains(&"E_SEARCH_FIELD".to_string())
+        );
+        assert!(
+            with(&|p| index(p).sortable.push("price".into()))
+                .contains(&"E_SEARCH_FIELD".to_string())
+        );
         // The steps: an index of the service, a filter on a filterable field with a value of its type, a sortable field.
         let step = |p: &mut Project, id: &str, change: &dyn Fn(&mut Step)| {
             for route in &mut p.services[0].routes {
@@ -12119,50 +12182,74 @@ mod tests {
             if s.id() == id {
                 change(s);
             }
-            if let Step::Branch { then, otherwise, .. } = s {
+            if let Step::Branch {
+                then, otherwise, ..
+            } = s
+            {
                 for inner in then.iter_mut().chain(otherwise) {
                     visit_mut(inner, id, change);
                 }
             }
         }
-        assert!(with(&|p| step(p, "se3", &|s| {
-            if let Step::SearchPut { index, .. } = s {
-                *index = "orders".into();
-            }
-        }))
-        .contains(&"E_SEARCH_INDEX".to_string()));
-        assert!(with(&|p| step(p, "se3", &|s| {
-            if let Step::SearchPut { value, .. } = s {
-                *value = Expr::Path { path: "input.name".into() };
-            }
-        }))
-        .contains(&"E_TYPE_MISMATCH".to_string()));
-        assert!(with(&|p| step(p, "se2", &|s| {
-            if let Step::SearchDelete { document, .. } = s {
-                *document = Expr::Path { path: "input.price".into() };
-            }
-        }))
-        .contains(&"E_TYPE_MISMATCH".to_string()));
-        assert!(with(&|p| step(p, "se5", &|s| {
-            if let Step::SearchQuery { filters, .. } = s {
-                filters[0].field = "name".into();
-            }
-        }))
-        .contains(&"E_SEARCH_FILTER".to_string()));
-        assert!(with(&|p| step(p, "se5", &|s| {
-            if let Step::SearchQuery { sort, .. } = s {
-                *sort = Some("name".into());
-            }
-        }))
-        .contains(&"E_SEARCH_SORT".to_string()));
-        assert!(with(&|p| step(p, "se5", &|s| {
-            if let Step::SearchQuery { total_bind, .. } = s {
-                *total_bind = Some("found".into());
-            }
-        }))
-        .contains(&"E_VAR_NAME".to_string()));
+        assert!(
+            with(&|p| step(p, "se3", &|s| {
+                if let Step::SearchPut { index, .. } = s {
+                    *index = "orders".into();
+                }
+            }))
+            .contains(&"E_SEARCH_INDEX".to_string())
+        );
+        assert!(
+            with(&|p| step(p, "se3", &|s| {
+                if let Step::SearchPut { value, .. } = s {
+                    *value = Expr::Path {
+                        path: "input.name".into(),
+                    };
+                }
+            }))
+            .contains(&"E_TYPE_MISMATCH".to_string())
+        );
+        assert!(
+            with(&|p| step(p, "se2", &|s| {
+                if let Step::SearchDelete { document, .. } = s {
+                    *document = Expr::Path {
+                        path: "input.price".into(),
+                    };
+                }
+            }))
+            .contains(&"E_TYPE_MISMATCH".to_string())
+        );
+        assert!(
+            with(&|p| step(p, "se5", &|s| {
+                if let Step::SearchQuery { filters, .. } = s {
+                    filters[0].field = "name".into();
+                }
+            }))
+            .contains(&"E_SEARCH_FILTER".to_string())
+        );
+        assert!(
+            with(&|p| step(p, "se5", &|s| {
+                if let Step::SearchQuery { sort, .. } = s {
+                    *sort = Some("name".into());
+                }
+            }))
+            .contains(&"E_SEARCH_SORT".to_string())
+        );
+        assert!(
+            with(&|p| step(p, "se5", &|s| {
+                if let Step::SearchQuery { total_bind, .. } = s {
+                    *total_bind = Some("found".into());
+                }
+            }))
+            .contains(&"E_VAR_NAME".to_string())
+        );
         // The table of the queue is the runtime's.
-        assert!(with(&|p| p.services[0].tables.push(Table::new("search_queue", vec![]))).contains(&"E_TABLE_RESERVED".to_string()));
+        assert!(
+            with(&|p| p.services[0]
+                .tables
+                .push(Table::new("search_queue", vec![])))
+            .contains(&"E_TABLE_RESERVED".to_string())
+        );
     }
 
     #[test]
@@ -12203,13 +12290,21 @@ mod tests {
         // The 429 can carry a code and its own words: a code is checked like any other, and words are not empty.
         let told = |code: Option<&str>, message: Option<&str>| {
             let mut step = limit(5, 900, lit("k"));
-            if let Step::RateLimit { code: c, message: m, .. } = &mut step {
+            if let Step::RateLimit {
+                code: c,
+                message: m,
+                ..
+            } = &mut step
+            {
                 *c = code.map(str::to_string);
                 *m = message.map(str::to_string);
             }
             step
         };
-        check(told(Some("TROP_DE_TENTATIVES"), Some("wait a little")), None);
+        check(
+            told(Some("TROP_DE_TENTATIVES"), Some("wait a little")),
+            None,
+        );
         check(told(Some("not a code"), None), Some("E_ERROR_CODE"));
         check(told(None, Some("  ")), Some("E_RATE_LIMIT_MESSAGE"));
         check(limit(5, 0, lit("k")), Some("E_RATE_LIMIT_WINDOW"));

@@ -475,7 +475,11 @@ pub fn is_number(t: &TypeRef) -> bool {
 
 /// The type the two sides of a comparison (`eq`, `lt`...) are read as: the one of the first side that is not a literal,
 /// else the one a literal has by itself. `None` when both are Rust the editor cannot see into.
-pub fn comparison_type(project: &Project, scope: &Scope, args: &[Expr]) -> Result<Option<TypeRef>, String> {
+pub fn comparison_type(
+    project: &Project,
+    scope: &Scope,
+    args: &[Expr],
+) -> Result<Option<TypeRef>, String> {
     for a in args.iter().filter(|a| !matches!(a, Expr::Literal { .. })) {
         if let Some(t) = expr_type(project, scope, a, None)? {
             return Ok(Some(t));
@@ -891,35 +895,90 @@ mod tests {
 
     #[test]
     fn comparisons_give_a_bool_and_a_list_gives_an_element_that_may_be_absent() {
-        let (p, scope) = (crate::sample::orders(), Scope::with_input("CreateOrderRequest"));
+        let (p, scope) = (
+            crate::sample::orders(),
+            Scope::with_input("CreateOrderRequest"),
+        );
         let lit = |v: serde_json::Value| Expr::Literal { value: v };
         let path = |s: &str| Expr::Path { path: s.into() };
         let call = |func, args| Expr::Call { func, args };
         let ty = |e: &Expr| expr_type(&p, &scope, e, None);
         let flag = Some(TypeRef::scalar(FieldType::Bool));
         // The literal takes the type of the other side, whichever side it is on.
-        assert_eq!(ty(&call(Func::Gt, vec![path("input.amount"), lit(0.into())])), Ok(flag.clone()));
-        assert_eq!(ty(&call(Func::Lte, vec![lit(0.into()), path("input.amount")])), Ok(flag.clone()));
-        assert_eq!(ty(&call(Func::Eq, vec![lit("you".into()), lit("me".into())])), Ok(flag.clone()));
+        assert_eq!(
+            ty(&call(Func::Gt, vec![path("input.amount"), lit(0.into())])),
+            Ok(flag.clone())
+        );
+        assert_eq!(
+            ty(&call(Func::Lte, vec![lit(0.into()), path("input.amount")])),
+            Ok(flag.clone())
+        );
+        assert_eq!(
+            ty(&call(Func::Eq, vec![lit("you".into()), lit("me".into())])),
+            Ok(flag.clone())
+        );
         // Two types are not compared, and a list has no order.
-        assert!(ty(&call(Func::Eq, vec![path("input.amount"), lit("me".into())])).is_err());
-        assert!(ty(&call(Func::Lt, vec![path("input.items"), path("input.items")])).is_err());
+        assert!(
+            ty(&call(
+                Func::Eq,
+                vec![path("input.amount"), lit("me".into())]
+            ))
+            .is_err()
+        );
+        assert!(
+            ty(&call(
+                Func::Lt,
+                vec![path("input.items"), path("input.items")]
+            ))
+            .is_err()
+        );
         let positive = call(Func::Gt, vec![path("input.amount"), lit(0.into())]);
-        assert_eq!(ty(&call(Func::And, vec![positive.clone(), call(Func::Not, vec![positive.clone()])])), Ok(flag.clone()));
-        assert!(ty(&call(Func::Or, vec![positive.clone(), path("input.amount")])).is_err());
+        assert_eq!(
+            ty(&call(
+                Func::And,
+                vec![positive.clone(), call(Func::Not, vec![positive.clone()])]
+            )),
+            Ok(flag.clone())
+        );
+        assert!(
+            ty(&call(
+                Func::Or,
+                vec![positive.clone(), path("input.amount")]
+            ))
+            .is_err()
+        );
         assert!(ty(&call(Func::And, vec![positive])).is_err());
         // An element of a list of texts is a text that may be absent; `default` settles it.
         let first = call(Func::At, vec![path("input.items"), lit(0.into())]);
-        assert_eq!(ty(&first), Ok(Some(TypeRef { optional: true, ..TypeRef::scalar(FieldType::String) })));
+        assert_eq!(
+            ty(&first),
+            Ok(Some(TypeRef {
+                optional: true,
+                ..TypeRef::scalar(FieldType::String)
+            }))
+        );
         assert_eq!(
             ty(&call(Func::Default, vec![first, lit("".into())])),
             Ok(Some(TypeRef::scalar(FieldType::String)))
         );
         assert!(ty(&call(Func::At, vec![path("input.amount"), lit(0.into())])).is_err());
         assert!(ty(&call(Func::At, vec![path("input.items"), lit("0".into())])).is_err());
-        let padded = call(Func::PadLeft, vec![call(Func::ToText, vec![path("input.amount")]), lit(4.into()), lit("0".into())]);
+        let padded = call(
+            Func::PadLeft,
+            vec![
+                call(Func::ToText, vec![path("input.amount")]),
+                lit(4.into()),
+                lit("0".into()),
+            ],
+        );
         assert_eq!(ty(&padded), Ok(Some(TypeRef::scalar(FieldType::String))));
-        assert!(ty(&call(Func::PadLeft, vec![path("input.amount"), lit(4.into()), lit("0".into())])).is_err());
+        assert!(
+            ty(&call(
+                Func::PadLeft,
+                vec![path("input.amount"), lit(4.into()), lit("0".into())]
+            ))
+            .is_err()
+        );
     }
 
     #[test]

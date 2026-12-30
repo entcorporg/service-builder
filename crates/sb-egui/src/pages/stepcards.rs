@@ -181,7 +181,12 @@ fn summary(step: &Step, kind: &str) -> String {
         "cacheDelete" => get("key"),
         "searchPut" => format!("{} dans {}", get("value"), get("index")),
         "searchDelete" => format!("{} de {}", get("document"), get("index")),
-        "searchQuery" => format!("{} dans {}, vers {}", get("query"), get("index"), get("bind")),
+        "searchQuery" => format!(
+            "{} dans {}, vers {}",
+            get("query"),
+            get("index"),
+            get("bind")
+        ),
         "refreshRotate" => {
             if get("token").is_empty() {
                 format!(
