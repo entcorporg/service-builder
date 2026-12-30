@@ -4178,6 +4178,37 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A line or a column of a sheet, or how many of them: a whole number from 1, which a setting may give.
+    fn xlsx_position(&mut self, scope: &Scope, e: &Expr, most: u32, path: &str) {
+        match e {
+            Expr::Literal { value }
+                if value
+                    .as_u64()
+                    .is_some_and(|n| (1..=u64::from(most)).contains(&n)) => {}
+            Expr::Literal { .. } | Expr::Now | Expr::Object { .. } => self.error(
+                "E_XLSX_POSITION",
+                path,
+                format!("a whole number between 1 and {most}"),
+            ),
+            Expr::Raw { .. } => {
+                self.check_expr(scope, e, None, path);
+            }
+            Expr::Path { .. } | Expr::Template { .. } | Expr::Call { .. } => {
+                if let Some(ty) = self.check_expr(scope, e, None, path)
+                    && (ty.repeated || !matches!(ty.ty, FieldType::Int32 | FieldType::Int64))
+                {
+                    self.error(
+                        "E_XLSX_POSITION",
+                        path,
+                        format!(
+                            "this is {ty}: a line or a column is counted with an int32 or an int64"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
     /// A value written or compared in an SQL step: typed after its column, or the database clock for a timestamp.
     fn sql_value(&mut self, scope: &Scope, value: &Expr, col: &Column, path: &str) {
         if matches!(value, Expr::Now) {
@@ -5447,6 +5478,309 @@ impl<'a> Checker<'a> {
                 let text = TypeRef::scalar(FieldType::String);
                 self.check_expr(scope, input, Some(&text), &format!("{path}/input"));
                 scope.bind(bind.clone(), text);
+                false
+            }
+            Step::XlsxRead {
+                input,
+                max_bytes,
+                sheet,
+                layout,
+                header_row,
+                header_rows,
+                label_column,
+                label_columns,
+                schema,
+                fields,
+                mode,
+                bind,
+                rejected_schema,
+                rejected_bind,
+                max_cells,
+                max_unzipped_bytes,
+                ..
+            } => {
+                if !matches!(env.handler, Handler::Route { .. }) {
+                    self.error(
+                        "E_XLSX_OUTSIDE_ROUTE",
+                        path,
+                        "a workbook that cannot be read is a 400: reading one only makes sense in an HTTP route",
+                    );
+                }
+                if !(1..=XLSX_MAX_BYTES).contains(max_bytes) {
+                    self.error(
+                        "E_XLSX_SIZE",
+                        format!("{path}/maxBytes"),
+                        format!(
+                            "the largest workbook is between 1 byte and {XLSX_MAX_BYTES} (5 MiB)"
+                        ),
+                    );
+                }
+                if !(*max_bytes..=XLSX_MAX_UNZIPPED_BYTES).contains(max_unzipped_bytes) {
+                    self.error(
+                        "E_XLSX_SIZE",
+                        format!("{path}/maxUnzippedBytes"),
+                        format!(
+                            "what the archive inflates to is between `maxBytes` and {XLSX_MAX_UNZIPPED_BYTES} (256 MiB)"
+                        ),
+                    );
+                }
+                if !(1..=XLSX_MAX_CELLS).contains(max_cells) {
+                    self.error(
+                        "E_XLSX_SIZE",
+                        format!("{path}/maxCells"),
+                        format!("between 1 and {XLSX_MAX_CELLS} cells are read"),
+                    );
+                }
+                let text = TypeRef::scalar(FieldType::String);
+                self.check_expr(scope, input, Some(&text), &format!("{path}/input"));
+                if let Some(sheet) = sheet {
+                    self.check_expr(scope, sheet, Some(&text), &format!("{path}/sheet"));
+                }
+                let crosstab = *layout == XlsxLayout::Crosstab;
+                for (e, name, most, table) in [
+                    (header_row, "headerRow", 1_048_576, true),
+                    (header_rows, "headerRows", XLSX_MAX_HEADERS, false),
+                    (label_column, "labelColumn", 16_384, false),
+                    (label_columns, "labelColumns", XLSX_MAX_HEADERS, false),
+                ] {
+                    let Some(e) = e else { continue };
+                    let at = format!("{path}/{name}");
+                    if !crosstab && !table {
+                        self.error(
+                            "E_XLSX_POSITION",
+                            &at,
+                            format!("`{name}` places a crosstab: a table has one header line and no label column"),
+                        );
+                    }
+                    self.xlsx_position(scope, e, most, &at);
+                }
+                // The item: flat, and of types a cell can give.
+                let item = self.project.message(schema);
+                match item {
+                    None => self.error(
+                        "E_UNKNOWN_MESSAGE",
+                        format!("{path}/schema"),
+                        format!("unknown message `{schema}`"),
+                    ),
+                    Some(m) if m.kind != MessageKind::Api => self.error(
+                        "E_XLSX_SCHEMA",
+                        format!("{path}/schema"),
+                        format!(
+                            "`{schema}` is {}: the item of a sheet is an API schema",
+                            kind_label(m.kind)
+                        ),
+                    ),
+                    Some(m) => {
+                        for f in &m.fields {
+                            let readable = matches!(
+                                f.ty,
+                                FieldType::String
+                                    | FieldType::Bool
+                                    | FieldType::Int32
+                                    | FieldType::Int64
+                                    | FieldType::Float
+                                    | FieldType::Double
+                            );
+                            if f.repeated || !readable {
+                                self.error(
+                                    "E_XLSX_SCHEMA",
+                                    format!("{path}/schema"),
+                                    format!(
+                                        "`{}` of `{schema}` is {}: a cell gives one text, number or boolean (a date is read as a text, `2027-01-04`)",
+                                        f.name,
+                                        TypeRef::of_field(f)
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                let item = item.filter(|m| m.kind == MessageKind::Api);
+                for (k, entry) in fields.iter().enumerate() {
+                    let at = format!("{path}/fields/{k}");
+                    if fields[..k].iter().any(|f| f.field == entry.field) {
+                        self.error(
+                            "E_XLSX_FIELD",
+                            format!("{at}/field"),
+                            format!("`{}` is filled twice", entry.field),
+                        );
+                    }
+                    let target = item.and_then(|m| m.field(&entry.field));
+                    if item.is_some() && target.is_none() {
+                        self.error(
+                            "E_XLSX_FIELD",
+                            format!("{at}/field"),
+                            format!("`{}` is not a field of `{schema}`", entry.field),
+                        );
+                    }
+                    let fits = match entry.from {
+                        XlsxSource::Column => !crosstab,
+                        XlsxSource::Label | XlsxSource::Header | XlsxSource::Value => crosstab,
+                        XlsxSource::Cell => true,
+                    };
+                    if !fits {
+                        self.error(
+                            "E_XLSX_FIELD",
+                            format!("{at}/from"),
+                            if crosstab {
+                                "a crosstab fills a field from a `label`, a `header`, the `value` of the cell or its place (`cell`)"
+                            } else {
+                                "a table fills a field from a `column` or from the place of the line (`cell`)"
+                            },
+                        );
+                    }
+                    let indexed = matches!(entry.from, XlsxSource::Label | XlsxSource::Header);
+                    match entry.index {
+                        Some(n) if !indexed => self.error(
+                            "E_XLSX_FIELD",
+                            format!("{at}/index"),
+                            format!("`index` ({n}) counts the label columns and the header lines: `{}` has none", entry.from.as_str()),
+                        ),
+                        Some(n) if !(1..=XLSX_MAX_HEADERS).contains(&n) => self.error(
+                            "E_XLSX_FIELD",
+                            format!("{at}/index"),
+                            format!("between 1 and {XLSX_MAX_HEADERS}"),
+                        ),
+                        _ => {}
+                    }
+                    match (&entry.name, entry.from) {
+                        (Some(name), XlsxSource::Column) if name.trim().is_empty() => self.error(
+                            "E_XLSX_FIELD",
+                            format!("{at}/name"),
+                            "the header of the column, as the sheet writes it",
+                        ),
+                        (None, XlsxSource::Column) => self.error(
+                            "E_XLSX_FIELD",
+                            format!("{at}/name"),
+                            "which column: the header of the column, as the sheet writes it",
+                        ),
+                        (Some(_), from) if from != XlsxSource::Column => self.error(
+                            "E_XLSX_FIELD",
+                            format!("{at}/name"),
+                            format!(
+                                "`name` is the header of a `column`: `{}` has none",
+                                from.as_str()
+                            ),
+                        ),
+                        _ => {}
+                    }
+                    if entry.from == XlsxSource::Cell
+                        && let Some(f) = target
+                        && f.ty != FieldType::String
+                    {
+                        self.error(
+                            "E_XLSX_FIELD",
+                            format!("{at}/field"),
+                            format!(
+                                "the place of a cell is a text (`C3`): `{}` is {}",
+                                f.name,
+                                TypeRef::of_field(f)
+                            ),
+                        );
+                    }
+                }
+                // A crosstab has no column names to fall back on: a field nothing fills would always be empty.
+                if crosstab && let Some(m) = item {
+                    for f in &m.fields {
+                        if !f.optional && !fields.iter().any(|e| e.field == f.name) {
+                            self.error(
+                                "E_XLSX_FIELD",
+                                format!("{path}/fields"),
+                                format!("nothing fills `{}`: say which label, which header or the cell it is read from, or make it optional", f.name),
+                            );
+                        }
+                    }
+                    if !fields.iter().any(|e| e.from == XlsxSource::Value) {
+                        self.warn(
+                            "W_XLSX_NO_VALUE",
+                            format!("{path}/fields"),
+                            "no field takes the `value` of the cells: the items only say where a cell is filled",
+                        );
+                    }
+                }
+                self.check_var_name(bind, &format!("{path}/bind"));
+                if let Some(rejected) = rejected_bind {
+                    self.check_var_name(rejected, &format!("{path}/rejectedBind"));
+                    if rejected == bind {
+                        self.error(
+                            "E_VAR_NAME",
+                            format!("{path}/rejectedBind"),
+                            "the items and the refused cells are two variables",
+                        );
+                    }
+                }
+                let mut rejected_ok = false;
+                match (mode, rejected_bind, rejected_schema) {
+                    (CsvMode::Partial, Some(_), Some(name)) => match self.project.message(name) {
+                        None => self.error(
+                            "E_UNKNOWN_MESSAGE",
+                            format!("{path}/rejectedSchema"),
+                            format!("unknown message `{name}`"),
+                        ),
+                        Some(m) => {
+                            let text_of = |key: &str| {
+                                m.fields.iter().any(|f| {
+                                    f.json_key() == key && f.ty == FieldType::String && !f.repeated
+                                })
+                            };
+                            let extra = m.fields.iter().find(|f| {
+                                !["sheet", "cell", "message"].contains(&f.json_key()) && !f.optional && !f.repeated
+                            });
+                            if m.kind != MessageKind::Api {
+                                self.error(
+                                    "E_XLSX_REJECTED",
+                                    format!("{path}/rejectedSchema"),
+                                    format!("`{name}` is {}: a refused cell is an API schema", kind_label(m.kind)),
+                                );
+                            } else if !(text_of("sheet") && text_of("cell") && text_of("message")) {
+                                self.error(
+                                    "E_XLSX_REJECTED",
+                                    format!("{path}/rejectedSchema"),
+                                    format!("`{name}` holds a refused cell: three texts, `sheet`, `cell` and `message`"),
+                                );
+                            } else if let Some(f) = extra {
+                                self.error(
+                                    "E_XLSX_REJECTED",
+                                    format!("{path}/rejectedSchema"),
+                                    format!("nothing fills `{}` of `{name}`: a refused cell is `sheet`, `cell` and `message`", f.name),
+                                );
+                            } else {
+                                rejected_ok = true;
+                            }
+                        }
+                    },
+                    (CsvMode::Partial, _, _) => self.error(
+                        "E_XLSX_REJECTED",
+                        format!("{path}/mode"),
+                        "`partial` keeps the items that could be read: bind the refused cells (`rejectedBind`, a list of `rejectedSchema`), or they would be dropped without a word",
+                    ),
+                    (CsvMode::AllOrNothing, None, None) => {}
+                    (CsvMode::AllOrNothing, _, _) => self.error(
+                        "E_XLSX_REJECTED",
+                        format!("{path}/mode"),
+                        "`allOrNothing` answers a 400 that names the refused cells: there is no list to bind (choose `partial`)",
+                    ),
+                }
+                if item.is_some() {
+                    scope.bind(
+                        bind.clone(),
+                        TypeRef {
+                            repeated: true,
+                            ..TypeRef::message(schema.as_str())
+                        },
+                    );
+                }
+                if rejected_ok
+                    && let (Some(rejected), Some(name)) = (rejected_bind, rejected_schema)
+                {
+                    scope.bind(
+                        rejected.clone(),
+                        TypeRef {
+                            repeated: true,
+                            ..TypeRef::message(name.as_str())
+                        },
+                    );
+                }
                 false
             }
             Step::ObjectPut {
@@ -13255,6 +13589,280 @@ mod tests {
         sample::add_jwt(&mut p);
         sample::add_avatars(&mut p);
         p
+    }
+
+    fn with_workbook() -> Project {
+        let mut p = sample::orders();
+        sample::add_workbook(&mut p);
+        p
+    }
+
+    /// The route of `add_workbook` is the last one, and the step that reads the first of its flow.
+    fn workbook_step(p: &mut Project) -> &mut Step {
+        &mut p.services[0].routes.last_mut().unwrap().steps[0]
+    }
+
+    #[test]
+    fn a_workbook_is_read_into_a_list_of_its_schema() {
+        let p = with_workbook();
+        assert_eq!(validate(&p), vec![], "{:?}", validate(&p));
+        // Read whole or not at all: nothing to bind, the refused cells are in the 400.
+        let mut p = with_workbook();
+        if let Step::XlsxRead {
+            mode,
+            rejected_bind,
+            rejected_schema,
+            ..
+        } = workbook_step(&mut p)
+        {
+            *mode = CsvMode::AllOrNothing;
+            *rejected_bind = None;
+            *rejected_schema = None;
+        }
+        // The answer still names the refused cells: the flow no longer has them.
+        assert_eq!(
+            errors(&p),
+            vec!["E_UNKNOWN_PATH".to_string()],
+            "{:?}",
+            validate(&p)
+        );
+        // A table: the fields take the columns named like them, and a setting may say where the header is.
+        let mut p = with_workbook();
+        if let Step::XlsxRead {
+            layout,
+            fields,
+            header_rows,
+            header_row,
+            ..
+        } = workbook_step(&mut p)
+        {
+            *layout = XlsxLayout::Table;
+            *header_rows = None;
+            *header_row = Some(Expr::Literal { value: 3.into() });
+            *fields = vec![XlsxField {
+                field: "post".into(),
+                from: XlsxSource::Column,
+                index: None,
+                name: Some("Post held".into()),
+            }];
+        }
+        assert_eq!(validate(&p), vec![], "{:?}", validate(&p));
+    }
+
+    #[test]
+    fn the_step_that_reads_a_workbook_is_checked() {
+        type Case<'a> = (&'a str, &'a dyn Fn(&mut Project));
+        fn read(p: &mut Project) -> &mut Step {
+            &mut p.services[0].routes.last_mut().unwrap().steps[0]
+        }
+        let cases: Vec<Case> = vec![
+            ("E_XLSX_SIZE", &|p| {
+                if let Step::XlsxRead { max_bytes, .. } = read(p) {
+                    *max_bytes = XLSX_MAX_BYTES + 1;
+                }
+            }),
+            ("E_XLSX_SIZE", &|p| {
+                if let Step::XlsxRead { max_bytes, .. } = read(p) {
+                    *max_bytes = 0;
+                }
+            }),
+            // An archive that may not even hold the file it is.
+            ("E_XLSX_SIZE", &|p| {
+                if let Step::XlsxRead {
+                    max_unzipped_bytes, ..
+                } = read(p)
+                {
+                    *max_unzipped_bytes = 1024;
+                }
+            }),
+            ("E_XLSX_SIZE", &|p| {
+                if let Step::XlsxRead {
+                    max_unzipped_bytes, ..
+                } = read(p)
+                {
+                    *max_unzipped_bytes = XLSX_MAX_UNZIPPED_BYTES + 1;
+                }
+            }),
+            ("E_XLSX_SIZE", &|p| {
+                if let Step::XlsxRead { max_cells, .. } = read(p) {
+                    *max_cells = 0;
+                }
+            }),
+            ("E_TYPE_MISMATCH", &|p| {
+                if let Step::XlsxRead { sheet, .. } = read(p) {
+                    *sheet = Some(Expr::Literal { value: 3.into() });
+                }
+            }),
+            ("E_XLSX_POSITION", &|p| {
+                if let Step::XlsxRead { header_row, .. } = read(p) {
+                    *header_row = Some(Expr::Literal { value: 0.into() });
+                }
+            }),
+            ("E_XLSX_POSITION", &|p| {
+                if let Step::XlsxRead { header_rows, .. } = read(p) {
+                    *header_rows = Some(Expr::Literal { value: 17.into() });
+                }
+            }),
+            ("E_XLSX_POSITION", &|p| {
+                if let Step::XlsxRead { label_column, .. } = read(p) {
+                    *label_column = Some(Expr::Path {
+                        path: "input.file".into(),
+                    });
+                }
+            }),
+            // A table has no label column to place.
+            ("E_XLSX_POSITION", &|p| {
+                if let Step::XlsxRead {
+                    layout,
+                    fields,
+                    label_columns,
+                    ..
+                } = read(p)
+                {
+                    *layout = XlsxLayout::Table;
+                    fields.clear();
+                    *label_columns = Some(Expr::Literal { value: 2.into() });
+                }
+            }),
+            ("E_UNKNOWN_MESSAGE", &|p| {
+                if let Step::XlsxRead { schema, .. } = read(p) {
+                    *schema = "Nope".into();
+                }
+            }),
+            ("E_XLSX_SCHEMA", &|p| {
+                if let Step::XlsxRead { schema, .. } = read(p) {
+                    *schema = "OrderCreated".into();
+                }
+            }),
+            // A list of refused cells is not what a cell holds.
+            ("E_XLSX_SCHEMA", &|p| {
+                if let Step::XlsxRead { schema, fields, .. } = read(p) {
+                    *schema = "RotaRead".into();
+                    fields.clear();
+                }
+            }),
+            ("E_XLSX_FIELD", &|p| {
+                if let Step::XlsxRead { fields, .. } = read(p) {
+                    fields[1].field = "nope".into();
+                }
+            }),
+            ("E_XLSX_FIELD", &|p| {
+                if let Step::XlsxRead { fields, .. } = read(p) {
+                    fields[1].field = "name".into();
+                }
+            }),
+            // Nothing fills `name`.
+            ("E_XLSX_FIELD", &|p| {
+                if let Step::XlsxRead { fields, .. } = read(p) {
+                    fields.pop();
+                }
+            }),
+            ("E_XLSX_FIELD", &|p| {
+                if let Step::XlsxRead { fields, .. } = read(p) {
+                    fields[1].from = XlsxSource::Column;
+                    fields[1].name = Some("Post".into());
+                }
+            }),
+            ("E_XLSX_FIELD", &|p| {
+                if let Step::XlsxRead { fields, .. } = read(p) {
+                    fields[2].index = Some(0);
+                }
+            }),
+            ("E_XLSX_FIELD", &|p| {
+                if let Step::XlsxRead { fields, .. } = read(p) {
+                    fields[4].index = Some(1);
+                }
+            }),
+            ("E_XLSX_FIELD", &|p| {
+                if let Step::XlsxRead { fields, .. } = read(p) {
+                    fields[1].name = Some("Post".into());
+                }
+            }),
+            // A column needs its header.
+            ("E_XLSX_FIELD", &|p| {
+                if let Step::XlsxRead {
+                    layout,
+                    fields,
+                    header_rows,
+                    ..
+                } = read(p)
+                {
+                    *layout = XlsxLayout::Table;
+                    *header_rows = None;
+                    *fields = vec![XlsxField {
+                        field: "post".into(),
+                        from: XlsxSource::Column,
+                        index: None,
+                        name: None,
+                    }];
+                }
+            }),
+            ("E_XLSX_REJECTED", &|p| {
+                if let Step::XlsxRead { rejected_bind, .. } = read(p) {
+                    *rejected_bind = None;
+                }
+            }),
+            ("E_XLSX_REJECTED", &|p| {
+                if let Step::XlsxRead { mode, .. } = read(p) {
+                    *mode = CsvMode::AllOrNothing;
+                }
+            }),
+            ("E_XLSX_REJECTED", &|p| {
+                if let Step::XlsxRead {
+                    rejected_schema, ..
+                } = read(p)
+                {
+                    *rejected_schema = Some("RotaCell".into());
+                }
+            }),
+            ("E_UNKNOWN_MESSAGE", &|p| {
+                if let Step::XlsxRead {
+                    rejected_schema, ..
+                } = read(p)
+                {
+                    *rejected_schema = Some("Nope".into());
+                }
+            }),
+            ("E_VAR_NAME", &|p| {
+                if let Step::XlsxRead { rejected_bind, .. } = read(p) {
+                    *rejected_bind = Some("cells".into());
+                }
+            }),
+            ("E_RESERVED_NAME", &|p| {
+                if let Step::XlsxRead { bind, .. } = read(p) {
+                    *bind = "tx".into();
+                }
+            }),
+            ("E_CONCURRENCY_GROUP", &|p| {
+                if let Step::XlsxRead {
+                    max_concurrent,
+                    concurrency_group,
+                    ..
+                } = read(p)
+                {
+                    *max_concurrent = None;
+                    *concurrency_group = Some("workbooks".into());
+                }
+            }),
+        ];
+        for (code, break_it) in cases {
+            let mut p = with_workbook();
+            break_it(&mut p);
+            assert!(
+                errors(&p).contains(&code.to_string()),
+                "{code}: {:?}",
+                validate(&p)
+            );
+        }
+        // Outside a route there is nobody to answer the 400 to.
+        let mut p = with_workbook();
+        let step = workbook_step(&mut p).clone();
+        p.services[0].rpcs[0].steps.insert(0, step);
+        assert!(
+            errors(&p).contains(&"E_XLSX_OUTSIDE_ROUTE".to_string()),
+            "{:?}",
+            validate(&p)
+        );
     }
 
     /// The three routes of `add_avatars` come after the five of the orders and the JWT.

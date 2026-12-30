@@ -353,6 +353,28 @@ fn steps(base: &str, list: &[Step], out: &mut Vec<Diagnostic>) {
                 app_url_expr(app_url, &path, out);
             }
             Step::ImageSniff { input, .. } => expr(input, &format!("{path}/input"), out),
+            Step::XlsxRead {
+                input,
+                sheet,
+                header_row,
+                header_rows,
+                label_column,
+                label_columns,
+                ..
+            } => {
+                expr(input, &format!("{path}/input"), out);
+                for (value, name) in [
+                    (sheet, "sheet"),
+                    (header_row, "headerRow"),
+                    (header_rows, "headerRows"),
+                    (label_column, "labelColumn"),
+                    (label_columns, "labelColumns"),
+                ] {
+                    if let Some(value) = value {
+                        expr(value, &format!("{path}/{name}"), out);
+                    }
+                }
+            }
             Step::PdfDocument { title, footer, .. } => {
                 for (value, name) in [(title, "title"), (footer, "footer")] {
                     if let Some(value) = value {

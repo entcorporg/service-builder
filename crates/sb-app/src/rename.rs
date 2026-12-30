@@ -250,6 +250,10 @@ pub fn message(p: &mut Project, from: &str, to: &str) {
                     set_if(o, "schema", from, to)
                 }
                 "httpCall" => set_if(o, "response", from, to),
+                "xlsxRead" => {
+                    set_if(o, "schema", from, to);
+                    set_if(o, "rejectedSchema", from, to);
+                }
                 _ => {}
             }
             // A type written as `{ "kind": "message", "name": ... }`, in a `let` for instance.
@@ -259,6 +263,27 @@ pub fn message(p: &mut Project, from: &str, to: &str) {
             // An object built field by field names its schema.
             if o.get("kind").and_then(Value::as_str) == Some("object") {
                 set_if(o, "schema", from, to);
+            }
+        });
+    }
+}
+
+/// What names a field of the schema `message` outside the schemas: where `xlsxRead` says which cell fills it.
+/// (The field itself is renamed by the caller.)
+pub fn message_field(p: &mut Project, message: &str, from: &str, to: &str) {
+    for steps in handlers(p, true, |_| true) {
+        rewrite(steps, |o| {
+            if kind(o) != "xlsxRead" || o.get("schema").and_then(Value::as_str) != Some(message) {
+                return;
+            }
+            for entry in o
+                .get_mut("fields")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_object_mut)
+            {
+                set_if(entry, "field", from, to);
             }
         });
     }
@@ -994,6 +1019,23 @@ mod tests {
                 message(&mut p, &m, "Renamed");
                 assert_eq!(mentions(&p, &m), 0, "message {m}");
                 assert_eq!(errors(&p), 0, "message {m}");
+            }
+            // A field of the item of a workbook: the step that says which cell fills it follows.
+            if base.messages.iter().any(|m| m.name == "RotaCell") {
+                let mut p = base.clone();
+                let item = p
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.name == "RotaCell")
+                    .unwrap();
+                item.fields
+                    .iter_mut()
+                    .find(|f| f.name == "post")
+                    .unwrap()
+                    .name = "held_post".into();
+                assert!(errors(&p) > 0);
+                message_field(&mut p, "RotaCell", "post", "held_post");
+                assert_eq!(errors(&p), 0);
             }
             for t in base.topics.iter().map(|t| t.name.clone()) {
                 let mut p = base.clone();

@@ -73,11 +73,12 @@ Each step has a `type` and an `id` unique in the project. The families:
 | Second factor | `totpGenerate`, `totpVerify`, `recoveryCodes`, `recoveryCodeUse`, `passkeyRegisterStart`, `passkeyRegisterFinish`, `passkeyLoginStart`, `passkeyLoginFinish` |
 | Secrets at rest | `encrypt`, `decrypt` |
 | Files | `imageSniff`, `objectPut`, `objectGet`, `objectDelete`, `objectPresignGet`, `objectPresignPut` |
+| Excel workbooks | `xlsxRead` (routes only): one sheet of an `.xlsx` sent in base64 (`input`, `maxBytes` up to 5 MiB) into `bind`, a list of the API schema `schema` (single texts, numbers, booleans). `"layout": "table"`: one header line (`headerRow`), one item per line, a field takes the column named like it or `{ "field", "from": "column", "name": "Header text" }`. `"layout": "crosstab"`: `headerRows` header lines and `labelColumns` label columns, **one item per filled cell**, every field placed by `fields`: `{ "from": "label", "index": 1 }`, `{ "from": "header", "index": 2 }`, `{ "from": "value" }`, `{ "from": "cell" }` (the place, `C3`). `sheet` and the positions are expressions (a setting). Merged headers and labels are copied down; a date is read as `2027-01-04`, an hour as `05:25`. A cell that cannot be read is a `400` that names it (`allOrNothing`), or goes to `rejectedBind`, a list of `rejectedSchema` (`sheet`, `cell`, `message`), with `"mode": "partial"`. The step only opens the file: recognising what the cells mean is the flow's work |
 | PDF documents (invoices, quotes) | `pdfDocument` (starts one, named by `bind`), then `pdfText`, `pdfColumns`, `pdfTable`, `pdfFields`, `pdfImage`, `pdfSeparator` (each names it in `doc`), and `pdfRender` (the file in base64, for `objectPut` or the response) |
 | Audit and numbering | `audit`, `auditRead`, `nextNumber` |
 | Escape hatch | `code` (raw Rust, not checked by the validator) |
 
-Heavy steps (`hashPassword`, `verifyPassword`, `passwordStrength`, `pdfDocument`, `objectPut`, `objectGet`) take
+Heavy steps (`hashPassword`, `verifyPassword`, `passwordStrength`, `pdfDocument`, `objectPut`, `objectGet`, `xlsxRead`) take
 `maxConcurrent` (at most that many at a time in an instance, the next ones wait, a `503` after `LIMIT_WAIT_MS`, or at once when `LIMIT_MAX_WAITING` wait already) and
 `concurrencyGroup` (steps of the service naming the same group share its places and ask for the same count). Put every
 argon2 step of a service in one group (`"maxConcurrent": 4, "concurrencyGroup": "argon2"`): each hash takes 19 MiB.

@@ -1357,7 +1357,104 @@ pub fn showcase() -> Project {
     // The JSON of the API goes out compressed to the clients that accept it.
     p.services[0].compression = true;
     add_fragments(&mut p);
+    add_workbook(&mut p);
     p
+}
+
+/// Adds to the first service the import of a rota kept in a spreadsheet: an `.xlsx` sent in base64, whose first visible
+/// sheet is a crosstab (the posts down the first column, a line of days above a line of hours, a name where they cross).
+/// Each filled cell becomes one item that says where it was read; a cell that cannot be read does not refuse the file,
+/// it is answered with the others. The step only opens the file: who the names are is the business of the flow.
+pub fn add_workbook(p: &mut Project) {
+    let string = || FieldType::String;
+    p.messages
+        .push(api("RotaUpload", vec![field("file", string())]));
+    p.messages.push(api(
+        "RotaCell",
+        vec![
+            field("cell", string()),
+            field("post", string()),
+            field("day", string()),
+            field("hours", string()),
+            field("name", string()),
+        ],
+    ));
+    p.messages.push(api(
+        "RotaRefusedCell",
+        vec![
+            field("sheet", string()),
+            field("cell", string()),
+            field("message", string()),
+        ],
+    ));
+    let list = |name: &str, message: &str| {
+        let mut f = msg_field(name, message);
+        f.repeated = true;
+        f
+    };
+    p.messages.push(api(
+        "RotaRead",
+        vec![
+            list("cells", "RotaCell"),
+            list("refused", "RotaRefusedCell"),
+        ],
+    ));
+    let from = |field: &str, from, index| XlsxField {
+        field: field.into(),
+        from,
+        index,
+        name: None,
+    };
+    p.services[0].routes.push(Route {
+        response_format: Default::default(),
+        body_format: Default::default(),
+        csv_mode: Default::default(),
+        internal: false,
+        name: "read_rota".into(),
+        method: HttpMethod::Post,
+        path: "/rota/read".into(),
+        request: "RotaUpload".into(),
+        response: "RotaRead".into(),
+        status: 200,
+        steps: vec![
+            Step::XlsxRead {
+                id: "x1".into(),
+                input: path("input.file"),
+                max_bytes: 2 * 1024 * 1024,
+                sheet: None,
+                layout: XlsxLayout::Crosstab,
+                header_row: None,
+                header_rows: Some(lit(2)),
+                label_column: None,
+                label_columns: None,
+                schema: "RotaCell".into(),
+                fields: vec![
+                    from("cell", XlsxSource::Cell, None),
+                    from("post", XlsxSource::Label, None),
+                    from("day", XlsxSource::Header, Some(1)),
+                    from("hours", XlsxSource::Header, Some(2)),
+                    from("name", XlsxSource::Value, None),
+                ],
+                mode: CsvMode::Partial,
+                bind: "cells".into(),
+                rejected_schema: Some("RotaRefusedCell".into()),
+                rejected_bind: Some("refused".into()),
+                max_cells: XLSX_DEFAULT_CELLS,
+                max_unzipped_bytes: XLSX_DEFAULT_UNZIPPED_BYTES,
+                max_concurrent: None,
+                concurrency_group: None,
+                metric: None,
+            },
+            Step::Respond {
+                id: "x2".into(),
+                fields: vec![set("cells", path("cells")), set("refused", path("refused"))],
+                status: None,
+                cookies: vec![],
+                headers: vec![],
+                metric: None,
+            },
+        ],
+    });
 }
 
 /// The journal of changes of the first service's tables, as a project that lived a while keeps it: `orders.amount` was

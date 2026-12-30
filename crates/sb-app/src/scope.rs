@@ -102,6 +102,18 @@ fn bind(project: &Project, scope: &mut BTreeMap<String, Ty>, step: &Step) {
     {
         scope.insert(var.into(), scalar("string"));
     }
+    // The cells a workbook refused come apart from the items that `bind` holds.
+    if kind == "xlsxRead"
+        && let (Some(var), Some(schema)) = (text("rejectedBind"), text("rejectedSchema"))
+    {
+        scope.insert(
+            var.into(),
+            Ty {
+                repeated: true,
+                ..message(schema)
+            },
+        );
+    }
     // How many documents a search matches comes apart from the documents that `bind` holds.
     if kind == "searchQuery"
         && let Some(var) = text("totalBind")
@@ -152,6 +164,11 @@ fn bind(project: &Project, scope: &mut BTreeMap<String, Ty>, step: &Step) {
                 ..message(&found.schema)
             }
         }
+        // The items of the sheet: a list of the schema the step names.
+        "xlsxRead" => Ty {
+            repeated: true,
+            ..message(text("schema").unwrap_or_default())
+        },
         "totpGenerate" => message("TotpSetup"),
         "recoveryCodes" => Ty {
             repeated: true,

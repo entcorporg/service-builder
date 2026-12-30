@@ -960,6 +960,7 @@ mod tests {
             "recoveryCodes",
             "passkeyLoginFinish",
             "imageSniff",
+            "xlsxRead",
             "objectPut",
             "pdfDocument",
             "pdfText",

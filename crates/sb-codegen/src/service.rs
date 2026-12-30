@@ -324,6 +324,9 @@ fn cargo_toml(project: &Project, service: &Service) -> String {
     if service.uses_pdf() {
         features.push("\"pdf\"");
     }
+    if service.uses_xlsx() {
+        features.push("\"xlsx\"");
+    }
     if exports_metrics(project, service) {
         let pushes = project.metrics.exporters.iter().any(|e| {
             matches!(
@@ -1646,7 +1649,9 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
     let any_image = service.routes.iter().any(|r| {
         let mut found = false;
         for step in &r.steps {
-            step.walk(&mut |s| found |= matches!(s, Step::ImageSniff { .. }));
+            step.walk(&mut |s| {
+                found |= matches!(s, Step::ImageSniff { .. } | Step::XlsxRead { .. })
+            });
         }
         found
     });
@@ -1739,7 +1744,9 @@ fn http_rs(project: &Project, service: &Service) -> (String, Vec<(Vec<String>, S
         for r in routes {
             for step in &r.steps {
                 step.walk(&mut |s| {
-                    if let Step::ImageSniff { max_bytes, .. } = s {
+                    // A workbook travels the same way.
+                    if let Step::ImageSniff { max_bytes, .. } | Step::XlsxRead { max_bytes, .. } = s
+                    {
                         limit = limit.max((*max_bytes as usize).div_ceil(3) * 4 + 16 * 1024);
                     }
                 });
@@ -5516,6 +5523,133 @@ fn steps(
                 ));
                 scope.bind(bind.clone(), text);
             }
+            Step::XlsxRead {
+                input,
+                max_bytes,
+                sheet,
+                layout,
+                header_row,
+                header_rows,
+                label_column,
+                label_columns,
+                schema,
+                fields,
+                mode,
+                bind,
+                rejected_schema,
+                rejected_bind,
+                max_cells,
+                max_unzipped_bytes,
+                ..
+            } => {
+                let text = TypeRef::scalar(FieldType::String);
+                let input = lower(project, scope, input, &text)?;
+                let sheet = match sheet {
+                    Some(sheet) => format!(
+                        "Some(String::from({}))",
+                        crate::expr::by_ref(&lower(project, scope, sheet, &text)?)
+                    ),
+                    None => "None".to_string(),
+                };
+                // A line or a column: written in the step, or a whole number of the flow (a setting), 1 when it is absent.
+                let position = |e: &Option<Expr>| -> Result<String, CodegenError> {
+                    Ok(match e {
+                        None => "1".to_string(),
+                        Some(e) => format!("{}.unwrap_or(1)", lower_int(project, scope, e)?),
+                    })
+                };
+                let item = project
+                    .message(schema)
+                    .ok_or_else(|| CodegenError::Internal(format!("unknown message `{schema}`")))?;
+                let crosstab = *layout == sb_model::XlsxLayout::Crosstab;
+                let mut columns = Vec::new();
+                for f in &item.fields {
+                    let from = match fields.iter().find(|e| e.field == f.name) {
+                        Some(e) => match e.from {
+                            sb_model::XlsxSource::Column => {
+                                format!("Column({:?})", e.name.as_deref().unwrap_or(f.json_key()))
+                            }
+                            sb_model::XlsxSource::Label => {
+                                format!("Label({})", e.index.unwrap_or(1))
+                            }
+                            sb_model::XlsxSource::Header => {
+                                format!("Header({})", e.index.unwrap_or(1))
+                            }
+                            sb_model::XlsxSource::Value => "Value".to_string(),
+                            sb_model::XlsxSource::Cell => "Cell".to_string(),
+                        },
+                        // A table falls back on the column named like the field; a crosstab has nothing to read it from.
+                        None if crosstab => continue,
+                        None => format!("Column({:?})", f.json_key()),
+                    };
+                    let kind = match f.ty {
+                        FieldType::Int32 => "Int32",
+                        FieldType::Int64 => "Int64",
+                        FieldType::Float | FieldType::Double => "Float",
+                        FieldType::Bool => "Bool",
+                        _ => "Text",
+                    };
+                    columns.push(format!(
+                        "eda_runtime::xlsx::Field {{ key: {:?}, kind: eda_runtime::xlsx::Kind::{kind}, required: {}, from: eda_runtime::xlsx::Source::{from} }}",
+                        f.json_key(),
+                        !f.optional && !f.lenient
+                    ));
+                }
+                let partial = *mode == CsvMode::Partial;
+                let rejected = rejected_bind
+                    .as_ref()
+                    .zip(rejected_schema.as_ref())
+                    .filter(|_| partial);
+                let work = format!(
+                    "eda_runtime::xlsx::read(String::from({input}), eda_runtime::xlsx::Options {{ max_bytes: {max_bytes}, max_unzipped_bytes: {max_unzipped_bytes}, max_cells: {max_cells}, sheet: {sheet}, layout: eda_runtime::xlsx::Layout::{layout}, header_row: {header_row}, header_rows: {header_rows}, label_column: {label_column}, label_columns: {label_columns}, fields: vec![{columns}], partial: {partial} }}).await?",
+                    input = crate::expr::by_ref(&input),
+                    layout = if crosstab { "Crosstab" } else { "Table" },
+                    header_row = position(header_row)?,
+                    header_rows = position(header_rows)?,
+                    label_column = position(label_column)?,
+                    label_columns = position(label_columns)?,
+                    columns = columns.join(", "),
+                );
+                c.line(format!(
+                    "let (__xlsx_items, {}) = {};",
+                    if rejected.is_some() {
+                        "__xlsx_rejected"
+                    } else {
+                        "_"
+                    },
+                    limited(step, work)
+                ));
+                // The runtime has typed every value after its field: what is left to do is to name the struct.
+                let read = |list: &str| {
+                    format!(
+                        "serde_json::from_value(serde_json::Value::Array({list})).map_err(|e| eda_runtime::http::HttpError::new(400, format!(\"xlsx: {{e}}\")))?"
+                    )
+                };
+                c.line(format!(
+                    "let {bind}: Vec<pb::{schema}> = {};",
+                    read("__xlsx_items")
+                ));
+                scope.bind(
+                    bind.clone(),
+                    TypeRef {
+                        repeated: true,
+                        ..TypeRef::message(schema.as_str())
+                    },
+                );
+                if let Some((rejected_bind, rejected_schema)) = rejected {
+                    c.line(format!(
+                        "let {rejected_bind}: Vec<pb::{rejected_schema}> = {};",
+                        read("__xlsx_rejected.iter().map(eda_runtime::xlsx::Rejected::json).collect()")
+                    ));
+                    scope.bind(
+                        rejected_bind.clone(),
+                        TypeRef {
+                            repeated: true,
+                            ..TypeRef::message(rejected_schema.as_str())
+                        },
+                    );
+                }
+            }
             Step::ObjectPut {
                 bucket_env,
                 key,
@@ -7083,6 +7217,7 @@ fn describe(step: &Step) -> String {
             format!("render the PDF document {doc} into {bind}")
         }
         Step::ImageSniff { bind, .. } => format!("recognise the image into {bind}"),
+        Step::XlsxRead { bind, .. } => format!("read the workbook into {bind}"),
         Step::ObjectPut { .. } => "store an object".into(),
         Step::ObjectGet { bind, .. } => format!("read an object into {bind}"),
         Step::ObjectDelete { .. } => "delete an object".into(),

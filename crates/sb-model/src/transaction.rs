@@ -39,6 +39,7 @@ pub fn needs_tx(step: &Step) -> bool {
         | Step::VerifyHmac { .. }
         | Step::Jwks { .. }
         | Step::ImageSniff { .. }
+        | Step::XlsxRead { .. }
         | Step::ObjectPut { .. }
         | Step::ObjectGet { .. }
         | Step::ObjectDelete { .. }
@@ -178,6 +179,8 @@ pub fn is_slow(step: &Step) -> bool {
             | Step::ObjectPut { .. }
             | Step::ObjectGet { .. }
             | Step::ObjectDelete { .. }
+            // A workbook is inflated and read on a thread of its own, after waiting for its turn.
+            | Step::XlsxRead { .. }
     )
 }
 

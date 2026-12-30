@@ -1007,7 +1007,8 @@ fn rules_row(app: &mut App, ui: &mut Ui, message: &str, index: usize, f: &Field)
     }
 }
 
-/// Renames a field and what points at it: the key of the topics that carry the schema, the `{param}` of the paths.
+/// Renames a field and what points at it: the key of the topics that carry the schema, the `{param}` of the paths, the
+/// field a step that reads a workbook fills.
 fn rename_field(p: &mut Project, message: &str, from: &str, to: &str) {
     let Some(field) =
         message_mut(p, message).and_then(|m| m.fields.iter_mut().find(|f| f.name == from))
@@ -1015,6 +1016,7 @@ fn rename_field(p: &mut Project, message: &str, from: &str, to: &str) {
         return;
     };
     field.name = to.to_string();
+    sb_app::rename::message_field(p, message, from, to);
     for t in p.topics.iter_mut().filter(|t| t.message == message) {
         if t.key_field.as_deref() == Some(from) {
             t.key_field = Some(to.to_string());

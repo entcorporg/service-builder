@@ -434,6 +434,7 @@ mod tests {
                 "runtime/src/validation.rs",
                 "runtime/src/webauthn.rs",
                 "runtime/src/webhook.rs",
+                "runtime/src/xlsx.rs",
                 "services/notifications/Cargo.toml",
                 "services/notifications/src/app/bootstrap.rs",
                 "services/notifications/src/app/config.rs",
@@ -4018,6 +4019,145 @@ mod tests {
         assert!(
             file(&files, "runtime/src/lib.rs").contains("#[cfg(feature = \"s3\")]\npub mod s3;")
         );
+    }
+
+    #[test]
+    fn a_workbook_is_read_on_its_own_thread_and_its_reader_only_where_it_is_used() {
+        let mut p = sample::orders();
+        sample::add_workbook(&mut p);
+        // A workbook is inflated in memory: two at a time on a small machine.
+        if let sb_model::Step::XlsxRead { max_concurrent, .. } =
+            &mut p.services[0].routes.last_mut().unwrap().steps[0]
+        {
+            *max_concurrent = Some(2);
+        }
+        assert!(
+            !sb_model::has_errors(&sb_model::validate(&p)),
+            "{:?}",
+            sb_model::validate(&p)
+        );
+        let files = generate(&p).unwrap();
+        let api = file(&files, "services/orders/src/flows/api.rs");
+        let flat = api.split_whitespace().collect::<Vec<_>>().join(" ");
+        // The limits, the place of the headers and where each field is read go to the runtime; the step waits for its turn.
+        assert!(
+            flat.contains(
+                "let (__xlsx_items, __xlsx_rejected) = { let _slot = eda_runtime::limit::enter(\"x1\", 2).await?; eda_runtime::xlsx::read(String::from(&input.file), eda_runtime::xlsx::Options { max_bytes: 2097152, max_unzipped_bytes: 33554432, max_cells: 200000, sheet: None, layout: eda_runtime::xlsx::Layout::Crosstab, header_row: 1, header_rows: Some(2_i64).unwrap_or(1), label_column: 1, label_columns: 1, fields: vec!["
+            ),
+            "{flat}"
+        );
+        for field in [
+            "eda_runtime::xlsx::Field { key: \"cell\", kind: eda_runtime::xlsx::Kind::Text, required: true, from: eda_runtime::xlsx::Source::Cell }",
+            "eda_runtime::xlsx::Field { key: \"post\", kind: eda_runtime::xlsx::Kind::Text, required: true, from: eda_runtime::xlsx::Source::Label(1) }",
+            "eda_runtime::xlsx::Field { key: \"hours\", kind: eda_runtime::xlsx::Kind::Text, required: true, from: eda_runtime::xlsx::Source::Header(2) }",
+            "eda_runtime::xlsx::Field { key: \"name\", kind: eda_runtime::xlsx::Kind::Text, required: true, from: eda_runtime::xlsx::Source::Value }], partial: true }).await? };",
+        ] {
+            assert!(flat.contains(field), "{field}: {flat}");
+        }
+        assert!(flat.contains("let cells: Vec<pb::RotaCell> = serde_json::from_value(serde_json::Value::Array(__xlsx_items))"), "{flat}");
+        assert!(flat.contains("let refused: Vec<pb::RotaRefusedCell> = serde_json::from_value(serde_json::Value::Array(__xlsx_rejected.iter().map(eda_runtime::xlsx::Rejected::json).collect()))"), "{flat}");
+        // The reader is built only for the service that reads a workbook.
+        assert!(file(&files, "services/orders/Cargo.toml").contains("features = [\"xlsx\"]"));
+        assert!(
+            file(&files, "runtime/src/lib.rs")
+                .contains("#[cfg(feature = \"xlsx\")]\npub mod xlsx;")
+        );
+        let runtime = file(&files, "runtime/Cargo.toml");
+        assert!(
+            runtime.contains("calamine = { workspace = true, optional = true }"),
+            "{runtime}"
+        );
+        assert!(
+            runtime.contains("xlsx = [\"dep:calamine\", \"dep:zip\"]"),
+            "{runtime}"
+        );
+        assert!(file(&files, "Cargo.toml").contains("calamine = \"0.41\""));
+        // A 2 MiB workbook is 2.8 MB of base64 in the JSON: the route takes a bigger body, and only that route.
+        let http = file(&files, "services/orders/src/transport/http.rs");
+        let limit = (2 * 1024 * 1024usize).div_ceil(3) * 4 + 16 * 1024;
+        assert!(
+            http.contains(&format!(".layer(DefaultBodyLimit::max({limit}))")),
+            "{http}"
+        );
+        assert_eq!(http.matches("DefaultBodyLimit::max").count(), 1);
+        // Nothing of it elsewhere: a project without the step is generated as before.
+        let plain = generate(&sample::orders()).unwrap();
+        assert!(!file(&plain, "services/orders/Cargo.toml").contains("xlsx"));
+        assert!(!file(&plain, "services/orders/src/flows/api.rs").contains("xlsx"));
+        assert!(
+            !file(&plain, "services/orders/src/transport/http.rs").contains("DefaultBodyLimit")
+        );
+        // Read whole or not at all: no list of refused cells, a table falls back on the columns named like the fields.
+        if let sb_model::Step::XlsxRead {
+            layout,
+            fields,
+            header_rows,
+            mode,
+            rejected_bind,
+            rejected_schema,
+            sheet,
+            ..
+        } = &mut p.services[0].routes.last_mut().unwrap().steps[0]
+        {
+            *layout = sb_model::XlsxLayout::Table;
+            fields.truncate(1);
+            *header_rows = None;
+            *mode = sb_model::CsvMode::AllOrNothing;
+            *rejected_bind = None;
+            *rejected_schema = None;
+            *sheet = Some(sb_model::Expr::Literal {
+                value: "Rota".into(),
+            });
+        }
+        p.services[0].routes.last_mut().unwrap().steps.pop();
+        p.services[0]
+            .routes
+            .last_mut()
+            .unwrap()
+            .steps
+            .push(sb_model::Step::Respond {
+                id: "x2".into(),
+                fields: vec![sb_model::Assignment {
+                    field: "cells".into(),
+                    value: sb_model::Expr::Path {
+                        path: "cells".into(),
+                    },
+                }],
+                status: None,
+                cookies: vec![],
+                headers: vec![],
+                metric: None,
+            });
+        p.messages
+            .iter_mut()
+            .find(|m| m.name == "RotaRead")
+            .unwrap()
+            .fields
+            .pop();
+        assert!(
+            !sb_model::has_errors(&sb_model::validate(&p)),
+            "{:?}",
+            sb_model::validate(&p)
+        );
+        let files = generate(&p).unwrap();
+        let api = file(&files, "services/orders/src/flows/api.rs");
+        let flat = api.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("let (__xlsx_items, _) = "), "{flat}");
+        assert!(
+            flat.contains("layout: eda_runtime::xlsx::Layout::Table"),
+            "{flat}"
+        );
+        assert!(
+            flat.contains("from: eda_runtime::xlsx::Source::Column(\"post\") }"),
+            "{flat}"
+        );
+        assert!(flat.contains("partial: false"), "{flat}");
+        assert!(
+            flat.contains("sheet: Some(String::from(\"Rota\"))")
+                || flat.contains("sheet: Some(String::from(&"),
+            "{flat}"
+        );
+        assert!(!flat.contains("__xlsx_rejected"), "{flat}");
     }
 
     #[test]

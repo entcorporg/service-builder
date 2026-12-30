@@ -52,6 +52,8 @@ pub fn path(name: &str) -> &'static str {
         }
         "passkeyLoginFinish" => "M9 11a3 3 0 100-6 3 3 0 000 6zM3 20c0-3 3-5 6-5M14 14l3 3 5-6",
         "imageSniff" => "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M9 9.5a1 1 0 100-2 1 1 0 000 2z",
+        // A sheet: a frame, its header line and its first column.
+        "xlsxRead" => "M4 5h16v14H4zM4 10h16M9 5v14M4 14.5h16",
         "objectPut" => "M12 16V4M7 9l5-5 5 5M4 20h16",
         "objectGet" => "M12 4v12M7 11l5 5 5-5M4 20h16",
         "objectPresignGet" => {

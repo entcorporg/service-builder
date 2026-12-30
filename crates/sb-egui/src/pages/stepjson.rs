@@ -89,6 +89,7 @@ pub fn has_editor(kind: &str, key: &str, spec_kind: &Kind, table: bool) -> bool 
         ("verifyJwt", "otherIssuer") => true,
         ("include", "fragment") => true,
         ("pdfTable", "columns") => true,
+        ("xlsxRead", "fields" | "schema" | "rejectedSchema" | "layout" | "mode") => true,
         ("pdfDocument", "format") | ("pdfSeparator", "kind") => true,
         (k, "align" | "rightAlign") if k.starts_with("pdf") => true,
         _ => matches!(spec_kind, Kind::Assignments),
@@ -167,6 +168,17 @@ pub fn structured(
         }
         ("verifyJwt", "otherIssuer") => super::stepshape::other_issuer(ui, id, text),
         ("pdfTable", "columns") => super::stepshape::pdf_columns(app, ui, id, &v, text, vars),
+        ("xlsxRead", "fields") => xlsx_fields(app, ui, id, &v, text),
+        ("xlsxRead", "schema") => schema_pick(app, ui, id, text, false),
+        ("xlsxRead", "rejectedSchema") => api_schema_or_none(
+            app,
+            ui,
+            id,
+            text,
+            "aucun : une case refusée refuse le classeur",
+        ),
+        ("xlsxRead", "layout") => labelled(ui, id, text, &XLSX_LAYOUTS),
+        ("xlsxRead", "mode") => labelled(ui, id, text, &XLSX_MODES),
         ("pdfDocument", "format") => labelled(ui, id, text, &PDF_FORMATS),
         ("pdfSeparator", "kind") => labelled(ui, id, text, &PDF_SEPARATORS),
         (k, "align" | "rightAlign") if k.starts_with("pdf") => labelled(ui, id, text, &PDF_ALIGNS),
@@ -454,6 +466,180 @@ fn labelled(ui: &mut Ui, id: egui::Id, text: &str, options: &[(&str, &str)]) -> 
             .find(|(_, label)| *label == l)
             .map(|(w, _)| (*w).to_string())
     })
+}
+
+/// How a sheet is read (the word of the model, then what the person reads).
+const XLSX_LAYOUTS: [(&str, &str); 2] = [
+    (
+        "table",
+        "un tableau : une ligne d’en-tête, un élément par ligne",
+    ),
+    (
+        "crosstab",
+        "un tableau croisé : un élément par case remplie",
+    ),
+];
+
+/// What a cell that cannot be read does.
+const XLSX_MODES: [(&str, &str); 2] = [
+    (
+        "allOrNothing",
+        "tout ou rien : le classeur est refusé (400)",
+    ),
+    (
+        "partial",
+        "partiel : le reste est lu, les cases refusées sont rendues",
+    ),
+];
+
+/// What a field of the item of a sheet can be read from, by layout (the source of the model, then what the person reads).
+const XLSX_TABLE_SOURCES: [(sb_model::XlsxSource, &str); 2] = [
+    (sb_model::XlsxSource::Column, "la colonne nommée"),
+    (sb_model::XlsxSource::Cell, "la position de la ligne (A3)"),
+];
+const XLSX_CROSSTAB_SOURCES: [(sb_model::XlsxSource, &str); 4] = [
+    (sb_model::XlsxSource::Label, "la colonne de libellés n°"),
+    (sb_model::XlsxSource::Header, "la ligne d’en-tête n°"),
+    (sb_model::XlsxSource::Value, "le contenu de la case"),
+    (sb_model::XlsxSource::Cell, "la position de la case (C3)"),
+];
+
+/// Where each field of the item of a workbook is read: one line per field of the schema the step names, with what
+/// fills it. A table reads a field from the column named like it unless another is given; a crosstab reads it from a
+/// label, a header, the cell or its place.
+fn xlsx_fields(
+    app: &mut App,
+    ui: &mut Ui,
+    id: egui::Id,
+    step: &Value,
+    text: &str,
+) -> Option<String> {
+    use sb_model::{XlsxField, XlsxSource};
+    let crosstab = step["layout"] == "crosstab";
+    let schema = step["schema"].as_str().unwrap_or_default();
+    let Some(item) = app.project().message(schema).cloned() else {
+        small(ui, "Choisissez d’abord le schéma d’un élément.");
+        return None;
+    };
+    let current: Vec<XlsxField> = parse(text);
+    let sources: &[(XlsxSource, &str)] = if crosstab {
+        &XLSX_CROSSTAB_SOURCES
+    } else {
+        &XLSX_TABLE_SOURCES
+    };
+    let none = if crosstab {
+        "rien (champ optionnel)"
+    } else {
+        "la colonne du même nom"
+    };
+    let mut options = vec![none.to_string()];
+    options.extend(sources.iter().map(|(_, label)| (*label).to_string()));
+    // The entries in the order of the schema; one that names a field the schema no longer has goes with the next change.
+    let rebuilt = |changed: &str, with: Option<XlsxField>| {
+        let list: Vec<XlsxField> = item
+            .fields
+            .iter()
+            .filter_map(|f| {
+                if f.name == changed {
+                    with.clone()
+                } else {
+                    current.iter().find(|e| e.field == f.name).cloned()
+                }
+            })
+            .collect();
+        push(&list)
+    };
+    let mut out = None;
+    for (i, f) in item.fields.iter().enumerate() {
+        let entry = current.iter().find(|e| e.field == f.name);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&f.name).font(mono(SM)));
+            small(ui, "←");
+            let label = entry
+                .and_then(|e| sources.iter().find(|(s, _)| *s == e.from))
+                .map_or(none, |(_, label)| *label);
+            if let Some(picked) =
+                super::assignments::pick(ui, id.with(("from", i)), label, &options, 210.0)
+            {
+                let with = sources
+                    .iter()
+                    .find(|(_, label)| *label == picked)
+                    .map(|(from, _)| XlsxField {
+                        field: f.name.clone(),
+                        from: *from,
+                        index: None,
+                        // The header to look for: the name of the field until the person types the real one.
+                        name: (*from == XlsxSource::Column).then(|| f.json_key().to_string()),
+                    });
+                out = Some(rebuilt(&f.name, with));
+            }
+            let Some(entry) = entry else { return };
+            match entry.from {
+                XlsxSource::Label | XlsxSource::Header => {
+                    let shown = entry.index.unwrap_or(1).to_string();
+                    if let Some(v) =
+                        commit_entry(ui, id.with(("index", i)), &shown, true, "1", false)
+                        && let Ok(n) = v.trim().parse::<u32>()
+                    {
+                        out = Some(rebuilt(
+                            &f.name,
+                            Some(XlsxField {
+                                index: Some(n.clamp(1, sb_model::XLSX_MAX_HEADERS)),
+                                ..entry.clone()
+                            }),
+                        ));
+                    }
+                }
+                XlsxSource::Column => {
+                    let shown = entry.name.clone().unwrap_or_default();
+                    if let Some(v) = commit_entry(
+                        ui,
+                        id.with(("name", i)),
+                        &shown,
+                        false,
+                        "l’en-tête de la colonne",
+                        false,
+                    ) {
+                        out = Some(rebuilt(
+                            &f.name,
+                            Some(XlsxField {
+                                name: Some(v),
+                                ..entry.clone()
+                            }),
+                        ));
+                    }
+                }
+                XlsxSource::Value | XlsxSource::Cell => {}
+            }
+        });
+    }
+    out
+}
+
+/// An API schema of the project, or none (`none` says what that means).
+fn api_schema_or_none(
+    app: &mut App,
+    ui: &mut Ui,
+    id: egui::Id,
+    text: &str,
+    none: &str,
+) -> Option<String> {
+    let none = none.to_string();
+    let mut options = vec![none.clone()];
+    options.extend(
+        app.project()
+            .messages
+            .iter()
+            .filter(|m| m.kind == sb_model::MessageKind::Api)
+            .map(|m| m.name.clone()),
+    );
+    let current = if text.trim().is_empty() {
+        none.clone()
+    } else {
+        text.to_string()
+    };
+    super::assignments::pick(ui, id.with("api-schema"), &current, &options, f32::MAX)
+        .map(|v| if v == none { String::new() } else { v })
 }
 
 /// The API schema the JSON answer of a call is read into, or none (the status is all that is used).

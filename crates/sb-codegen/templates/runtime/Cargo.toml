@@ -38,6 +38,8 @@ axum = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
+calamine = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
 
 [features]
 # Events for the browsers (`publishLive`) bring the Redis client in: only the services that have such a step turn this on.
@@ -68,6 +70,8 @@ s3 = ["dep:aws-config", "dep:aws-sdk-s3"]
 s3-tests = ["s3", "dep:axum"]
 # The PDF steps (`pdfDocument`, `pdfTable`, `pdfRender`...) bring the PNG decoder and the compression in.
 pdf = ["dep:png", "dep:flate2"]
+# Reading a workbook (`xlsxRead`) brings the `.xlsx` reader and the zip archives in: only the services that have such a step build them.
+xlsx = ["dep:calamine", "dep:zip"]
 # Measured steps (`metric`) bring the listener Prometheus scrapes in: only the services that measure a step turn this on.
 metrics = ["tokio/net", "tokio/io-util"]
 # Pushing the measures (OTLP, Loki) brings the HTTP client in.

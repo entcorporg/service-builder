@@ -410,6 +410,94 @@ impl ImageKind {
     }
 }
 
+/// How `xlsxRead` reads a sheet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum XlsxLayout {
+    // One header line, then one item per line, like a CSV file. (Plain comments: a doc comment on a variant would turn
+    // the schema of the enum into a `oneOf` the forms cannot read.)
+    #[default]
+    Table,
+    // Labels on the left, headers on top, one item per filled cell where they cross.
+    Crosstab,
+}
+
+/// Where `xlsxRead` takes the value of a field of the item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum XlsxSource {
+    // `table`: the column whose header is `name`.
+    Column,
+    // `crosstab`: the label column number `index` (1 is the first one), on the line of the cell.
+    Label,
+    // `crosstab`: the header line number `index` (1 is the first one), above the cell.
+    Header,
+    // `crosstab`: what the cell holds.
+    Value,
+    // Where the item comes from, as a spreadsheet writes it (`C3`): the cell of a crosstab, the first cell of a line of a table.
+    Cell,
+}
+
+impl XlsxSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            XlsxSource::Column => "column",
+            XlsxSource::Label => "label",
+            XlsxSource::Header => "header",
+            XlsxSource::Value => "value",
+            XlsxSource::Cell => "cell",
+        }
+    }
+}
+
+/// One field of the item `xlsxRead` builds, and where its value is read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct XlsxField {
+    /// A field of the schema of the item.
+    pub field: String,
+    pub from: XlsxSource,
+    /// With `label` or `header`: which label column or header line, counted from 1 (1 when left out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
+    /// With `column`: the header of the column, as the sheet writes it (`Nom du poste`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Largest `.xlsx` file `xlsxRead` takes, in bytes: what a CSV body may weigh.
+pub const XLSX_MAX_BYTES: u32 = CSV_MAX_BODY_BYTES as u32;
+/// What the archive of an `.xlsx` may hold once inflated, when the step does not say: 32 MiB.
+pub const XLSX_DEFAULT_UNZIPPED_BYTES: u32 = 32 * 1024 * 1024;
+/// The most a step may let an archive inflate to: 256 MiB.
+pub const XLSX_MAX_UNZIPPED_BYTES: u32 = 256 * 1024 * 1024;
+/// How many cells of the sheet are read, when the step does not say.
+pub const XLSX_DEFAULT_CELLS: u32 = 200_000;
+/// The most cells a step may ask to read.
+pub const XLSX_MAX_CELLS: u32 = 2_000_000;
+/// The most header lines or label columns a crosstab has.
+pub const XLSX_MAX_HEADERS: u32 = 16;
+
+fn default_xlsx_unzipped_bytes() -> u32 {
+    XLSX_DEFAULT_UNZIPPED_BYTES
+}
+
+fn is_default_xlsx_unzipped_bytes(n: &u32) -> bool {
+    *n == XLSX_DEFAULT_UNZIPPED_BYTES
+}
+
+fn default_xlsx_cells() -> u32 {
+    XLSX_DEFAULT_CELLS
+}
+
+fn is_default_xlsx_cells(n: &u32) -> bool {
+    *n == XLSX_DEFAULT_CELLS
+}
+
+fn is_default_xlsx_layout(l: &XlsxLayout) -> bool {
+    *l == XlsxLayout::Table
+}
+
 /// The size of the pages of a PDF document.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -2941,6 +3029,89 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metric: Option<String>,
     },
+    /// Reads one sheet of an Excel workbook (`.xlsx`) into a list of `schema`. `input` is the file in base64, as a client
+    /// sends a file in JSON or as `objectGet` gives it: at most `maxBytes` once decoded, and nothing else than an `.xlsx`
+    /// (an `.xls`, a workbook protected by a password, a damaged file are a `400`). An `.xlsx` is a zip archive: what it
+    /// inflates to is counted as it is read and stopped at `maxUnzippedBytes`, and at most `maxCells` cells are read, one
+    /// by one (a cell forgotten at the far end of the sheet costs one cell, not a grid). No macro is run, no link followed.
+    ///
+    /// `layout` says how the sheet is read. `table`: the line `headerRow` names the columns (any order, extra columns
+    /// ignored), each following line that is not empty is one item; a field takes the column whose header is its JSON
+    /// name, or the one a `fields` entry gives it. `crosstab`: `headerRows` header lines from `headerRow`, `labelColumns`
+    /// label columns from `labelColumn`, and **one item per filled cell** where they cross; `fields` says which label,
+    /// which header or the cell itself fills each field. `cell` (`C3`) says where an item comes from.
+    ///
+    /// A merged cell gives its value to every cell it covers in the headers, the labels and the columns of a table; a
+    /// merged cell of the body of a crosstab counts once in each column it covers. A date is read as `2027-01-04`, an hour
+    /// as `05:25`, both without a time zone; a text is kept as it is written, without the spaces around it. A formula is
+    /// read as its last computed result.
+    ///
+    /// A cell that cannot be read (a formula with no result, an error such as `#N/A`, a value that is not of the type of
+    /// its field, a required field left empty) is refused. `allOrNothing` answers a `400` that names them all (50 at most:
+    /// sheet, cell, why); `partial` keeps the other items and binds the refused cells to `rejectedBind`, a list of
+    /// `rejectedSchema` (three texts: `sheet`, `cell`, `message`). The rules of `schema` are not checked: they are those
+    /// of a request. Routes only; the body limit of the route is raised to fit.
+    #[serde(rename_all = "camelCase")]
+    XlsxRead {
+        id: String,
+        input: Expr,
+        max_bytes: u32,
+        /// The name of the sheet (a text). Left out: the first sheet that is visible.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sheet: Option<Expr>,
+        #[serde(default, skip_serializing_if = "is_default_xlsx_layout")]
+        layout: XlsxLayout,
+        /// The first header line, counted from 1 as the spreadsheet does (a whole number; 1 when left out).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header_row: Option<Expr>,
+        /// `crosstab`: how many header lines (a whole number, 1 to 16; 1 when left out).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header_rows: Option<Expr>,
+        /// `crosstab`: the first label column, counted from 1 (`A` is 1; a whole number; 1 when left out).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label_column: Option<Expr>,
+        /// `crosstab`: how many label columns (a whole number, 1 to 16; 1 when left out).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label_columns: Option<Expr>,
+        /// The API schema of one item: single texts, numbers and booleans.
+        schema: String,
+        /// Where each field is read. `crosstab`: every field; `table`: only those that do not take the column named like them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fields: Vec<XlsxField>,
+        /// What a refused cell does: `allOrNothing` (default) refuses the file, `partial` keeps the rest.
+        #[serde(default, skip_serializing_if = "is_default_csv_mode")]
+        mode: CsvMode,
+        /// Receives the items: a list of `schema`.
+        bind: String,
+        /// `partial`: the API schema of a refused cell (`sheet`, `cell`, `message`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rejected_schema: Option<String>,
+        /// `partial`: receives the refused cells, 50 at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rejected_bind: Option<String>,
+        /// How many cells of the sheet are read at most (200 000 when left out).
+        #[serde(
+            default = "default_xlsx_cells",
+            skip_serializing_if = "is_default_xlsx_cells"
+        )]
+        max_cells: u32,
+        /// What the archive may inflate to, in bytes (32 MiB when left out).
+        #[serde(
+            default = "default_xlsx_unzipped_bytes",
+            skip_serializing_if = "is_default_xlsx_unzipped_bytes"
+        )]
+        max_unzipped_bytes: u32,
+        /// At most this many of these running at the same time in an instance, the next ones waiting their turn (see
+        /// `hashPassword`): a workbook is inflated and read in memory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_concurrent: Option<u32>,
+        /// The steps of the service that name the same group share its places (see `hashPassword`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        concurrency_group: Option<String>,
+        /// Measure each run of the step (how many, how long, whether the flow went on) under this name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
+    },
     /// Stores an object (`body`, in base64, at most 10 MiB) under `key` in a private bucket, named by the environment
     /// variable `bucket_env`. Garage, MinIO or AWS: with the environment variable `S3_ENDPOINT` it is a compatible store
     /// addressed by path, without it AWS; the credentials are the standard `AWS_*` ones. A store that cannot be reached
@@ -4106,6 +4277,11 @@ impl Step {
                 max_concurrent,
                 concurrency_group,
                 ..
+            }
+            | Step::XlsxRead {
+                max_concurrent,
+                concurrency_group,
+                ..
             } => Some((*max_concurrent, concurrency_group.as_deref())),
             _ => None,
         }
@@ -4195,6 +4371,7 @@ impl Step {
             | Step::PasskeyLoginStart { metric, .. }
             | Step::PasskeyLoginFinish { metric, .. }
             | Step::ImageSniff { metric, .. }
+            | Step::XlsxRead { metric, .. }
             | Step::ObjectPut { metric, .. }
             | Step::ObjectGet { metric, .. }
             | Step::ObjectDelete { metric, .. }
@@ -4273,6 +4450,7 @@ impl Step {
             | Step::PasskeyLoginStart { metric, .. }
             | Step::PasskeyLoginFinish { metric, .. }
             | Step::ImageSniff { metric, .. }
+            | Step::XlsxRead { metric, .. }
             | Step::ObjectPut { metric, .. }
             | Step::ObjectGet { metric, .. }
             | Step::ObjectDelete { metric, .. }
@@ -4339,6 +4517,7 @@ impl Step {
             | Step::PasskeyLoginStart { id, .. }
             | Step::PasskeyLoginFinish { id, .. }
             | Step::ImageSniff { id, .. }
+            | Step::XlsxRead { id, .. }
             | Step::ObjectPut { id, .. }
             | Step::ObjectGet { id, .. }
             | Step::ObjectDelete { id, .. }
@@ -5490,6 +5669,15 @@ impl Service {
         let mut used = false;
         for step in self.handler_steps() {
             step.walk(&mut |s| used |= s.pdf_doc().is_some());
+        }
+        used
+    }
+
+    /// Whether a step of the service reads a workbook: the runtime then brings the `.xlsx` reader in (`xlsx`).
+    pub fn uses_xlsx(&self) -> bool {
+        let mut used = false;
+        for step in self.handler_steps() {
+            step.walk(&mut |s| used |= matches!(s, Step::XlsxRead { .. }));
         }
         used
     }

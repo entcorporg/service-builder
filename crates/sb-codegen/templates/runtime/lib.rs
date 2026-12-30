@@ -56,6 +56,8 @@ pub mod validation;
 #[cfg(feature = "webauthn")]
 pub mod webauthn;
 pub mod webhook;
+#[cfg(feature = "xlsx")]
+pub mod xlsx;
 
 pub use outbox::{WritePlace, connect as connect_database, write_place};
 pub use retry::Retry;

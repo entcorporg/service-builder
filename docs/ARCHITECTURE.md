@@ -1338,6 +1338,55 @@ workspace généré (avec ses propres tests : `cargo test -p eda-runtime`), et v
     facture de 4 pages relue par poppler (`pdfinfo`, `pdftotext`, rendu en image) ; le service généré de l'échantillon
     compile (`cargo check`). **Non vérifié** : l'ouverture dans Acrobat ou un navigateur, l'impression, un JPEG CMJN réel.
 
+- **Classeurs Excel (`xlsxRead`)** : une étape lit **une feuille** d'un `.xlsx` et rend une **liste à plat**, typée par
+  un schéma d'API du projet. Elle ouvre le fichier et rien d'autre : reconnaître ce que les cases veulent dire (une
+  personne, un poste, un horaire) est le travail du flux qui suit. Routes seulement.
+  - **L'entrée** est le fichier en **base64** (`input`), comme un client l'envoie dans une requête JSON et comme
+    `objectGet` le rend. `maxBytes` (1 octet à 5 Mio, la limite d'un corps CSV) borne le fichier décodé ; la limite de
+    corps de la route est relevée d'autant, pour cette route seulement, comme pour `imageSniff`.
+  - **Deux lectures** (`layout`). `table` : la ligne `headerRow` nomme les colonnes (dans n'importe quel ordre, les
+    colonnes en trop sont ignorées), chaque ligne suivante qui porte quelque chose est un élément ; un champ prend la
+    colonne qui porte son nom JSON, ou celle qu'une entrée de `fields` lui donne
+    (`{ "field": "reference", "from": "column", "name": "Référence de la pièce" }`). `crosstab` : `headerRows` lignes
+    d'en-tête à partir de `headerRow`, `labelColumns` colonnes de libellés à partir de `labelColumn`, et **un élément
+    par case remplie** là où elles se croisent ; `fields` dit ce qui remplit chaque champ : un libellé
+    (`"from": "label", "index": 1`), un en-tête (`"from": "header", "index": 2`), le contenu de la case
+    (`"from": "value"`) ou sa position (`"from": "cell"`, soit `C3`). La position est ce qui permet de dire à
+    quelqu'un « case C3, nom inconnu ».
+  - **La feuille et les positions sont des expressions**, pas des valeurs en dur : elles peuvent venir d'un réglage ou
+    de la requête, et sont donc vérifiées à l'exécution (`400` hors bornes). Sans `sheet`, la première feuille visible.
+  - **Ce qu'une case donne.** Un texte tel qu'il est écrit, sans les espaces du début et de la fin : aucune correction,
+    aucun changement de casse. Un nombre, un booléen. Une date `2027-01-04`, une heure `05:25` (`05:25:30` s'il y a des
+    secondes), les deux `2027-01-04T05:25`, une durée `25:30`, **sans fuseau** ; un jour écrit en texte reste ce
+    texte. Une formule vaut son dernier résultat calculé. Les champs du schéma sont des textes, des nombres ou des
+    booléens simples (`E_XLSX_SCHEMA` sinon) ; les **règles** du schéma ne sont pas vérifiées, ce sont celles d'une
+    requête.
+  - **Cases fusionnées** : la valeur est recopiée sur toutes les cases couvertes dans les en-têtes, les libellés et les
+    colonnes d'un tableau (un jour fusionné sur trois horaires vaut pour les trois). Une case fusionnée dans le corps
+    d'un tableau croisé compte **une fois par colonne couverte**. Plusieurs lignes de texte dans une case font un seul
+    élément, avec le texte entier.
+  - **Cases refusées** : une formule sans résultat enregistré, une erreur (`#N/A`), une valeur qui n'est pas du type de
+    son champ, un champ obligatoire sans libellé ou sans en-tête. Jamais passées sous silence, toutes rendues d'un
+    coup, **50 au plus**, avec la feuille, la case et la raison. `allOrNothing` (défaut) : un `400` qui les nomme.
+    `partial` : les autres éléments sont gardés et les cases refusées vont dans `rejectedBind`, une liste de
+    `rejectedSchema` (trois textes : `sheet`, `cell`, `message`). Un en-tête illisible est signalé une fois, pas une
+    fois par case de sa colonne. Une colonne obligatoire absente d'un tableau refuse le fichier dans les deux modes.
+  - **Le fichier vient de l'extérieur, et un `.xlsx` est une archive zip.** Ce qui n'en est pas un est un `400` qui dit
+    quoi : `.xls`, classeur protégé par mot de passe, classeur à macros (`.xlsm`), autre archive, fichier abîmé.
+    **La taille décompressée est comptée sur les octets réellement lus**, entrée après entrée, et la lecture s'arrête
+    à `maxUnzippedBytes` (32 Mio par défaut, 256 au plus) : la taille annoncée par l'archive n'est jamais crue. Les
+    cases sont lues **une par une**, jamais en grille : une case oubliée en `XFD1048576` coûte une case, pas dix-sept
+    milliards. Au plus `maxCells` cases remplies (200 000 par défaut), et le texte des éléments rendus est borné lui
+    aussi. Aucune macro n'est exécutée, aucun lien externe suivi.
+  - **Le travail se fait hors du runtime asynchrone** (`spawn_blocking`), avec `maxConcurrent` et `concurrencyGroup`
+    comme `hashPassword` : un classeur est décompressé et lu en mémoire.
+  - Le module (`runtime/src/xlsx.rs`) est derrière la feature `xlsx`, qui amène `calamine` (MIT) et `zip` : un service
+    sans cette étape ne les compile pas. L'échantillon `sample::add_workbook` lit un planning tenu en tableau croisé.
+  - **Vérifié** : les tests du module, sur des classeurs fabriqués dans les tests (fusions, dates, formules, archive qui
+    se décompresse en 3 Gio, taille annoncée fausse, `.xls`, fichier protégé, fichier abîmé) ; le service généré de
+    l'échantillon compile. **Non vérifié** : un classeur écrit par Excel ou LibreOffice, et l'étape derrière une vraie
+    requête HTTP.
+
 - **Stockage objet (S3)** : pour les fichiers d'un utilisateur, la photo de profil par exemple, dans un bucket **privé**
   (Garage ou MinIO en développement, AWS en production). Ce qui traverse une étape est du **texte** : le contenu est en
   **base64** (alphabet standard), comme un client envoie un fichier dans une requête JSON et comme la réponse le rend.

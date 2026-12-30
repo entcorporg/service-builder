@@ -46,6 +46,7 @@ pub fn title(kind: &str) -> &'static str {
         "passkeyLoginStart" => "Passkey : début de connexion",
         "passkeyLoginFinish" => "Passkey : fin de connexion",
         "imageSniff" => "Reconnaître une image",
+        "xlsxRead" => "Lire un classeur Excel",
         "objectPut" => "Stocker un objet",
         "objectGet" => "Lire un objet",
         "objectPresignGet" => "URL de lecture signée",
@@ -115,8 +116,8 @@ fn tone(kind: &str) -> (Color32, u8, Color32) {
         "cacheGet" | "cacheSet" | "cacheUpdate" | "cacheDelete" => (0x56b6ff, 41, 0x7cc8ff),
         "searchPut" | "searchDelete" | "searchQuery" => (0xff5caa, 41, 0xff7fbd),
         "code" => (0x78dcff, 38, 0x7fdcff),
-        "imageSniff" | "objectPut" | "objectGet" | "objectDelete" | "objectPresignGet"
-        | "objectPresignPut" => (0x4ecdc4, 38, 0x4ecdc4),
+        "imageSniff" | "xlsxRead" | "objectPut" | "objectGet" | "objectDelete"
+        | "objectPresignGet" | "objectPresignPut" => (0x4ecdc4, 38, 0x4ecdc4),
         k if k.starts_with("pdf") => (0xff7a59, 41, 0xff9478),
         _ => (0xffc44d, 38, 0xffc44d),
     };
@@ -185,6 +186,16 @@ fn summary(step: &Step, kind: &str) -> String {
             "{} dans {}, vers {}",
             get("query"),
             get("index"),
+            get("bind")
+        ),
+        "xlsxRead" => format!(
+            "{} : {}, vers {}",
+            get("input"),
+            if get("layout") == "crosstab" {
+                "un élément par case"
+            } else {
+                "un élément par ligne"
+            },
             get("bind")
         ),
         "refreshRotate" => {
@@ -885,7 +896,7 @@ fn form(app: &mut App, ui: &mut Ui, step: &Step, loc: &Loc, index: usize) {
 }
 
 /// The blocks that can be added, in the order of the web version.
-const ORDER: [&str; 71] = [
+const ORDER: [&str; 72] = [
     "publish",
     "publishLive",
     "liveGrants",
@@ -923,6 +934,7 @@ const ORDER: [&str; 71] = [
     "passkeyLoginStart",
     "passkeyLoginFinish",
     "imageSniff",
+    "xlsxRead",
     "objectPut",
     "objectGet",
     "objectPresignGet",
@@ -1016,6 +1028,9 @@ fn hint(kind: &str) -> &'static str {
         "passkeyLoginFinish" => "Vérifie la réponse et donne le compte. Sinon 401",
         "imageSniff" => {
             "PNG ou JPEG d’après les premiers octets, jamais le Content-Type du client ; pas de SVG. Sinon 400"
+        }
+        "xlsxRead" => {
+            "Une feuille d’un .xlsx en base64, vers une liste : un tableau (un élément par ligne) ou un tableau croisé (un élément par case remplie, avec ses libellés, ses en-têtes et sa position). Taille décompressée et nombre de cases limités. Sinon 400"
         }
         "objectPut" => {
             "Dans un bucket privé (S3 : Garage, MinIO ou AWS). L’objet d’abord, la base ensuite"
@@ -1155,7 +1170,7 @@ fn allowed(app: &App, list: &[Step], loc: &Loc) -> Vec<&'static str> {
             "publishLive" | "liveGrants" | "sessionTrace" | "sessionRevoke" => has_realtime,
             "respond" => has_response,
             "fail" | "requirePermission" | "rateLimit" | "checkQuota" | "verifyChallenge"
-            | "passwordStrength" | "verifyJwt" | "imageSniff" | "totpVerify"
+            | "passwordStrength" | "verifyJwt" | "imageSniff" | "xlsxRead" | "totpVerify"
             | "recoveryCodeUse" | "refreshRotate" | "refreshRevoke" => http,
             t if t.starts_with("passkey") => http,
             "verifyHmac" => allow_signature,

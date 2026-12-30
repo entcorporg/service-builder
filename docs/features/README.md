@@ -33,6 +33,7 @@ Les projets sous AGPL, SSPL ou BSL ne sont cités que comme projets écartés. L
 | Génération de PDF | `feature/generation-pdf` | [Typst](https://github.com/typst/typst) | Apache-2.0 | Rust | Déjà en Rust |
 | Transformation d'images | `feature/transformation-images` | [imgproxy](https://github.com/imgproxy/imgproxy) | Apache-2.0 | Go | Crate Rust disponible |
 | Nettoyage de HTML | `feature/nettoyage-html` | [Ammonia](https://github.com/rust-ammonia/ammonia) | MIT ou Apache-2.0 | Rust | Déjà en Rust |
+| Lecture d'un classeur Excel | `feature/lecture-xlsx` | [calamine](https://github.com/tafia/calamine) | MIT | Rust | Déjà en Rust |
 | Analyse antivirus des fichiers | `feature/analyse-antivirus` | [ClamAV](https://github.com/Cisco-Talos/clamav) | GPL-2.0 | C | Réécriture à prévoir |
 | Appel de modèle de langage | `feature/appel-de-modele-de-langage` | [Rig](https://github.com/0xPlaygrounds/rig) | MIT | Rust | Déjà en Rust |
 
